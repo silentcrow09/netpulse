@@ -1045,6 +1045,13 @@ class TestLoopbackRetry(unittest.TestCase):
         self.assertEqual(m.call_count, 1)
         self.assertFalse(res.metrics["retried"])
 
+    def test_no_retry_at_ceiling(self):
+        """已达工具上限 → 结论与补测无关, 不白花 3 秒。"""
+        res, m, _ns = _run_probe(
+            [_measure(mbps=850.0, offered=900.0, rr=0.9)] * 2)
+        self.assertEqual(m.call_count, 1)
+        self.assertFalse(res.metrics["retried"])
+
 
 class TestLoopbackNicStats(unittest.TestCase):
     """S8–S9: 网卡计数读取 (真实属性名 / 不进缓存 / 失败返回 None) 与超时。"""
@@ -1102,6 +1109,48 @@ class TestLoopbackNicStats(unittest.TestCase):
             self.assertEqual(np._module_timeout("loopback"), 60)
         with mock.patch.dict(np.LOOPBACK_CONFIG, {"duration": 30}):
             self.assertEqual(np._module_timeout("loopback"), 135)
+
+
+class TestLoopbackDirtyValues(unittest.TestCase):
+    """渲染路径的脏值容错 —— 独立验证 P1: 新增的 float() 缺保护会让
+    「回放已存报告」这类回灌场景从「显示不出该指标」变成「整页渲染崩掉」。"""
+
+    DIRTY = {"mbps": "58.3", "negotiated_mbps": "1000", "ratio_pct": "5.8",
+             "offered_mbps": "120", "return_ratio": "0.98",
+             "scope": "unknown", "scope_label": "默认网关",
+             "load_limited": True, "saturated": False, "at_ceiling": False,
+             "is_wireless": False, "issues": []}
+
+    def test_dirty_values_do_not_crash(self):
+        for kind_res in (dict(self.DIRTY), dict(self.DIRTY, is_wireless=True),
+                         dict(self.DIRTY, at_ceiling=True),
+                         dict(self.DIRTY, mbps="850")):
+            kind = np._loopback_verdict_kind(kind_res)
+            text = np._loopback_kind_text(kind, kind_res)
+            self.assertIsInstance(text["tail"], str)
+            verdict = np._verdict_loopback(kind_res)
+            self.assertIsInstance(verdict, str)
+            rows = np._metrics_loopback(kind_res)
+            self.assertTrue(rows)
+            for r in rows:
+                self.assertIsInstance(r[1], str)
+            html = np._loopback_section({}, {"loopback": {"raw": kind_res}})
+            self.assertIn("环回测速", html)
+
+    def test_num_helper(self):
+        self.assertEqual(np._loopback_num("58.3"), 58.3)
+        self.assertEqual(np._loopback_num(None), 0.0)
+        self.assertEqual(np._loopback_num("abc"), 0.0)
+        self.assertEqual(np._loopback_num([1]), 0.0)
+        self.assertEqual(np._loopback_num("7", default=-1), 7.0)
+        self.assertEqual(np._loopback_num("abc", default=-1), -1.0)
+
+    def test_unjudgeable_reason_is_escaped(self):
+        """章节结论里的原因文本走 HTML 转义 (AGENTS.md 报告渲染节)。"""
+        res = dict(self.DIRTY)
+        res["scope_label"] = "<img src=x onerror=alert(1)>"
+        html = np._loopback_section({}, {"loopback": {"raw": res}})
+        self.assertNotIn("<img src=x", html)
 
 
 if __name__ == "__main__":

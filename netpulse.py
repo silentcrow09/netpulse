@@ -8221,7 +8221,9 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
     # 没压满链路 → 先补测一次再下结论 (v1.26.5): 发送端是 8 个 Python 线程, CPU 被
     # 抢时施加负载会骤降, 而判定门槛是 400 Mbps —— 不补测的话, 结论会随 CPU 负载在
     # 「未压满」与「有瓶颈」之间翻转 (2026-11-30 实测: 同机几分钟内两个分支都出现过)。
+    # 已达工具上限的不补测: 那时的结论与补测无关, 白花 3 秒。
     if (out.get("ok") and not is_wireless and _loopback_load_limited(out)
+            and float(out.get("mbps") or 0) < LOOPBACK_CEILING_MBPS
             and time.monotonic() - started_mono
             < _module_timeout("loopback") * LOOPBACK_RETRY_BUDGET_RATIO):
         first_offered = float(out.get("offered_mbps") or 0)
@@ -17921,6 +17923,19 @@ def _metrics_speedtest(res):
     return out
 
 
+def _loopback_num(v, default=0.0):
+    """环回数值字段 → float; 脏值回落到 default。
+
+    渲染路径不假定 raw 里的数字一定干净 (未来若支持「回放已存报告」/ 续跑点
+    回灌, raw 可能来自 JSON) —— 缺保护会从「显示不出该指标」变成「整页渲染
+    崩掉」。改动前这条路径对脏值是安全的, 别把它改脆了。
+    """
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
 def _loopback_verdict_kind(res):
     """环回结果的判读类别 —— 五处渲染、徽章与提示项的**唯一来源** (v1.26.5)。
 
@@ -17942,7 +17957,7 @@ def _loopback_verdict_kind(res):
         return "wireless"
     if res.get("at_ceiling"):
         return "ceiling"
-    ratio = res.get("ratio_pct") or 0
+    ratio = _loopback_num(res.get("ratio_pct"))
     if res.get("negotiated_mbps") and ratio and ratio >= LOOPBACK_MIN_RATIO_PCT:
         return "consistent"
     for it in (res.get("issues") or []):
@@ -17976,8 +17991,8 @@ def _loopback_kind_text(kind, res):
                            "实际能力可能更高, 该数字不代表链路上限"),
                 "note": note, "why": note, "brief": LOOPBACK_TEXT_CEILING}
     if kind == "limited":
-        offered = float(res.get("offered_mbps") or 0)
-        rr_pct = int(round(float(res.get("return_ratio") or 0) * 100))
+        offered = _loopback_num(res.get("offered_mbps"))
+        rr_pct = int(round(_loopback_num(res.get("return_ratio")) * 100))
         if offered > 0 and offered < LOOPBACK_OFFER_MIN_MBPS:
             note = "%s (只施加 %.0f Mbps), 测得值是下限" % (LOOPBACK_TEXT_LIMITED, offered)
             hint = ("本次测量只施加 %.0f Mbps 负载 (需 ≥%.0f Mbps), 链路没有被压满, "
@@ -17998,7 +18013,7 @@ def _loopback_kind_text(kind, res):
                 "note": note, "why": note, "brief": "未压满链路, 仅为下限"}
     if kind == "consistent":
         return dict(empty, note="实测已达网卡协商速率的 %.0f%%"
-                    % float(res.get("ratio_pct") or 0))
+                    % _loopback_num(res.get("ratio_pct")))
     return empty
 
 
@@ -18031,8 +18046,8 @@ def _verdict_loopback(res):
     tail = _loopback_kind_text(_loopback_verdict_kind(res), res)["tail"]
     scope = res.get("scope") or "unknown"
     if scope == "access":
-        return "环回 %.1f Mbps (终端→网关, 对端在运营商接入侧)%s" % (mbps, tail)
-    return "环回 %.1f Mbps (终端→默认网关, 反映终端到网关这一段)%s" % (mbps, tail)
+        return "环回 %.1f Mbps (终端→网关, 对端在运营商接入侧)%s" % (_loopback_num(mbps), tail)
+    return "环回 %.1f Mbps (终端→默认网关, 反映终端到网关这一段)%s" % (_loopback_num(mbps), tail)
 
 
 def _metrics_loopback(res):
@@ -18047,11 +18062,11 @@ def _metrics_loopback(res):
         return out
     mbps = res.get("mbps")
     if mbps is not None:
-        out.append(("环回速率", "%.1f Mbps" % mbps, "ok"))
-    neg = res.get("negotiated_mbps") or 0
+        out.append(("环回速率", "%.1f Mbps" % _loopback_num(mbps), "ok"))
+    neg = _loopback_num(res.get("negotiated_mbps"))
     if neg:
         out.append(("网卡协商速率", "%.0f Mbps" % neg, "ok"))
-    ratio = res.get("ratio_pct") or 0
+    ratio = _loopback_num(res.get("ratio_pct"))
     # 实测/协商 只在测得值可对照时才有判断意义 (与出发现项的条件一致): 否则
     # tooltip 说「说明这一段有瓶颈」, 而同页章节结论说「无法判定瓶颈在哪一侧」——
     # 一页两套说法。
@@ -21914,7 +21929,8 @@ def _loopback_section(report, by_key):
     # 参考或下限, 拿它和使用侧比大小会得出反向的错误结论 (无线 0.8 Mbps 与
     # speedtest 0.5 Mbps 比 → 得出「接入侧更高」, 实际两个数都不能判读)。
     lb_judgeable = kind in LOOPBACK_JUDGEABLE_KINDS
-    lb_unjudgeable_why = "" if lb_judgeable else kind_text["why"]
+    # why 取值只来自常量与 %.0f 数字, 但仍是外部拼装的文本 → 统一过转义
+    lb_unjudgeable_why = "" if lb_judgeable else _html_esc(kind_text["why"])
 
     if spd_dl is not None:
         usage_val = "%.1f Mbps" % spd_dl
