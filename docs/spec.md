@@ -1,151 +1,187 @@
-# 环回测速判读口径修正（v1.26.5）· 需求规格
+# 判读口径横向修正（v1.26.6）· 需求规格
 
-> 本文件是**需求的唯一来源**。验收标准见 `docs/verify.md`。前一特性（GUI 首页紧凑化 +
-> 场景合并 v1.26.x）的 spec/verify 见 git 历史。
->
-> 2026-11-30 澄清已拍板（Simon），两个口径不再讨论：
->
-> 1. **计分口径：维持豁免，瓶颈报警告**。环回测速不参与健康分扣分（豁免名单不变）；
->    已确认瓶颈时模块状态改「警告」并计入需关注；未压满时状态仍为「完成」，
->    徽章改中性蓝「未压满」。
-> 2. **归因深度：加网卡计数做区分**。采样前后各读一次出口网卡的驱动计数，区分
->    「丢帧发生在本机网卡之后」与「本机收发侧有丢弃或错误」。
+> 本文件是**需求的唯一来源**。验收标准见 `docs/verify.md`。
+> 上一轮（环回测速判读口径修正 v1.26.5）的 spec/verify 见 git 历史（commit 1377a25 / 87a254f）。
+> 审计证据与全量缺陷清单见 `docs/judgement-audit-2026-11-30.md`。
 
 ## 目的
 
-环回测速的三种不可判读情形与一种异常情形各说各的话，不再出现「58.3 Mbps · 协商
-1000 Mbps · 已达本工具测量上限」这种并排自相矛盾的句子；已确认的瓶颈如实反映为
-「警告」；发现项按证据说明优先查哪里。
+除环回测速外，其余模块存在 19 条会直接误导现场装维的判读口径缺陷（绿徽章配异常级待办、
+工具失败被写成链路结论、全局最差值被用来描述当前对象、同一判据多套阈值并存）。
+本轮把**第 1 批 12 条 + 第 2 批 9 条**修掉，使每张模块卡的徽章、结论、发现项、待办、
+退出码五层互相自洽。
 
 **怎样看到生效**：
 
-- 终端：`py netpulse.py loopback --cli`（本机千兆有线环境）→ 诊断汇总行、模块结论、
-  环回章节结论三处的文案与状态按 §2、§3 变化；
-- GUI：报告页「模块明细」里环回测速一行的圆点颜色、徽章、结论句同上；
-- 单测：`py -3.13 tests/test_v1190_loopback.py` 全部通过。
+- 终端：`py netpulse.py <模块> --cli` → 模块结论行、诊断汇总行、退出码按 §2 的口径变化；
+- GUI：报告页「模块明细」该行圆点颜色、徽章、结论句同上；
+- 单测：`py -3.13 tests/test_v1190_loopback.py`（回归）+ 各模块新增用例全部通过；
+- 全量：`py -3.13 -m unittest discover -s tests` 全部通过。
 
-## 现状实测（2026-11-30，本机 Realtek PCIe GbE · 1 Gbps 全双工 · 有线）
+## 通用口径约定（本轮新增，写代码前定死）
 
-| 运行 | 测得 | 施加负载 | 回送比例 | 报告判定 | 状态 | 健康分 |
-|---|---|---|---|---|---|---|
-| Simon 那次（GUI） | 58.3 Mbps | 低于 400（按文案反推） | 未落盘 | 已达本工具测量上限 | 完成 | 100 |
-| 复跑 1（5 秒） | 89.9 Mbps | 457 Mbps | 19.7% | 终端到网关有瓶颈，仅 9% | 完成 | 不计分 |
-| 复跑 2（10 秒） | 93.8 Mbps | 532 Mbps | 17.6% | 终端到网关有瓶颈，仅 9% | 完成 | 不计分 |
-
-- 复跑期间网卡驱动计数：本机发出约 47.6 万帧，发送丢弃 0、错误 0，接收丢弃 0、
-  错误 0；网关只回送 17.6%。受限点在本机网卡之后。
-- 复跑时本机 CPU 占用 85%–100%；代码注释记录的发送能力为 820–900 Mbps。
-- `Get-NetAdapterStatistics` 没有 `SentPacketErrors` / `SentDiscardedPackets` 属性
-  （取值为空），正确属性名是 `OutboundPacketErrors` / `OutboundDiscardedPackets`。
-- `run_cmd` 有 5 秒命令缓存：同一命令在采样前后各执行一次，必须绕过缓存，否则
-  第二次读到的是第一次的值。
-
-## 范围
-
-### 1. 判读类别（唯一来源 `_loopback_verdict_kind(res)`）
-
-五处渲染、徽章与提示项都从这一处取类别，不再各写一套条件。按序命中即停：
-
-| 类别 | 判据 | 含义 |
+| 约定 | 内容 | 依据 |
 |---|---|---|
-| `failed` | 无结果、含 `error`、或无 `mbps` | 未测成 |
-| `wireless` | `is_wireless` | 无线接入，仅供参考 |
-| `ceiling` | `at_ceiling`（实测 ≥ 800 Mbps） | 已达工具上限 |
-| `consistent` | 有协商速率且实测/协商 ≥ 80% | 测得值与网卡协商速率相符 |
-| `bottleneck` | `issues` 含 `loopback.link_bottleneck` | 已确认瓶颈 |
-| `limited` | `load_limited` | 有线未压满，测得值是下限 |
-| `measured` | 其余 | 有测量依据，无协商速率可对照 |
+| C1 状态与发现项同源 | 探针的 `results["issues"]` 是状态判定的唯一输入；问题必须进 `issues`，不得只写 `errors` | AGENTS.md 第 10 条 |
+| C2 报告层消费探针 issue | `_issues_*` 必须读 `res["issues"]`，不得另写一套判据 | AGENTS.md 第 10 条 |
+| C3 工具产物 ≠ 链路结论 | 工具失败/受限只能写「未取到有效测量」，不得写「下载 0 Mbps 接近不可用」这类链路结论 | AGENTS.md 第 11 条 |
+| C4 判据与对象对齐 | 状态判定只能用在被描述对象上；全局/环境量纲的结论降为参考信息 | AGENTS.md 第 12 条 |
+| C5 权威字段优先 | `Get-NetAdapter.MediaType`、`.Virtual`、`Get-NetIPAddress` 优先于字符串匹配与关键字表 | AGENTS.md 第 13 条 |
+| C6 判据单一来源 | 同一判据只留一处定义；文案里的阈值必须等于触发阈值 | AGENTS.md 第 14 条 |
+| C7 严重度语言分层 | 状态判定路径用英文 `warning`/`critical`，报告渲染层用中文 `警告`/`异常`，不混用 | AGENTS.md 第 8 条 |
 
-「可与使用侧对照」= `consistent` / `bottleneck` / `measured`；其余三类写明原因并
-声明无法判定瓶颈在接入段还是互联网侧（scope=unknown 时不出现达标/不达标字样，不变）。
+## 范围 · 第 1 批：事实性错误（12 条）
 
-### 2. 文案（五处同源）
+不修会给出错误事实。判据：装维看了会做出什么错误动作？
 
-| 类别 | 模块结论后缀 | 关键指标 | 章节注释 / 结论原因 | 一页版摘要 |
-|---|---|---|---|---|
-| `wireless` | 不变 | 不变 | 不变 | 不变 |
-| `ceiling` | 不变（已达本工具测量上限，实际能力可能更高） | 不变 | 不变 | 不变 |
-| `limited` | （未压满链路，测得值是下限） | 结果可判性 = 未压满链路，仅为下限（warn），悬停说明见下 | 未压满链路（只施加 X Mbps），测得值是下限；或 未压满链路（施加 X Mbps 时网关回送了 Y%），测得值是下限 | 未压满链路，仅为下限 |
-| `consistent` | 无后缀 | 实测/协商 = N%（ok） | 章节注释追加「实测已达网卡协商速率的 N%」；章节结论沿用既有对照逻辑 | 无 |
-| `bottleneck` | 无后缀 | 实测/协商（warn）+ 受限位置（§4） | 章节结论的「优先查…」按 §4 取 | 无 |
-| `measured` | 无后缀 | 无 | 不变 | 无 |
+### M1 · linkspeed · `is_wifi` 改用 `media_type`
 
-- `limited` 两种写法的取舍：`offered_mbps` 低于 400 → 「只施加 X Mbps」，悬停说明
-  写「需 ≥400 Mbps … 关闭占用 CPU 的程序后重测」；`offered_mbps` ≥ 400 但网关回送
-  比例 ≥ 70% → 「施加 X Mbps 时网关回送了 Y%」，悬停说明写「链路没有被压满，
-  测得值是下限；重测或延长采样时长」；`offered_mbps` 为 0 或缺失 → 省略括号。
-- 任何类别下都不得同时出现「未压满链路」与「已达本工具测量上限」两句。
-- 一页版摘要行保持单行，A4 页数不变。
+- 现状：`netpulse.py:6329-6330` 用 `description`/`name` 字符串猜；`media_type` 已取到未用。
+- 要求：`is_wifi` 判定改为 `media_type` 含 `802.11`（`Get-NetAdapter.MediaType`）为准，
+  字符串匹配仅作兜底；两者一致时结果不变。
+- 期望：Intel AX211（`MediaType = Native 802.11`）被判 WiFi，档位走 WiFi 阈值
+  （≥150 Mbps 为 ok），不再报「有线 · 协商到百兆」。
 
-### 3. 状态、徽章与提示项
+### M3 · dhcp · 抢答必须进 `issues` 并升状态
 
-- `bottleneck`：探针返回 `Status.WARNING` → 状态「警告」。健康分不变（豁免名单与
-  扣分表都不动）；verdict 文案口径与诊断汇总的异常模块数照常计入「警告 1」；
-  CLI 退出码为 1（`compute_exit_code` 既有口径）。
-- `limited`：状态仍为「完成」；`_present_module` 写 `badge_text="未压满"`，
-  渲染层用既有 `.hint` 中性蓝样式（与 IPv6「提示」同一机制，不新增状态值）。
-- `limited` 同时产出信息级发现项 `loopback.not_saturated`（severity=INFO）：
-  文本「环回测速未压满链路（只施加了 X Mbps 负载 / 施加 X Mbps 时网关回送了
-  Y%），测得值是下限，本轮无法判定有无瓶颈」，补测过则追加「补测一次仍未压满」；
-  建议按上述两种情况取（CPU 占用 → 关闭占用程序后重测、换终端测；网关几乎全
-  回送 → 重测或延长采样时长）。它进入待办数据与模块详情，不进顶部需关注列表，
-  不计入需关注数（豁免模块的问题不标扣分，既有口径）。
-- `ceiling` / `wireless` 不产出该发现项。
+- 现状：`netpulse.py:5721-5724` 把抢答写进 `errors`；`determine_status` 只读 `issues`。
+- 要求：抢答写入 `issues`（severity `warning`），状态随之升「警告」；不进 `errors`。
+- 期望：模块卡结论不再是「正常」，待办清单出现该条目。
 
-### 4. 归因（仅 `bottleneck` 类别渲染）
+### M6 · lan · `_issues_lan` 必须读 `res["issues"]`
 
-- 新增 `_loopback_nic_stats(if_index)`：`Get-NetAdapter -InterfaceIndex N |
-  Get-NetAdapterStatistics`，取 `OutboundDiscardedPackets` / `OutboundPacketErrors` /
-  `ReceivedDiscardedPackets` / `ReceivedPacketErrors`。采样前后各读一次
-  （`use_cache=False`），差分记入 `metrics["nic"]`；任一次读取失败则 `nic=None`。
-- `metrics["limiter"]`：
+- 现状：`netpulse.py:19252-19273` 完全不读 `res["issues"]`（源码中 `res.get("issues")` 出现 0 次）。
+- 要求：`_issues_lan` 消费探针产出的 `issues`，按其 severity 渲染；
+  探针的「厂商未知」等**信息级事实**改为写 `disclosures`（不计问题），不升状态。
+- 期望：橙徽章的模块卡能说清为什么橙；待办条目数与「问题模块数」口径一致。
 
-| 值 | 判据 | 发现项说明与建议 |
-|---|---|---|
-| `beyond_nic` | 四项差分全为 0 | 本机网卡收发无丢弃无错误，网关只回送 R%：更可能是网关端口协商速率或回程转发能力，其次是线缆。建议顺序：查网关/交换机上本机所接端口 → 查网关 CPU → 以上无异常再换网线复核 |
-| `local_tx` | 发送丢弃或发送错误 > 0 | 实际上线的负载低于施加值。建议顺序：本机网卡与驱动（节能设置、驱动版本）→ 换网口 → 换网线复核 |
-| `local_rx` | 发送侧干净，接收丢弃或接收错误 > 0 | 接收方向链路质量有问题。建议顺序：换网线 → 确认 LAN 口为千兆 → 网关转发能力 |
-| `unknown` | 计数不可用 | 文案保守：终端与网关之间受限（线缆、网口协商、网关转发），三条建议并列（即现状文案） |
+### M7 · wifi · 干扰等级按客户端当前信道判定
 
-- 瓶颈发现项标题不变（「终端到网关这一段有瓶颈 (实测 X / 协商 Y, 仅 Z%)」），
-  说明与建议按 `limiter` 取；关键指标增加「受限位置」一行；
-  章节结论的「优先查…」：`beyond_nic` → 「网关/交换机端口」；`local_tx` / `local_rx`
-  → 「网线/网口」；其余 → 「网线/网口/网关」。
-- 发现项出不出、严重度、置信度的既有判据（五条件）不变。
+- 现状：`netpulse.py:6597-6604` 取全域最差信道的 score。
+- 要求：状态判定改用**客户端当前信道**的干扰分；环境最差信道降为参考信息
+  （信息级，不升状态、不扣分）；结论句里的「干扰等级」与「建议信道」必须来自同一频段同一信道。
+- 期望：客户端在干扰轻微的信道上，模块不报「严重干扰」，不升「异常」。
 
-### 5. 补测（抗抖动）
+### M8 · egress · 排除 Persistent Routes 行
 
-- 触发条件（全部成立）：首轮测量成功；有线接入；首轮未打满（回送比例 ≥ 70%）或
-  施加负载 < 400 Mbps；首轮实测 < 800 Mbps（已达工具上限的不补测，白花 3 秒）；
-  已用时长 < 0.45 × 模块超时。
-- 补测时长 `min(duration_s, 3)` 秒。补测成功且施加负载更高 → 采用补测结果；
-  否则保留首轮。`metrics["retried"]=True`，`metrics["first_offered_mbps"]` 记首轮值。
-- 网卡计数差分覆盖全部轮次（有一轮本机侧有丢弃即不算 `beyond_nic`，偏保守）。
+- 现状：`netpulse.py:9347` 要求 ≥4 列，把 `route print` 的 Persistent Routes 行当默认路由；
+  该行 Interface 列字面是 `Default`，再被 VPN 关键字表命中 → **真网关被标成「假网关（无害）」**。
+- 要求：默认路由解析与 `get_default_gateway`（`netpulse.py:4940`）统一为 ≥5 列；
+  持久路由行不计入默认路由。
+- 期望：本机真网关 `172.25.131.254` 出现在「真实默认路由」，不出现在「VPN 占位路由」。
 
-### 6. 超时
+### M9 · egress · 结论句按问题性质说话
 
-`_module_timeout("loopback")` 由 `30 + 3d` 改为 `45 + 3d`（吸收两次计数读取与一次补测）。
+- 现状：`netpulse.py:18690-18696` 对任何 warning/critical 恒输出「检测到多外网出口」。
+- 要求：结论句按实际问题类型分别表述（多出口 / 网关故障 / 第一跳无响应），
+  不把 ICMP 过滤说成多出口。
 
-### 7. 配套
+### M10 · egress · 补齐 issue type 的建议
 
-- 测试：更新 `tests/test_v1190_loopback.py` 中固化旧文案的断言，新增 §1–§6 的用例。
-- `AGENTS.md` 判级口径一节补「环回测速判读类别」一条。
-- `CHANGELOG.md` 新增 1.26.5；版本号三处同步（`APP_VERSION` / `version.json` / README 头部）。
+- 现状：`netpulse.py:18727-18739` 只覆盖 3 个 issue type，其余 5 个回落默认建议。
+- 要求：8 个 issue type 各自有对应建议文案，与探针自己写的 `impact` 不冲突。
 
-## 不做
+### B1 · speedtest · 产出 `issues` 与 `assessment`
 
-- 不改 `SCORE_EXEMPT_MODULES` 与 `SCORE_PENALTY`。
-- 不改发送机制（8 线程 `pcap_sendpacket`）；批量发送（`pcap_sendqueue`）列为后续可选项。
-- 无线分支的文案与徽章不变。
-- `linkspeed` 模块与盯障 `_nic_err_snapshot` 读取了不存在的 `SentPacketErrors` /
-  `SentDiscardedPackets`（发送侧计数恒为 0）—— 不在本次范围，交付时报告，由 Simon 决定。
-- 不提交、不推送、不发版。
+- 现状：`netpulse.py:7087-7108` 的 results 无 `issues`、无 `assessment` → 状态恒「完成」。
+- 要求：`SpeedTester.detect()` 按实测结果产出 `issues`（英文 severity）与 `assessment`；
+  状态由 `determine_status` 得出，与报告层一致。
+- 期望：下载速率不达标时徽章不再是绿色「完成」，健康分与退出码随之变化。
 
-## 风险与对策
+### B2 · speedtest · 工具失败不写成链路结论
 
-| 风险 | 对策 |
-|---|---|
-| 两次计数读取与补测增加耗时（正常约 +3~6 秒） | 超时基数 30→45；补测受「已用时长 < 0.45 × 超时」约束 |
-| 一页版摘要行变宽破坏 A4 页数 | 「未压满链路，仅为下限」与原句相差 1 字；交付前跑 `tests/_a4_pagecheck.py cur` |
-| golden 基线不含环回数据，应逐字节不变 | 改完跑 `tests/test_report_golden.py`，红则审 diff |
-| 归因把线缆问题误判成网关问题 | 文案写「更可能」并保留线缆为第二条建议；本机侧有计数即判本机侧 |
+- 现状：`netpulse.py:19194-19199` 在 HTTP 源全失败（`download_mbps = 0.0`）时判「接近不可用」，
+  同卡 Ookla 成功时结论行显示 300 Mbps，两个数并存。
+- 要求：区分「工具未取到测量」与「测得低速」；前者写「未取到有效测量（工具失败）」并
+  不产出速率类结论项，指标显示「—」；后者照常按阈值判。
+
+### B3 · bufferbloat · 负载下全丢包不得判优秀
+
+- 现状：`netpulse.py:10282-10283` 只取 `loaded_ping["avg_ms"]`，不看 `loss_pct`；
+  全丢包时 `avg_ms = 0` → bloat 为负 → 判「A (优秀, 无 Bufferbloat)」。
+- 要求：负载期丢包 ≥ 阈值（沿用既有丢包判据）时判为**负载下不可用**，升状态并产出发现项，
+  不进入「优秀」分支。
+
+### B4 · bufferbloat · issues 改为 dict 带 severity
+
+- 现状：`netpulse.py:10308-10314` 的 issues 是裸字符串 → `determine_status`（`16440`）一律按「警告」处理。
+- 要求：issues 改为 `{"severity": ..., "text"/"message": ...}` 形式，severity 与探针自述一致，
+  使状态、扣分、徽章、报告层、根因五层同源。
+
+### B7 · iperf3 · 产出 `issues` 与 `assessment`
+
+- 现状：`netpulse.py:8582-8604` 的 results 无 issues/assessment → 状态恒「完成」。
+- 要求：同 B1。单向失败（下载成功上传失败）时状态如实反映。
+
+## 范围 · 第 2 批：口径分裂（9 条）
+
+同一判据多处并存，改一处不会跟。
+
+### M2 · linkspeed · 档位阈值与 issue 阈值同源
+
+- 现状：issue 阈值用 `LINKSPEED_*_WARN`（`6420`/`6428`），档位 level 用 `LINKSPEED_*_OK`
+  （`18283`/`18307`）—— 中间区间（有线 100~1000 / WiFi 54~150）不产 issue，徽章却绿。
+- 要求：档位判 warn 的同一条件下探针必须产 issue（severity `warning`），徽章、待办、扣分随之。
+- 期望：千兆端口协商到百兆时，徽章为「警告」并进待办清单。
+
+### M4 · dhcp · `scapy+fallback` 降级必须提示
+
+- 现状：`netpulse.py:5713` 的 method 三值（`scapy` / `scapy+fallback` / `ipconfig`），
+  报告层 `18578` 只认 `"ipconfig" in method`，漏掉 `scapy+fallback`。
+- 要求：三种 method 的完整度差异如实呈现；`scapy+fallback`（完整检测未获响应）要提示，
+  不写「正常」。
+
+### M5 · dhcp · 建议文案按实际场景
+
+- 现状：`netpulse.py:18605-18608` 对所有 `errors` 一律给「安装 scapy + Npcap 启用完整检测」，
+  而抢答正是靠 scapy 检出的。
+- 要求：建议按 error 内容匹配；已装 scapy 时不再建议装。
+
+### B5 · bufferbloat · bloat 边界统一
+
+- 现状：探针 `>30` 不记 issue（`10313`）、报告层 `>=30` 记警告（`18203`）、根因 `>=30` 触发（`1927`）。
+- 要求：三处取同一阈值同一比较符，边界值行为一致。
+
+### B6 · iperf3 · UDP 模式不判吞吐
+
+- 现状：`netpulse.py:8502` UDP 固定 `-b 1M` 发包，`19228` 的吞吐判据在 UDP 下仍生效。
+- 要求：吞吐类判据仅在 TCP 模式生效；UDP 模式改判丢包/抖动。
+
+### B8 · gateway · 抖动文案阈值正确
+
+- 现状：`netpulse.py:1160-1175` 的 `jitter >= 50` 分支文案写「超过阈值 20ms」。
+- 要求：文案里的阈值等于实际触发阈值；废弃实现 `GatewayTester`（`5826`/`5833`）同步修正或删除。
+
+### B9 · tcpcc · 同一问题只报一个并发级别
+
+- 现状：探针 issue（`12981-12994`）升序遍历取到最低级就 `break`，结论（`19416-19425`）取最高级。
+- 要求：两侧取同一级别。
+
+### X1 · 三模块 · 虚拟口判定收敛为单一来源
+
+- 现状：`_VPN_INTERFACE_KEYWORDS`（`619`）、`_VIRTUAL_IFACE_KEYWORDS`（`10357`）、
+  `LINKSPEED_VIRTUAL_KEYWORDS`（`18231`）三份互不相同；权威的 `Get-NetAdapter.Virtual` 已在 `5473` 取到。
+- 要求：收敛为一份判定函数，优先用 `Get-NetAdapter.Virtual`，关键字表只作兜底。
+
+### X2 · 全仓 · `THRESHOLDS` 死配置处理
+
+- 现状：`THRESHOLDS` 里 speedtest / bufferbloat / tcpcc / external 四份配置无任何代码读取，
+  实际阈值散落硬编码。
+- 要求：本轮涉及的模块，其阈值改由 `THRESHOLDS` 统一提供，报告层与探针读同一处；
+  本轮不涉及的模块，其死配置从表中删除或标注。
+
+## 范围 · 不在本轮
+
+- 第 3 批（呈现层，约 32 条）与第 4 批（结构性重构）。
+- 补审新增项（`docs/judgement-audit-2026-11-30.md` 追加章节后并入）。
+- 环回测速本身（已在 v1.26.5 完成）。
+
+## 约束
+
+- 不新增 `LAST_RUN` 全局依赖。
+- 状态与配色仍以 `STATUS_KEY` / `STATUS_COLORS` 为唯一来源。
+- HTML 文本节点走 `_html_esc`，属性值走 `_html_attr`。
+- 豁免名单不变（`iperf3` / `ipv6` / `proxy` / `nattype` / `loopback`），豁免模块仍不扣分，
+  但发现项照常进待办清单。
+- 每个改动配一条回归用例；既有断言若与新口径冲突，按新口径改断言并在提交信息里说明。
+- 报告改版后跑 `tests/test_report_golden.py`（红则审 diff，不得直接 bless）。
