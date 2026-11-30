@@ -1170,6 +1170,12 @@ def probe_gateway_v2(count=20, callback=None):
     loss = ping_result["loss_pct"]
     jitter = ping_result.get("jitter_ms", 0)
     ttl = ping_result.get("ttl")
+    # v1.26.6 (X2): 网关判据取自 THRESHOLDS (唯一来源) —— 原先代码里写死
+    # 丢包 1/5、抖动 20/50, 而表里写的是丢包 1/5、抖动 5/20; 技术附录
+    # (客户可见) 因此与实际判定对不上。
+    _GW_TH = THRESHOLDS["gateway"]
+    _GW_LOSS = _GW_TH["ping.loss_pct"]
+    _GW_JIT = _GW_TH["ping.jitter_ms"]
 
     # --- assessment (与 GatewayTester 完全一致) ---
     if loss > 5 and avg > 10:
@@ -1210,7 +1216,7 @@ def probe_gateway_v2(count=20, callback=None):
             confidence=0.9,
             recommendations=["如果频繁出现卡顿, 可检查网线质量或考虑 5GHz WiFi"],
         ))
-    if loss >= 5:
+    if loss >= _GW_LOSS["err"]:
         issues.append(Issue(
             id="gateway.packet_loss", severity=Severity.CRITICAL,
             title=f"网关丢包 {loss}%",
@@ -1218,7 +1224,7 @@ def probe_gateway_v2(count=20, callback=None):
             confidence=0.95,
             recommendations=["检查网线/WiFi 信号; 排除路由器/交换机过载"],
         ))
-    elif loss >= 1:
+    elif loss >= _GW_LOSS["warn"]:
         issues.append(Issue(
             id="gateway.packet_loss", severity=Severity.MEDIUM,
             title=f"网关丢包 {loss}%",
@@ -1226,20 +1232,22 @@ def probe_gateway_v2(count=20, callback=None):
             confidence=0.9,
             recommendations=["检查网线/WiFi 信号; 排除路由器/交换机过载"],
         ))
-    if jitter >= 50:
+    # v1.26.6 (X2): 抖动阈值取自 THRESHOLDS (唯一来源) —— 原先这里写死
+    # 20/50, 而表里写的是 5/20, 附录 (客户可见) 因此与实际判定矛盾。
+    if jitter >= _GW_JIT["err"]:
         issues.append(Issue(
             id="gateway.jitter", severity=Severity.CRITICAL,
             # v1.26.6 (B8): 文案里的阈值必须等于实际触发阈值 —— 原先 ≥50ms
             # 走本分支却写「超过阈值 20ms」, 装维按 20ms 去核对会以为误报。
-            title=f"网关抖动 {jitter}ms 超过阈值 50ms",
+            title=f"网关抖动 {jitter}ms 超过阈值 {_GW_JIT['err']}ms",
             description="视频会议卡顿、VoIP 通话断续、在线游戏跳ping",
             confidence=0.9,
             recommendations=["优先排查 WiFi 信号/网线质量; 路由器 QoS 设置可能也有影响"],
         ))
-    elif jitter >= 20:
+    elif jitter >= _GW_JIT["warn"]:
         issues.append(Issue(
             id="gateway.jitter", severity=Severity.MEDIUM,
-            title=f"网关抖动 {jitter}ms 超过阈值 20ms",
+            title=f"网关抖动 {jitter}ms 超过阈值 {_GW_JIT['warn']}ms",
             description="视频会议卡顿、VoIP 通话断续、在线游戏跳ping",
             confidence=0.9,
             recommendations=["优先排查 WiFi 信号/网线质量; 路由器 QoS 设置可能也有影响"],
@@ -5805,9 +5813,33 @@ class DHCPDetector:
             })
         # v1.26.6 (M4): 完整检测 (scapy 可用) 却没收到任何 Offer 时, 结果不可信
         # —— 原先与「ipconfig 降级」共用一句「正常」。
+        # v1.26.6 (审查建议 8): 只改结论句不够 —— 徽章仍是绿的「完成」, 与
+        # 「结果不完整」自相矛盾 (与本轮 D-17「无证据不写未发现」同一口径)。
+        # 这里补一条 warning 级 issue, 状态随之升「警告」。
         if method == "scapy+fallback":
             errors.append("完整检测未收到任何 DHCP Offer (可能被防火墙拦截), "
                           "结果不完整")
+            issues.append({
+                "type": "dhcp_incomplete",
+                "severity": "warning",
+                "message": "DHCP 完整检测未收到任何 Offer, 结果不完整",
+                "detail": ("完整检测 (scapy) 已执行但没收到任何 DHCP Offer —— "
+                           "可能是防火墙拦了 DHCP 广播; 本轮无法判断是否存在"
+                           "多服务器干扰或抢答"),
+            })
+        # v1.26.6 (审查建议 9): summary 不得与发现项矛盾 —— 降级时不再写「正常」。
+        _tail = ""
+        if interference:
+            _tail += " — 存在多服务器干扰!"
+        if dhcp_conflict:
+            _tail += " — 检测到 DHCP 抢答!"
+        if not _tail:
+            if method == "scapy+fallback":
+                _tail = " — 结果不完整 (完整检测未收到任何 Offer)"
+            elif method == "ipconfig":
+                _tail = " — 已降级检测 (scapy 未安装, 仅能看到当前 DHCP 服务器)"
+            else:
+                _tail = " — 正常"
         self.results = {
             "servers": servers,
             "interference": interference,
@@ -5818,9 +5850,7 @@ class DHCPDetector:
             "errors": errors,
             "issues": issues,
             "timestamp": datetime.now().isoformat(),
-            "summary": f"发现 {len(servers)} 个 DHCP 服务器" +
-                       (" — 存在多服务器干扰!" if interference else "") +
-                       (" — 检测到 DHCP 抢答!" if dhcp_conflict else " — 正常"),
+            "summary": f"发现 {len(servers)} 个 DHCP 服务器" + _tail,
         }
         if callback:
             callback(self.results["summary"])
@@ -5907,18 +5937,21 @@ class GatewayTester:  # @deprecated v1.2.0 (B7): 已迁移到 probe_gateway_v2 (
                 "detail": "丢包会直接导致网页加载失败、视频卡顿",
                 "action": "检查网线/WiFi 信号; 排除路由器/交换机过载",
             })
-        if jitter >= 50:
+        # v1.26.6 (X2): 抖动阈值同样取自 THRESHOLDS (与 probe_gateway_v2 同源),
+        # 不再在这里另写一份 50/20。
+        _gw_jit = THRESHOLDS["gateway"]["ping.jitter_ms"]
+        if jitter >= _gw_jit["err"]:
             issues.append({
                 "type": "gateway_jitter", "severity": "critical",
                 # v1.26.6 (B8): 文案阈值 = 触发阈值 (与 probe_gateway_v2 同源)
-                "message": f"网关抖动 {jitter}ms 超过阈值 50ms",
+                "message": f"网关抖动 {jitter}ms 超过阈值 {_gw_jit['err']}ms",
                 "detail": "视频会议卡顿、VoIP 通话断续、在线游戏跳ping",
                 "action": "优先排查 WiFi 信号/网线质量; 路由器 QoS 设置可能也有影响",
             })
-        elif jitter >= 20:
+        elif jitter >= _gw_jit["warn"]:
             issues.append({
                 "type": "gateway_jitter", "severity": "warning",
-                "message": f"网关抖动 {jitter}ms 超过阈值 20ms",
+                "message": f"网关抖动 {jitter}ms 超过阈值 {_gw_jit['warn']}ms",
                 "detail": "视频会议卡顿、VoIP 通话断续、在线游戏跳ping",
                 "action": "优先排查 WiFi 信号/网线质量; 路由器 QoS 设置可能也有影响",
             })
@@ -7275,9 +7308,14 @@ class SpeedTester:
                 "detail": "本次未获得任何有效速率样本, 无法据此判断宽带是否达标",
             })
         else:
-            assessment = "测速正常"
+            assessment = "测速速率正常"
+            # v1.26.6 (审查建议 9): assessment 不得与发现项矛盾 —— 原先恒写
+            # 「测速正常」, 而 issues 里可能是 critical (下载 0.5 Mbps),
+            # JSON 消费者读到的是自相矛盾的两个字段。
+            rate_level = "ok"
             if isinstance(eff_down, (int, float)):
                 if eff_down < th_st["download_mbps"]["err"]:
+                    rate_level = "err"
                     issues.append({
                         "type": "download_critical",
                         "severity": "critical",
@@ -7285,6 +7323,7 @@ class SpeedTester:
                         "detail": "基本无法正常上网",
                     })
                 elif eff_down < th_st["download_mbps"]["warn"]:
+                    rate_level = "warn"
                     issues.append({
                         "type": "download_low",
                         "severity": "warning",
@@ -7293,12 +7332,18 @@ class SpeedTester:
                     })
             if isinstance(eff_up, (int, float)) \
                     and eff_up < th_st["upload_mbps"]["warn"]:
+                if rate_level == "ok":
+                    rate_level = "warn"
                 issues.append({
                     "type": "upload_low",
                     "severity": "warning",
                     "message": f"上传速率仅 {eff_up} Mbps",
                     "detail": "视频通话上传卡、网盘备份慢",
                 })
+            if rate_level == "err":
+                assessment = "测速速率严重不足"
+            elif rate_level == "warn":
+                assessment = "测速速率偏低"
         if grade_text in ("D", "F"):
             issues.append({
                 "type": "bufferbloat_grade",
@@ -7337,9 +7382,16 @@ class SpeedTester:
         up_str = f"↑{format_speed(upload)}" if upload is not None else "↑未测"
         est_str = f", 预估宽带 {est['text']}" if est else ""
         bb_str = f", 缓冲膨胀 {grade_text}" if idle_rtt is not None else ""
-        results["summary"] = (f"测速 ({'+'.join(method_bits)}): "
-                              f"↓{format_speed(download)}, {up_str}"
-                              f"{est_str}{bb_str}")
+        # v1.26.6 (B2 定稿): 没测到时结论句不得写「↓0.0 Mbps」——
+        # 那是把「工具失败」写成「测到 0 兆」, 装维会照着去查带宽。
+        if not measured:
+            results["summary"] = (f"测速 ({'+'.join(method_bits)}): "
+                                  f"未取到有效测速结果 (测速源全部失败)"
+                                  f"{bb_str}")
+        else:
+            results["summary"] = (f"测速 ({'+'.join(method_bits)}): "
+                                  f"↓{format_speed(download)}, {up_str}"
+                                  f"{est_str}{bb_str}")
 
         # ⑤ 报告保存 (在 summary 赋值之后, 保证 JSON 快照完整)
         if save_report:
@@ -12431,8 +12483,53 @@ class ProxyDetector:
         "12306.cn", "www.12306.cn", "icloud.com", "www.icloud.com",
     ))
 
+    # v1.26.6 (C-12 定稿): hosts 条目分三级判定。原先只有「名单内/名单外」
+    # 两档, 名单外一律按劫持上报 —— 实机把 Docker Desktop、Kubernetes、
+    # 企业接入 agent、软件自写的授权域名 (xmind/navicat) 全报成「异常级
+    # hosts 劫持」, 建议还写「删除对应行」, 照做会直接搞坏这些软件。
+    # 这是本轮引入的误报, 由独立验证在实机上抓到。
+    #
+    # 三档判据 (证据强度从高到低):
+    #   1. 劫持 (critical): 已知公网站名表里的域名被指到私网/回环 —— 高置信度,
+    #      「访问该网站会进黑洞」是直接后果。
+    #   2. 可疑 (warning): 名单外域名被指到**私网地址**(非回环)。指向另一台
+    #      内网机器比指向 127.0.0.1 更可疑, 但仍可能是用户自建映射。
+    #   3. 软件自建 (info): 名单外域名被指到**回环地址** —— 实测绝大多数是
+    #      软件自写 (授权校验/加速器/企业 agent), 只作提示, 不建议直接删。
+    # 能识别为软件自建特征的域名 (docker/k8s/localhost 家族) 根本不报。
+    SOFTWARE_MAPPING_DOMAINS = frozenset((
+        "localhost", "localhost.localdomain", "broadcasthost",
+        "ip6-localhost", "ip6-loopback", "ip6-allnodes", "ip6-allrouters",
+    ))
+    LOCAL_DOMAIN_SUFFIXES = (
+        ".localhost", ".local", ".localdomain", ".home.arpa", ".internal",
+        ".test", ".invalid", ".example", ".lan", ".home",
+    )
+
+    def _is_software_mapping_domain(self, domain):
+        """hosts 里的域名是否属于「软件自建映射」的特征域名。
+
+        命中即**不报** —— Docker Desktop (host.docker.internal)、Kubernetes
+        (kubernetes.docker.internal)、WSL、mDNS 设备名都会往 hosts 里写这类行,
+        它们是功能的一部分, 不是劫持。
+        """
+        d = (domain or "").lower().rstrip(".")
+        if not d:
+            return True
+        if d in self.SOFTWARE_MAPPING_DOMAINS:
+            return True
+        for suf in self.LOCAL_DOMAIN_SUFFIXES:
+            if d.endswith(suf):
+                return True
+        for key in ("docker.internal", "docker.for.mac.localhost",
+                    "docker.for.win.localhost", "kubernetes.default"):
+            if d.endswith("." + key) or d.startswith(key + "."):
+                return True
+        return False
+
     def _read_hosts(self):
-        out = {"total_entries": 0, "hijacked": [], "suspicious": []}
+        out = {"total_entries": 0, "hijacked": [], "suspicious": [],
+               "software_maps": []}
         path = os.path.join(os.environ.get("SYSTEMROOT", r"C:\Windows"),
                             r"System32\drivers\etc\hosts")
         try:
@@ -12455,18 +12552,31 @@ class ProxyDetector:
                 try:
                     addr = ipaddress.ip_address(ip)
                     bad = addr.is_private or addr.is_loopback
+                    loopback = addr.is_loopback
                 except ValueError:
                     bad = True                # 不是合法 IP 的映射更可疑
+                    loopback = False
                 entry = {"domain": h, "ip": ip}
-                # v1.26.6 (C-12): KNOWN_DOMAINS 只用来区分「已知软件映射」与
-                # 「名单外域名」, 不能用来**跳过**检查 —— 原先名单外的域名直接
+                # v1.26.6 (C-12 定稿): KNOWN_DOMAINS 只用来区分「已知公网站名」
+                # 与「名单外域名」, 不能用来**跳过**检查 —— 原先名单外的域名直接
                 # continue, 于是劫持任意业务域名 (api.xxx.com / mail.163.com)
                 # 都查不出来, 卡片照旧报绿色「干净」, 装维据此把真正的根因排除。
-                if bad:
-                    out["hijacked"].append(entry)
-                elif not known:
-                    # 名单外的公网映射: 多半是用户自建, 但值得看一眼
-                    out["suspicious"].append(entry)
+                # 但也不能反过来把名单外一律判劫持 —— 实机把 Docker/K8s/
+                # 企业 agent/软件授权域名全报成异常级劫持。故按证据强度分三档:
+                if not bad:
+                    # 指向公网: 名单外的算可疑 (用户自建映射, 值得看一眼)
+                    if not known:
+                        out["suspicious"].append(entry)
+                    continue
+                if self._is_software_mapping_domain(h):
+                    # 软件自建映射 (docker/k8s/localhost 家族) → 根本不报
+                    continue
+                if known:
+                    out["hijacked"].append(entry)          # 已知公网站名 → 私网/回环
+                elif loopback:
+                    out["software_maps"].append(entry)     # 指回本机: 多为软件自写
+                else:
+                    out["suspicious"].append(entry)        # 指到内网另一台机器
         return out
 
     # ── 代理可用性探测: TCP 可达 + 经代理转发 + 直连对照 ──
@@ -12630,7 +12740,17 @@ class ProxyDetector:
         for e in hosts_check.get("suspicious", []):
             issues.append({"type": "hosts_suspicious", "severity": "warning",
                            "message": f"hosts 可疑覆盖: {e['domain']} → {e['ip']}",
-                           "detail": "正常使用不需要在 hosts 里写知名域名, 疑似软件/人为篡改"})
+                           "detail": "该域名被指向内网地址; 若不是你自己配的, "
+                                     "确认是否有软件或他人改过 hosts"})
+        # v1.26.6 (C-12 定稿): 指向回环的名单外域名多为软件自写 (授权校验/
+        # 加速器/企业 agent), 只作信息级提示, **不建议直接删除** ——
+        # 实测本机 8 条里 4 条属这类, 早先一律判「异常级劫持」会误导装维
+        # 去删掉正在使用的软件映射。
+        for e in hosts_check.get("software_maps", []):
+            issues.append({"type": "hosts_software_map", "severity": "info",
+                           "message": f"hosts 指向本机: {e['domain']} → {e['ip']}",
+                           "detail": "多为软件自建映射 (授权校验/加速器/企业接入 agent), "
+                                     "一般无需处理; 若某网站打不开, 再确认这条映射是谁写的"})
         total_hosts = hosts_check.get("total_entries", 0)
         if total_hosts > 30:
             issues.append({"type": "hosts_bulk", "severity": "info",
@@ -12952,8 +13072,10 @@ class WebPageTester:
     DNS_TIMEOUT, TCP_TIMEOUT, TLS_TIMEOUT, TTFB_TIMEOUT = 5, 5, 8, 10   # 秒
     BUDGET_S = 60            # 单目标总预算 (含全部重定向跳)
     # "慢但通"issue 化阈值: 此前全部成功时再慢也不产生 issue → 模块"完成" 0 扣分。
-    # 与 THRESHOLDS["web"] / _metrics_web 的客户视角配色同值, 改这里须三处同步。
-    TTFB_WARN_MS, TTFB_ERR_MS = 500, 2000
+    # v1.26.6 (X2): 首字节阈值原先在这里写死 500/2000、报告层又写一遍
+    # 500/2000, 而 THRESHOLDS["web"]["avg_ttfb_ms"] 是死配置 —— 三处各写各的,
+    # 改一处不会跟。现统一读 WEB_TTFB_WARN_MS / WEB_TTFB_ERR_MS
+    # (定义在 THRESHOLDS 之后, 运行时取值)。
     DNS_WARN_MS, TCP_WARN_MS, TLS_WARN_MS = 200, 500, 500
 
     def __init__(self):
@@ -13174,27 +13296,27 @@ class WebPageTester:
                           else "网页访问异常")
         elif ok_count < total:
             assessment = "网页访问一般"
-        elif avg["ttfb_ms"] is not None and avg["ttfb_ms"] >= self.TTFB_ERR_MS:
+        elif avg["ttfb_ms"] is not None and avg["ttfb_ms"] >= WEB_TTFB_ERR_MS:
             assessment = "网页访问严重缓慢"
-        elif avg["ttfb_ms"] is not None and avg["ttfb_ms"] >= self.TTFB_WARN_MS:
+        elif avg["ttfb_ms"] is not None and avg["ttfb_ms"] >= WEB_TTFB_WARN_MS:
             assessment = "网页访问偏慢"
         else:
             assessment = "网页访问正常"
         # 模块级"慢"升格 (放在 per-record 之前: 全部成功时它是唯一/首要发现)
         if avg["ttfb_ms"] is not None:
-            if avg["ttfb_ms"] >= self.TTFB_ERR_MS:
+            if avg["ttfb_ms"] >= WEB_TTFB_ERR_MS:
                 issues.append({
                     "type": "web_slow", "severity": "critical",
                     "message": (f"网页访问严重缓慢 (平均首字节 {avg['ttfb_ms']:.0f}ms, "
-                                f"阈值 {self.TTFB_ERR_MS}ms)"),
+                                f"阈值 {WEB_TTFB_ERR_MS}ms)"),
                     "detail": "所有目标均可达但首字节普遍超阈值, 体验接近不可用; "
                               "多为带宽不足或链路绕路, 结合测速与 route 定位",
                 })
-            elif avg["ttfb_ms"] >= self.TTFB_WARN_MS:
+            elif avg["ttfb_ms"] >= WEB_TTFB_WARN_MS:
                 issues.append({
                     "type": "web_slow", "severity": "warning",
                     "message": (f"网页访问偏慢 (平均首字节 {avg['ttfb_ms']:.0f}ms, "
-                                f"阈值 {self.TTFB_WARN_MS}ms)"),
+                                f"阈值 {WEB_TTFB_WARN_MS}ms)"),
                     "detail": "目标可达但首字节偏慢, 多为链路绕路/服务端慢/带宽不足",
                 })
         for seg_key, seg_type, seg_label, seg_warn in (
@@ -13237,7 +13359,7 @@ class WebPageTester:
             elif stage == "http":
                 issues.append({"type": "http_fail", "severity": "warning",
                                "message": f"HTTP 请求失败 ({url}): {err}", "detail": ""})
-            elif isinstance(r.get("ttfb_ms"), (int, float)) and r["ttfb_ms"] >= 2000:
+            elif isinstance(r.get("ttfb_ms"), (int, float)) and r["ttfb_ms"] >= WEB_TTFB_ERR_MS:
                 issues.append({"type": "ttfb_slow", "severity": "warning",
                                "message": f"首字节慢 ({url}: {r['ttfb_ms']:.0f}ms)",
                                "detail": "DNS/TCP/TLS 均正常时多为服务端或链路慢"})
@@ -13260,12 +13382,26 @@ class WebPageTester:
                        "cert_soon"}
         _FAIL_TYPES = {"dns_fail", "tcp_fail", "tls_fail", "tls_cert_fail",
                        "http_fail", "http_status_error", "cert_expire"}
+        # v1.26.6 (D-21 定稿): 结论句要**点名慢在哪一段**, 不能只给数量 ——
+        # 「1 项指标偏慢」并着「平均首字节 37ms」会把装维引去查首字节,
+        # 而实际慢的是 TLS 握手 (实测 553ms)。
+        _SLOW_LABEL = {"web_slow": "首字节", "ttfb_slow": "首字节",
+                       "dns_slow": "DNS 解析", "tcp_slow": "TCP 连接",
+                       "tls_slow": "TLS 握手", "cert_soon": "证书"}
+        slow_names = []
+        for i in issues:
+            if i.get("type") in _SLOW_TYPES:
+                lb = _SLOW_LABEL.get(i.get("type"), "")
+                if lb and lb not in slow_names:
+                    slow_names.append(lb)
         n_slow_issue = sum(1 for i in issues if i.get("type") in _SLOW_TYPES)
         n_fail_issue = sum(1 for i in issues if i.get("type") in _FAIL_TYPES)
         _parts = []
         if n_fail_issue:
             _parts.append(f"{n_fail_issue} 个目标异常")
-        if n_slow_issue:
+        if slow_names:
+            _parts.append("、".join(slow_names) + "偏慢")
+        elif n_slow_issue:
             _parts.append(f"{n_slow_issue} 项指标偏慢")
         # 只有慢项时写「可达」而不是「正常」—— 目标都连上了, 但某一段慢,
         # 说「正常」会与徽章(警告)打架 (D-21)。
@@ -18086,7 +18222,10 @@ THRESHOLDS = {
                           "lower_better": True},
         "ping.loss_pct": {"warn": 1,   "err": 5,   "unit": "%",  "label": "丢包率",
                           "lower_better": True},
-        "ping.jitter_ms":{"warn": 5,   "err": 20,  "unit": "ms", "label": "抖动",
+        # v1.26.6 (X2): 抖动阈值原先表里写 5/20、代码里是 20/50 —— 附录
+        # (客户可见) 与实际判定对不上。现以代码的实际值为准写进表, 探针与
+        # 指标卡都读这一处。
+        "ping.jitter_ms":{"warn": 20,  "err": 50,  "unit": "ms", "label": "抖动",
                           "lower_better": True},
         "ping.max_ms":   {"warn": 100, "err": 300, "unit": "ms", "label": "最大延迟",
                           "lower_better": True},
@@ -18096,8 +18235,13 @@ THRESHOLDS = {
                            "lower_better": True},
         "avg_loss_pct":   {"warn": 1,   "err": 5,   "unit": "%",  "label": "平均丢包",
                            "lower_better": True},
-        "tcp_ok_count":   {"warn_total": 1, "unit": "个", "label": "TCP 可达数",
-                           "lower_better": False},
+        # v1.26.6 (审查建议 11): 补 err_total —— 原先只有 warn_total, 附录
+        # 「TCP 可达数」行的异常阈值列是「—」(半成品), 读者以为该判据没生效。
+        # 阈值语义是「**最低可达个数**」(不是「越低越差」): 0 个判异常,
+        # 有可达但没全部可达判警告, 全部可达才正常。方向单独写清。
+        "tcp_ok_count":   {"warn_total": 1, "err_total": 0, "unit": "个",
+                           "label": "TCP 可达数", "lower_better": False,
+                           "direction": "越高越好 (0 个判异常, 未全通判警告)"},
     },
     "dns": {
         "avg_time_ms":    {"warn": 50,  "err": 200, "unit": "ms", "label": "平均响应",
@@ -18142,6 +18286,15 @@ THRESHOLDS = {
                           "lower_better": False},
     },
 }
+
+# v1.26.6 (X2): 网页首字节阈值 —— 全仓唯一来源。
+# 原先 WebPageTester 里写死 500/2000、报告层再写一遍 500/2000, 而
+# THRESHOLDS["web"]["avg_ttfb_ms"] 是没人读的死配置 —— 三处各写各的, 改
+# 一处不会跟, 技术附录 (客户可见) 显示的阈值与实际判定也可能对不上。
+# 现改为: 阈值表 → 下面两个常量 → 探针与报告层都用它们。
+# (常量定义在 THRESHOLDS 之后, 类体在运行时按全局查找取值。)
+WEB_TTFB_WARN_MS = THRESHOLDS["web"]["avg_ttfb_ms"]["warn"]
+WEB_TTFB_ERR_MS = THRESHOLDS["web"]["avg_ttfb_ms"]["err"]
 
 # 每个模块的"客户视图"配置: 一句话结论怎么拼、关键指标取哪几个、
 # 阈值提示怎么写。统一格式:
@@ -18263,15 +18416,18 @@ def _metrics_external(res):
                      th_ext["avg_loss_pct"]["err"])))
     # TCP 可达: 没有有效探测目标 (tcp_total<=0) 不得判「全部可达」——
     # 0/0 判 ok 是边界态, 装维会据此认为目标服务全部正常。
-    tcp_min = th_ext["tcp_ok_count"]["warn_total"]
+    # v1.26.6 (审查建议 11): 阈值语义是「最低可达个数」——
+    # 低于 err_total (0 个) 判异常; 达到 warn_total (1 个) 但没全部可达判警告。
+    tcp_warn = th_ext["tcp_ok_count"]["warn_total"]
+    tcp_err = th_ext["tcp_ok_count"]["err_total"]
     if tcp_total <= 0:
         tcp_lvl = "err"
     elif tcp_ok >= tcp_total:
         tcp_lvl = "ok"
-    elif tcp_ok >= tcp_min:
-        tcp_lvl = "warn"
-    else:
+    elif tcp_ok <= tcp_err or tcp_ok < tcp_warn:
         tcp_lvl = "err"
+    else:
+        tcp_lvl = "warn"
     out.append(("TCP 可达", f"{tcp_ok}/{tcp_total}", tcp_lvl))
     # TCP RTT 异常目标数 (TCP 握手 >500ms 说明 SYN 队列堆积或链路劣化)
     targets = res.get("targets") or []
@@ -18665,7 +18821,13 @@ def _metrics_speedtest(res):
         up = res.get("upload_mbps")
         idle = res.get("idle_rtt_ms")
         grade = res.get("bufferbloat_grade") or ""
-        if down:
+        if res.get("measured") is False:
+            # v1.26.6 (B2 定稿): 测速源全失败时显式给「—」, 不能因为
+            # download=0.0 是假值就把整行省掉 —— 省掉后卡片上根本没有
+            # 「没测到」这个事实, 只剩一句「未取到有效测速结果」。
+            out.append(("下载", "—", "warn"))
+            out.append(("上传", "—", "warn"))
+        elif down:
             out.append(("下载", f"{down} Mbps", "ok" if down >= 10 else "warn"))
         if up is not None:
             out.append(("上传", f"{up} Mbps", "ok" if up >= 5 else "warn"))
@@ -19408,7 +19570,9 @@ def _verdict_dhcp(res):
     if res.get("dhcp_conflict"):
         return f"发现 {n} 个 DHCP 服务器 - 检测到 DHCP 抢答"
     if method == "ipconfig":
-        return f"发现 {n} 个 DHCP 服务器 - 正常 (scapy 不可用降级, 仅看到当前 DHCP)"
+        # v1.26.6 (审查建议 9): 不写「正常」—— scapy 未安装时本轮根本没做
+        # 完整检测, 说「正常」是把「没测」说成「测过且合格」。
+        return f"发现 {n} 个 DHCP 服务器 - 已降级检测 (scapy 未安装, 仅能看到当前 DHCP 服务器)"
     if method == "scapy+fallback":
         return f"发现 {n} 个 DHCP 服务器 - 结果不完整 (完整检测未收到任何 Offer)"
     return f"发现 {n} 个 DHCP 服务器 - 正常"
@@ -19440,13 +19604,21 @@ def _issues_dhcp(res):
     # 抢答原先只写在 errors 里, 既升不了状态也不进待办清单。
     for i in (res.get("issues") or []):
         if isinstance(i, dict):
+            # v1.26.6 (审查建议 8): 建议按 issue 类型给 —— 「结果不完整」的
+            # 处理办法与「抢答」完全不同, 不能共用一套。
+            if i.get("type") == "dhcp_incomplete":
+                action = ("① 确认防火墙/安全软件是否拦了 DHCP 广播 "
+                          "② 装 scapy + Npcap 后复测 "
+                          "③ 核对本机是否使用静态 IP (静态 IP 环境本就没有 DHCP Offer)")
+            else:
+                action = ("① 找出误开 DHCP 的设备并关闭其 DHCP 服务 "
+                          "② 主路由开启 DHCP 防护 (DHCP Snooping) "
+                          "③ 换静态 IP 复测, 核对是否仍拿到非预期地址")
             out.append({
                 "severity": "异常" if i.get("severity") == "critical" else "警告",
                 "text": i.get("message", ""),
                 "impact": i.get("detail", ""),
-                "action": ("① 找出误开 DHCP 的设备并关闭其 DHCP 服务 "
-                           "② 主路由开启 DHCP 防护 (DHCP Snooping) "
-                           "③ 换静态 IP 复测, 核对是否仍拿到非预期地址"),
+                "action": action,
             })
     # v1.26.6 (M5): 建议按实际场景给 —— 抢答正是靠 scapy 检出的,
     # 这时再建议「安装 scapy」与事实矛盾。
@@ -19595,9 +19767,9 @@ def _verdict_egress(res):
             elif t == "egress_failure":
                 kinds.append("出口网关故障")
             elif t in ("all_first_hops_timed_out", "some_first_hops_timed_out"):
-                kinds.append("到目标的第一跳无响应")
+                kinds.append("目标的第一跳无响应")
             elif t == "vpn_detected":
-                kinds.append("检测到 VPN 出口")
+                kinds.append("VPN 出口")
         kinds = list(dict.fromkeys(kinds))
         if kinds:
             return "检测到" + "、".join(kinds) + f" ({n_real} 个问题)"
@@ -20077,6 +20249,10 @@ def _metrics_proxy(res):
         hosts_val, hosts_lvl = f"{len(hosts['hijacked'])} 条劫持", "err"
     elif hosts.get("suspicious"):
         hosts_val, hosts_lvl = f"{len(hosts['suspicious'])} 条可疑", "warn"
+    elif hosts.get("software_maps"):
+        # v1.26.6 (C-12 定稿): 指向本机的映射多为软件自写, 不再报「干净」
+        # (那会让人以为 hosts 里什么都没有), 也不报「劫持」(误报)。
+        hosts_val, hosts_lvl = f"{len(hosts['software_maps'])} 条指向本机", "ok"
     else:
         hosts_val, hosts_lvl = "干净", "ok"
     out = [
@@ -20107,7 +20283,10 @@ def _issues_proxy(res):
             action = ("以管理员打开 hosts (C:\\Windows\\System32\\drivers\\etc\\hosts) "
                       "删除对应行; 删完杀毒扫描复核")
         elif issue.get("type") == "hosts_suspicious":
-            action = "确认非本人/合规软件所需后删除对应行"
+            action = ("先确认这条映射是哪个软件写的 (授权校验/内网自建); "
+                      "非本人或合规软件所需时再删除对应行")
+        elif issue.get("type") == "hosts_software_map":
+            action = "一般无需处理; 若某网站打不开, 再确认这条映射是谁写的"
         elif issue.get("type") == "hosts_bulk":
             action = "检查是哪个工具写入 (常见: 加速器/去广告/破解补丁), 按需清理"
         elif issue.get("type") == "port80_blocked":
@@ -20430,9 +20609,14 @@ def _metrics_web(res):
 
     out = [
         ("目标可达", f"{ok}/{total}", "err" if ok == 0 else "warn" if ok < total else "ok"),
-        ("平均首字节", f"{ttfb} ms" if ttfb is not None else "—", lvl(ttfb, 500, 2000)),
-        ("平均 DNS", f"{dns} ms" if dns is not None else "—", lvl(dns, 200, 10**9)),
-        ("平均 TLS", f"{tls} ms" if tls is not None else "—", lvl(tls, 500, 10**9)),
+        # v1.26.6 (X2): 首字节阈值读全仓唯一来源 (WEB_TTFB_*_MS), 不再写死 500/2000
+        ("平均首字节", f"{ttfb} ms" if ttfb is not None else "—",
+         lvl(ttfb, WEB_TTFB_WARN_MS, WEB_TTFB_ERR_MS)),
+        # DNS / TLS 分段阈值同样取 WebPageTester 类里的常量, 避免两处各写一遍
+        ("平均 DNS", f"{dns} ms" if dns is not None else "—",
+         lvl(dns, WebPageTester.DNS_WARN_MS, 10**9)),
+        ("平均 TLS", f"{tls} ms" if tls is not None else "—",
+         lvl(tls, WebPageTester.TLS_WARN_MS, 10**9)),
         ("证书最短剩余", f"{cert} 天" if cert is not None else "—",
          "err" if cert is not None and cert < 7 else
          "warn" if cert is not None and cert < 30 else "ok"),
@@ -23102,13 +23286,15 @@ def _tech_appendix_section(report):
             # 单侧阈值 (如「TCP 可达数」只有一个下限 warn_total) 也展示出来,
             # 否则该行整列是「—」, 读者会以为这条判据没生效 (D-28 的同类问题)。
             warn = cfg.get("warn", cfg.get("warn_total", "—"))
-            err = cfg.get("err", "—")
+            err = cfg.get("err", cfg.get("err_total", "—"))
             unit = cfg.get("unit", "")
             lower = cfg.get("lower_better", True)
             # v1.26.6 (X2): 方向措辞原先写「越低越好 (≤ 触发)」—— 「越低越好」
             # 与「≤ 触发」自相矛盾 (值越低越好, 却低于阈值才触发)。改为
             # 「越高越好 (≤ 触发)」: 值越高越好, 低于阈值触发。
-            direction = "越低越差 (≥ 触发)" if lower else "越高越好 (≤ 触发)"
+            # 「最低可达个数」类指标 (TCP 可达数) 语义不同, 单独写方向。
+            direction = cfg.get("direction") or (
+                "越低越差 (≥ 触发)" if lower else "越高越好 (≤ 触发)")
             standards_rows.append((mod_name, label, str(warn), str(err), unit, direction))
     # v1.26.6 (X2): 链路速率阈值原先在这里**硬编码**补两行, 且方向标反
     # (协商速率是越高越好, 却写成 warn=100 / err=1000 且标「越低越差」)。
@@ -23129,7 +23315,7 @@ def _tech_appendix_section(report):
 <details class="collapse" data-auto-open="0"><summary>查看本次诊断的判定标准与评分口径 <span class='cnt'>{len(standards_rows)} 项指标</span></summary>
 <div class="body">
   <div class='subcap'>本节是工具内部的判定口径，<b>不影响</b>上方已列出的实测数据与结论。阈值只决定状态标签（正常 / 警告 / 异常），所有原始测量值仍完整保留在各模块的「技术细节」中。</div>
-  <div class='subcap' style='margin-top:10px'>判定规则: "越低越差"的指标 (延迟/丢包/重传/抖动), 超过<span class='kw warn'>警告阈值</span>标 ⚠️ 警告, 超过<span class='kw err'>异常阈值</span>标 ❌ 异常; "越高越好"的指标 (速率/TCP 可达数), 低于警告阈值标警告, 低于异常阈值标异常。下列阈值集中维护在 <code>THRESHOLDS</code>, 与各模块的实际判定同源。</div>
+  <div class='subcap' style='margin-top:10px'>判定规则: "越低越差"的指标 (延迟/丢包/重传/抖动), 超过<span class='kw warn'>警告阈值</span>标 ⚠️ 警告, 超过<span class='kw err'>异常阈值</span>标 ❌ 异常; "越高越好"的指标 (速率), 低于警告阈值标警告, 低于异常阈值标异常; "最低可达个数"类指标 (TCP 可达数) 的阈值是<b>至少要有这么多个可达</b> —— 0 个判异常, 有可达但没全部可达判警告。下列阈值集中维护在 <code>THRESHOLDS</code>, 与各模块的实际判定同源。</div>
   <table class='tbl std'>
     <thead><tr><th>模块</th><th>指标</th><th>警告阈值</th><th>异常阈值</th><th>单位</th><th>判定方向</th></tr></thead>
     <tbody>{std_body}</tbody>
