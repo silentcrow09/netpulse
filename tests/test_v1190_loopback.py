@@ -8,6 +8,7 @@
 跑用: cd 到项目根目录, `py -3.13 tests/test_v1190_loopback.py`
 """
 import os
+import re
 import socket
 import struct
 import sys
@@ -327,9 +328,10 @@ class TestLoopbackReportSection(unittest.TestCase):
         for tag, kw, want in (
                 ("wireless", {"is_wireless": True, "mbps": 0.8,
                               "negotiated_mbps": 866.0}, "无线接入"),
+                # v1.26.5: 没压满 ≠ 已达工具上限 —— 两句必须分家
                 ("not_saturated", {"load_limited": True,
                                    "return_ratio": 0.98,
-                                   "offered_mbps": 120.0}, "已达本工具测量上限"),
+                                   "offered_mbps": 120.0}, "未压满链路"),
                 ("at_ceiling", {"at_ceiling": True, "mbps": 850.0},
                  "已达本工具测量上限")):
             with self.subTest(tag=tag):
@@ -387,7 +389,17 @@ class TestLoopbackBriefV2(unittest.TestCase):
         brief = np.render_report_html_brief_v2(report)
         i = brief.find('class="loopline"')
         seg = brief[i:i + 600] if i >= 0 else ""
+        self.assertIn("未压满链路", seg)
+        self.assertNotIn("已达本工具测量上限", seg)
+
+    def test_brief_v2_marks_ceiling_numbers(self):
+        """v1.26.5: 撞到工具上限的标注不变, 且不得出现「未压满」。"""
+        report = _report(loopback=_loopback_res(at_ceiling=True, mbps=850.0))
+        brief = np.render_report_html_brief_v2(report)
+        i = brief.find('class="loopline"')
+        seg = brief[i:i + 600] if i >= 0 else ""
         self.assertIn("已达本工具测量上限", seg)
+        self.assertNotIn("未压满", seg)
 
     def test_brief_v2_marks_wireless_numbers(self):
         report = _report(loopback=_loopback_res(is_wireless=True))
@@ -476,15 +488,18 @@ class TestLoopbackJudgement(unittest.TestCase):
         self.assertEqual(res.metrics["ratio_pct"], 9.0)
 
     def test_not_saturated_never_reports_bottleneck(self):
-        """路径没被打满 → 测得值只是下限, 不得报瓶颈, 须标注已达上限。"""
+        """路径没被打满 → 测得值只是下限, 不得报瓶颈, 须标注未压满。"""
         res = self._run(return_ratio=0.98)
-        self.assertFalse(res.issues, "路径没压满就报瓶颈 = 把工具上限当成链路故障")
+        self.assertFalse([i for i in res.issues if i.id == "loopback.link_bottleneck"],
+                         "路径没压满就报瓶颈 = 把工具上限当成链路故障")
         self.assertFalse(res.metrics["saturated"])
         self.assertTrue(res.metrics["load_limited"])
         labels = [m[0] for m in np._metrics_loopback(res.metrics)]
-        self.assertIn("测量上限", labels)
         values = [m[1] for m in np._metrics_loopback(res.metrics)]
-        self.assertIn("已达本工具测量上限", values)
+        # v1.26.5: 「已达本工具测量上限」只属于 at_ceiling, 未压满另写
+        self.assertIn("结果可判性", labels)
+        self.assertIn("未压满链路, 仅为下限", values)
+        self.assertNotIn("已达本工具测量上限", values)
 
     def test_wireless_never_reports_bottleneck(self):
         """无线接入的注入能力本身受限, 数字不可用于判定链路。"""
@@ -531,7 +546,8 @@ class TestLoopbackJudgement(unittest.TestCase):
         """
         res = self._run(offered=120.0)
         self.assertTrue(res.metrics["load_limited"])
-        self.assertFalse(res.issues, "施加负载不足时不得报链路瓶颈")
+        self.assertFalse([i for i in res.issues if i.id == "loopback.link_bottleneck"],
+                         "施加负载不足时不得报链路瓶颈")
 
     def test_at_ceiling_never_reports_bottleneck(self):
         """撞到工具上限 → 实测值是下限, 不得拿它比协商速率报瓶颈。
@@ -667,6 +683,425 @@ class TestLoopbackDegradation(unittest.TestCase):
         self.assertEqual(res.get("partial_frames"), 321)
         self.assertGreater(res.get("partial_mbps") or 0, 0)
         self.assertIn("已采", res["error"])
+
+
+# ══════════════════════════════════════════════════════════════════════
+# v1.26.5 判读口径修正 —— 文案分家 / 状态如实 / 归因 / 补测 / 超时
+#
+# 2026-11-30 Simon 实机: 千兆有线上环回 58.3 Mbps, 报告写「协商 1000 Mbps ·
+# 已达本工具测量上限」且模块绿色「完成」。「已达上限」只对应实测 ≥ 800 Mbps;
+# 58.3 是这一轮没压满链路 (施加负载 < 400 Mbps), 两件事此前共用一句文案。
+# ══════════════════════════════════════════════════════════════════════
+
+_ZEROS = {"tx_discards": 0, "tx_errors": 0, "rx_discards": 0, "rx_errors": 0}
+
+
+def _measure(mbps=93.8, offered=532.2, rr=0.176, seconds=5.0):
+    """_loopback_measure 的桩返回 (字段名对齐真实产出)。"""
+    return {"ok": True, "mbps": mbps, "frames": 83000, "bytes": 118000000,
+            "sent": 475000, "offered_mbps": offered, "return_ratio": rr,
+            "seconds": seconds, "payload_len": 1400}
+
+
+def _run_probe(measures, negotiated=1000.0, nic=None, desc=None, duration_s=5):
+    """走真实 probe 的桩环境, 返回 (DiagnosticResult, measure 的 mock, 计数的 mock)。
+
+    measures: 单个返回值, 或 side_effect 列表 (补测会消耗第二项)。
+    nic:      _loopback_nic_stats 的 side_effect 列表; 缺省一律取不到 (None)。
+    """
+    route = {"local_ip": MY_IP, "gateway": GW_IP, "mac": MY_MAC,
+             "alias": "以太网", "desc": "Realtek PCIe GbE Family Controller",
+             "if_index": 8}
+    if desc:
+        route["desc"] = desc
+    if isinstance(measures, list):
+        m_kw = {"side_effect": measures}
+    else:
+        m_kw = {"return_value": measures}
+    with mock.patch.object(np, "_npcap_dll", return_value=object()), \
+            mock.patch.object(np, "_loopback_route_info", return_value=route), \
+            mock.patch.object(np, "_loopback_find_device", return_value="以太网"), \
+            mock.patch.object(np, "_loopback_resolve_gw_mac", return_value=GW_MAC), \
+            mock.patch.object(np, "_loopback_negotiated_mbps", return_value=negotiated), \
+            mock.patch.object(np, "_loopback_scope_auto", return_value="unknown"), \
+            mock.patch.object(np, "_loopback_measure", **m_kw) as m, \
+            mock.patch.object(np, "_loopback_nic_stats",
+                              side_effect=nic if nic is not None else [None] * 4) as ns:
+        res = np.probe_loopback_v2(duration_s=duration_s)
+    return res, m, ns
+
+
+def _five_places(res, spd_dl=80.0):
+    """模块结论 / 关键指标 / 章节注释 / 章节结论 / 一页版摘要 —— 五处渲染的文本。"""
+    verdict = np._verdict_loopback(res)
+    metrics = np._metrics_loopback(res)
+    metric_text = " | ".join("%s=%s %s" % (m[0], m[1], m[3] if len(m) > 3 else "")
+                             for m in metrics)
+    html = np._loopback_section({}, {"loopback": {"raw": res}})
+    section = re.sub(r"<[^>]+>", "", html)
+    brief = np.render_report_html_brief_v2(
+        _report(loopback=res, speedtest=_speedtest_res(spd_dl)))
+    i = brief.find('class="loopline"')
+    brief_seg = brief[i:i + 600] if i >= 0 else ""
+    return {"verdict": verdict, "metrics": metric_text,
+            "section": section, "brief": brief_seg, "metric_rows": metrics}
+
+
+class TestLoopbackWordingSplit(unittest.TestCase):
+    """S1–S3: 「已达本工具测量上限」只属于 at_ceiling, 未压满另写。"""
+
+    SIMON = dict(mbps=58.3, negotiated=1000.0, offered_mbps=120.0,
+                 return_ratio=0.98, saturated=False, load_limited=True)
+
+    def test_limited_wording_in_all_places(self):
+        res = _loopback_res(**self.SIMON)
+        self.assertEqual(np._loopback_verdict_kind(res), "limited")
+        out = _five_places(res)
+        for place in ("verdict", "metrics", "section"):
+            self.assertIn("未压满链路", out[place], place)
+        self.assertIn("未压满链路", out["brief"], "brief")
+        for place in ("verdict", "metrics", "section", "brief"):
+            self.assertNotIn("已达本工具测量上限", out[place], place)
+        # 写明实际施加负载, 且仍不与使用侧对照
+        self.assertIn("58.3", out["verdict"])
+        self.assertIn("只施加 120 Mbps", out["metrics"])
+        self.assertIn("需 ≥400 Mbps", out["metrics"])
+        self.assertIn("只施加 120 Mbps", out["section"])
+        self.assertIn("不与使用侧对照", out["section"])
+        self.assertNotIn("瓶颈在接入段或终端侧", out["section"])
+        self.assertNotIn("优先查网线", out["section"])
+
+    def test_ceiling_wording_unchanged(self):
+        res = _loopback_res(at_ceiling=True, mbps=850.0)      # 850/1000 = 85%
+        self.assertEqual(np._loopback_verdict_kind(res), "ceiling")
+        out = _five_places(res)
+        for place in ("verdict", "metrics", "section", "brief"):
+            self.assertIn("已达本工具测量上限", out[place], place)
+            self.assertNotIn("未压满", out[place], place)
+        self.assertNotIn("不达标", out["verdict"] + out["section"])
+
+    def test_wireless_wording_unchanged(self):
+        res = _loopback_res(is_wireless=True, mbps=0.8, negotiated=866.0)
+        self.assertEqual(np._loopback_verdict_kind(res), "wireless")
+        out = _five_places(res)
+        for place in ("verdict", "section", "brief"):
+            self.assertIn("无线接入", out[place], place)
+        self.assertIn("接入方式=无线 (环回注入能力受限, 结果仅供参考)",
+                      out["metrics"])
+        for place in ("verdict", "metrics", "section", "brief"):
+            self.assertNotIn("未压满", out[place], place)
+            self.assertNotIn("已达本工具测量上限", out[place], place)
+
+    def test_consistent_has_no_unjudgeable_marks(self):
+        """百兆链路跑出 94 Mbps: 与协商速率相符, 不是「没压满」。"""
+        res = _loopback_res(mbps=94.0, negotiated=100.0,
+                            offered_mbps=120.0, return_ratio=0.95,
+                            saturated=False, load_limited=True)
+        self.assertEqual(np._loopback_verdict_kind(res), "consistent")
+        out = _five_places(res)
+        for place in ("verdict", "metrics", "section", "brief"):
+            self.assertNotIn("未压满", out[place], place)
+            self.assertNotIn("已达本工具测量上限", out[place], place)
+        row = [m for m in out["metric_rows"] if m[0] == "实测/协商"]
+        self.assertEqual(row, [("实测/协商", "94%", "ok", "测得值与网卡协商速率相符")])
+        self.assertIn("实测已达网卡协商速率的 94%", out["section"])
+        self.assertNotIn("不与使用侧对照", out["section"])
+
+    def test_kind_priority(self):
+        self.assertEqual(np._loopback_verdict_kind(None), "failed")
+        self.assertEqual(np._loopback_verdict_kind({"error": "x", "mbps": 1}), "failed")
+        self.assertEqual(np._loopback_verdict_kind({"mbps": 0}), "failed")
+        # 上限优先于「相符」(850/1000 = 85%, 但实测已是工具下限)
+        self.assertEqual(np._loopback_verdict_kind(
+            {"mbps": 850, "ratio_pct": 85.0, "negotiated_mbps": 1000,
+             "at_ceiling": True}), "ceiling")
+        # 无线优先于其余
+        self.assertEqual(np._loopback_verdict_kind(
+            {"mbps": 0.8, "is_wireless": True, "load_limited": True}), "wireless")
+        # 已报瓶颈优先于「未压满」
+        self.assertEqual(np._loopback_verdict_kind(
+            {"mbps": 90, "ratio_pct": 9.0, "negotiated_mbps": 1000,
+             "issues": [{"type": "loopback.link_bottleneck"}],
+             "load_limited": True}), "bottleneck")
+        # 无协商速率可对照 → measured
+        self.assertEqual(np._loopback_verdict_kind(
+            {"mbps": 300, "ratio_pct": 0.0, "negotiated_mbps": 0,
+             "saturated": True, "load_limited": False}), "measured")
+
+    def test_below_ceiling_never_says_ceiling(self):
+        """实测 < 800 Mbps 的任何结果, 五处都不得出现「已达本工具测量上限」。"""
+        cases = [
+            _loopback_res(mbps=58.3, offered_mbps=120.0, return_ratio=0.98,
+                          saturated=False, load_limited=True),
+            _loopback_res(mbps=300.0, offered_mbps=450.0, return_ratio=0.6,
+                          saturated=True, load_limited=False),
+            _loopback_res(mbps=700.0, offered_mbps=500.0, return_ratio=0.98,
+                          saturated=False, load_limited=True),
+        ]
+        for res in cases:
+            out = _five_places(res)
+            for place in ("verdict", "metrics", "section", "brief"):
+                self.assertNotIn("已达本工具测量上限", out[place],
+                                 "%s @ %s Mbps" % (place, res["mbps"]))
+
+
+class TestLoopbackStatusAndHint(unittest.TestCase):
+    """S4–S5: 状态如实 (瓶颈 → 警告, 仍不扣分) + 未压满的中性徽章与提示项。"""
+
+    def test_bottleneck_status_is_warning_and_score_exempt(self):
+        res, _m, _ns = _run_probe(_measure(), nic=[dict(_ZEROS), dict(_ZEROS)])
+        with mock.patch.object(np, "_V2_PROBES",
+                               {"loopback": lambda callback=None: res}):
+            status, raw = np._run_module_with_timeout("loopback", None)
+        self.assertEqual(status, "警告")
+        counts, all_counts, exempt = np._score_scope_counts(
+            {"loopback": status, "dns": "完成"})
+        self.assertEqual(counts, {"完成": 1})          # 不进扣分口径
+        self.assertEqual(exempt, 1)
+        self.assertEqual(all_counts.get("警告"), 1)     # 但照常计入需关注
+        health = np.compute_health_score(counts, text_counts=all_counts)
+        self.assertEqual(health["score"], 100)
+        self.assertIn("1 个模块提示警告", health["verdict"])
+        self.assertEqual(np.compute_exit_code({"loopback": status}), 1)
+
+    def test_limited_status_ok_with_neutral_badge(self):
+        res, _m, _ns = _run_probe(
+            [_measure(mbps=58.3, offered=120.0, rr=0.98)] * 2)
+        self.assertIs(res.status, np.Status.OK)
+        pres = np._present_module("loopback", res.metrics, "完成")
+        self.assertEqual(pres["badge_text"], "未压满")
+        self.assertEqual(pres["status"], "完成")
+        counts, _all, _exempt = np._score_scope_counts(
+            {"loopback": "完成", "dns": "完成"})
+        self.assertEqual(sum(counts.values()), 1)       # 扣分口径里只有 dns
+
+    def test_ceiling_status_ok_without_badge(self):
+        res, _m, _ns = _run_probe(_measure(mbps=850.0, offered=900.0, rr=0.3),
+                                  negotiated=2500.0)
+        self.assertIs(res.status, np.Status.OK)
+        self.assertNotIn("badge_text", np._present_module("loopback", res.metrics,
+                                                          "完成"))
+
+    def test_limited_hint_issue(self):
+        res, _m, _ns = _run_probe(
+            [_measure(mbps=58.3, offered=120.0, rr=0.98)] * 2)
+        ids = [i.id for i in res.issues]
+        self.assertIn("loopback.not_saturated", ids)
+        self.assertNotIn("loopback.link_bottleneck", ids)
+        hint = [i for i in res.issues if i.id == "loopback.not_saturated"][0]
+        self.assertIs(hint.severity, np.Severity.INFO)
+        self.assertIn("只施加了 120 Mbps", hint.title)
+        rows = np._issues_loopback(res.metrics)
+        self.assertEqual(rows[0]["severity"], "信息")
+        self.assertIn("重测", rows[0]["action"])
+        pres = np._present_module("loopback", res.metrics, "完成")
+        todo = np._todo_issues_data([pres])
+        self.assertEqual(len(todo["all_issues"]), 1)
+        self.assertEqual(todo["info_cnt"], 1)
+        self.assertEqual(todo["need_cnt"], 0)         # 不进顶部需关注
+
+    def test_no_hint_issue_for_other_kinds(self):
+        for kwargs, kw in (
+                (_measure(mbps=850.0, offered=900.0, rr=0.3), {"negotiated": 2500.0}),
+                (_measure(mbps=28.0, offered=30.0, rr=0.9),
+                 {"desc": "Intel(R) Wi-Fi 6 AX201 160MHz"}),
+                (_measure(mbps=94.0, offered=120.0, rr=0.95), {"negotiated": 100.0})):
+            res, _m, _ns = _run_probe(kwargs, **kw)
+            ids = [i.id for i in res.issues]
+            self.assertNotIn("loopback.not_saturated", ids)
+            self.assertNotIn("loopback.link_bottleneck", ids)
+
+    def test_hint_issue_distinguishes_low_load_from_unsaturated(self):
+        # 负载够但网关几乎全回送: 不写「需 ≥400」, 改说回送比例
+        res, _m, _ns = _run_probe([_measure(mbps=500.0, offered=500.0, rr=0.98)] * 2)
+        hint = res.issues[0]
+        self.assertIn("施加 500 Mbps 时网关回送了 98%", hint.title)
+        self.assertNotIn("需", hint.title)
+        self.assertNotIn("占用 CPU", " ".join(hint.recommendations))
+        rows = np._metrics_loopback(res.metrics)
+        row = [m for m in rows if m[0] == "结果可判性"][0]
+        self.assertIn("回送了 98%", row[3])
+
+
+class TestLoopbackAttribution(unittest.TestCase):
+    """S6: 瓶颈发现项按网卡驱动计数说明「优先查哪里」。"""
+
+    def _section(self, res):
+        html = np._loopback_section(
+            {}, {"loopback": {"raw": res},
+                 "speedtest": {"raw": _speedtest_res(80.0)}})
+        return re.sub(r"<[^>]+>", "", html.split('class="lb-verdict"')[1])
+
+    def _check(self, before, after):
+        res, _m, ns = _run_probe(_measure(), nic=[before, after])
+        self.assertEqual(ns.call_count, 2)
+        self.assertEqual([c.args[0] for c in ns.call_args_list], [8, 8])
+        issue = [i for i in res.issues if i.id == "loopback.link_bottleneck"][0]
+        return res, issue
+
+    def test_clean_nic_points_to_gateway(self):
+        res, issue = self._check(dict(_ZEROS), dict(_ZEROS))
+        self.assertEqual(res.metrics["limiter"], "beyond_nic")
+        self.assertIn("网关", issue.recommendations[0])
+        self.assertIn("回送了 18%", issue.description)
+        rows = {m[0]: m for m in np._metrics_loopback(res.metrics)}
+        self.assertEqual(rows["受限位置"][1], "本机网卡之后 (网关一侧)")
+        section = self._section(res.metrics)
+        self.assertIn("优先查网关/交换机端口", section)
+        self.assertNotIn("优先查网线", section)
+
+    def test_tx_discards_point_to_local_nic(self):
+        res, issue = self._check(dict(_ZEROS),
+                                 dict(_ZEROS, tx_discards=50, tx_errors=2))
+        self.assertEqual(res.metrics["limiter"], "local_tx")
+        self.assertIn("发送侧丢弃 50 帧、错误 2 帧", issue.description)
+        self.assertIn("网卡", issue.recommendations[0])
+        rows = {m[0]: m for m in np._metrics_loopback(res.metrics)}
+        self.assertEqual(rows["受限位置"][1], "本机网卡发送侧")
+        self.assertIn("优先查网线/网口", self._section(res.metrics))
+
+    def test_rx_errors_point_to_cable(self):
+        res, issue = self._check(dict(_ZEROS), dict(_ZEROS, rx_errors=3))
+        self.assertEqual(res.metrics["limiter"], "local_rx")
+        self.assertIn("接收侧丢弃 0 帧、错误 3 帧", issue.description)
+        self.assertIn("网线", issue.recommendations[0])
+        rows = {m[0]: m for m in np._metrics_loopback(res.metrics)}
+        self.assertEqual(rows["受限位置"][1], "本机网卡接收侧")
+
+    def test_missing_counters_keeps_conservative_wording(self):
+        res, _m, _ns = _run_probe(_measure())            # 计数一律取不到
+        self.assertEqual(res.metrics["limiter"], "unknown")
+        self.assertIsNone(res.metrics["nic"])
+        issue = res.issues[0]
+        self.assertEqual(issue.id, "loopback.link_bottleneck")
+        self.assertEqual(len(issue.recommendations), 3)
+        self.assertIn("无法进一步区分", issue.description)
+        rows = {m[0]: m for m in np._metrics_loopback(res.metrics)}
+        self.assertIn("未能区分", rows["受限位置"][1])
+        self.assertIn("优先查网线/网口/网关", self._section(res.metrics))
+
+    def test_title_identical_across_attribution(self):
+        titles = set()
+        for before, after in ((dict(_ZEROS), dict(_ZEROS)),
+                              (dict(_ZEROS), dict(_ZEROS, tx_discards=1)),
+                              (dict(_ZEROS), dict(_ZEROS, rx_errors=1))):
+            res, issue = self._check(before, after)
+            titles.add(issue.title)
+            self.assertEqual(issue.confidence, 0.85)
+        res0, _m, _n = _run_probe(_measure())
+        titles.add(res0.issues[0].title)
+        self.assertEqual(len(titles), 1)
+        title = titles.pop()
+        for part in ("93.8", "1000", "9%"):
+            self.assertIn(part, title)
+
+
+class TestLoopbackRetry(unittest.TestCase):
+    """S7: 没压满链路时自动补测一次, 取施加负载高的一轮。"""
+
+    LIMITED = dict(mbps=58.3, offered=120.0, rr=0.98)
+    GOOD = dict(mbps=93.8, offered=532.2, rr=0.176)
+
+    def test_retry_uses_higher_load_run(self):
+        res, m, _ns = _run_probe([_measure(**self.LIMITED), _measure(**self.GOOD)])
+        self.assertEqual(m.call_count, 2)
+        self.assertEqual(m.call_args_list[0].kwargs["duration_s"], 5)
+        self.assertEqual(m.call_args_list[1].kwargs["duration_s"], 3)   # 补测 3 秒
+        self.assertEqual(res.metrics["mbps"], 93.8)
+        self.assertTrue(res.metrics["retried"])
+        self.assertEqual(res.metrics["first_offered_mbps"], 120.0)
+
+    def test_retry_keeps_first_run_when_retry_is_worse(self):
+        res, m, _ns = _run_probe(
+            [_measure(**self.LIMITED), _measure(mbps=40.0, offered=100.0, rr=0.98)])
+        self.assertEqual(m.call_count, 2)
+        self.assertEqual(res.metrics["mbps"], 58.3)
+        self.assertTrue(res.metrics["retried"])
+        self.assertIn("补测一次仍未压满", res.issues[0].title)
+
+    def test_retry_failure_keeps_first_run(self):
+        res, m, _ns = _run_probe([_measure(**self.LIMITED),
+                                  {"ok": False, "error": "网关未回送"}])
+        self.assertEqual(m.call_count, 2)
+        self.assertIsNone(res.error)
+        self.assertEqual(res.metrics["mbps"], 58.3)
+
+    def test_no_retry_when_first_run_judgeable(self):
+        res, m, _ns = _run_probe(_measure(**self.GOOD))
+        self.assertEqual(m.call_count, 1)
+        self.assertFalse(res.metrics["retried"])
+        self.assertIsNone(res.metrics["first_offered_mbps"])
+
+    def test_no_retry_on_wireless(self):
+        res, m, _ns = _run_probe(
+            [_measure(mbps=28.0, offered=30.0, rr=0.9)] * 2,
+            desc="Intel(R) Wi-Fi 6 AX201 160MHz")
+        self.assertEqual(m.call_count, 1)
+        self.assertFalse(res.metrics["retried"])
+
+    def test_no_retry_when_time_budget_spent(self):
+        with mock.patch.object(np, "_module_timeout", return_value=0.0001):
+            res, m, _ns = _run_probe([_measure(**self.LIMITED)] * 2)
+        self.assertEqual(m.call_count, 1)
+        self.assertFalse(res.metrics["retried"])
+
+
+class TestLoopbackNicStats(unittest.TestCase):
+    """S8–S9: 网卡计数读取 (真实属性名 / 不进缓存 / 失败返回 None) 与超时。"""
+
+    def test_parses_real_property_names(self):
+        payload = '{"tx_discards": 0, "tx_errors": 1, "rx_discards": 2, "rx_errors": 3}'
+        with mock.patch.object(np, "run_ps", return_value=(0, payload, "")) as ps:
+            out = np._loopback_nic_stats(8)
+        self.assertEqual(out, {"tx_discards": 0, "tx_errors": 1,
+                               "rx_discards": 2, "rx_errors": 3})
+        script = ps.call_args.args[0]
+        for prop in ("OutboundDiscardedPackets", "OutboundPacketErrors",
+                     "ReceivedDiscardedPackets", "ReceivedPacketErrors"):
+            self.assertIn(prop, script)
+        # 这两个属性名在 Get-NetAdapterStatistics 里不存在, 取值恒为空
+        self.assertNotIn("SentPacketErrors", script)
+        self.assertNotIn("SentDiscardedPackets", script)
+        self.assertIn("Get-NetAdapter -InterfaceIndex 8", script)
+        self.assertFalse(ps.call_args.kwargs.get("use_cache", True),
+                         "采样前后各读一次, 必须绕过 5 秒命令缓存")
+
+    def test_run_ps_forwards_use_cache(self):
+        with mock.patch.object(np, "run_cmd", return_value=(0, "", "")) as rc:
+            np.run_ps("Get-Date", use_cache=False)
+        self.assertFalse(rc.call_args.kwargs.get("use_cache", True))
+
+    def test_none_on_failure(self):
+        for ret in ((1, "", ""), (0, "", ""), (0, "not json", ""),
+                    (0, "[1, 2]", ""), (-1, "", "命令执行超时")):
+            with mock.patch.object(np, "run_ps", return_value=ret):
+                self.assertIsNone(np._loopback_nic_stats(8), ret)
+        with mock.patch.object(np, "run_ps") as ps:
+            for bad in (None, "abc", 0, -1, 2.5):
+                self.assertIsNone(np._loopback_nic_stats(bad), bad)
+            ps.assert_not_called()
+
+    def test_delta_and_limiter(self):
+        b = dict(_ZEROS)
+        self.assertEqual(np._loopback_nic_delta(b, dict(_ZEROS, tx_discards=4)),
+                         {"tx_discards": 4, "tx_errors": 0,
+                          "rx_discards": 0, "rx_errors": 0})
+        self.assertIsNone(np._loopback_nic_delta(None, b))
+        self.assertIsNone(np._loopback_nic_delta(b, None))
+        self.assertIsNone(np._loopback_nic_delta(          # 计数回绕
+            dict(_ZEROS, tx_errors=5), dict(_ZEROS)))
+        self.assertEqual(np._loopback_limiter(None), "unknown")
+        self.assertEqual(np._loopback_limiter(dict(_ZEROS)), "beyond_nic")
+        self.assertEqual(np._loopback_limiter(dict(_ZEROS, tx_discards=1)), "local_tx")
+        self.assertEqual(np._loopback_limiter(dict(_ZEROS, tx_errors=1)), "local_tx")
+        self.assertEqual(np._loopback_limiter(dict(_ZEROS, rx_discards=1)), "local_rx")
+        self.assertEqual(np._loopback_limiter(dict(_ZEROS, rx_errors=1)), "local_rx")
+
+    def test_module_timeout_extended(self):
+        with mock.patch.dict(np.LOOPBACK_CONFIG, {"duration": 5}):
+            self.assertEqual(np._module_timeout("loopback"), 60)
+        with mock.patch.dict(np.LOOPBACK_CONFIG, {"duration": 30}):
+            self.assertEqual(np._module_timeout("loopback"), 135)
 
 
 if __name__ == "__main__":

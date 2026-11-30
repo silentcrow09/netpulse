@@ -3724,7 +3724,7 @@ def ensure_scapy(auto_yes=False, mirror=None):
 # ============================================================
 
 APP_NAME = "NetPulse"
-APP_VERSION = "1.26.4"
+APP_VERSION = "1.26.5"
 # JSON 结果 Schema 版本 (对应 schema/netpulse-result-v{主.次}.json 文件)。
 # 唯一来源 — build_report / --json-schema / debug-bundle 三处统一消费。
 SCHEMA_VERSION = "1.2.0"
@@ -4861,10 +4861,15 @@ def _decode_bytes_pair(cmd, stdout, stderr):
     return _strip_bom(so), _strip_bom(se)
 
 
-def run_ps(script, timeout=30):
-    """执行 PowerShell 脚本"""
+def run_ps(script, timeout=30, use_cache=True):
+    """执行 PowerShell 脚本
+
+    use_cache=False: 绕过 run_cmd 的 5 秒命令缓存。同一命令要在一个采样窗口
+    前后各读一次计数 (v1.26.5 环回测速的网卡计数差分) 时必须关 —— 否则第二次
+    读到的是第一次的值, 差分恒为 0。
+    """
     cmd = f'powershell -NoProfile -Command "{script}"'
-    return run_cmd(cmd, timeout=timeout)
+    return run_cmd(cmd, timeout=timeout, use_cache=use_cache)
 
 
 def _get_local_ip_independent():
@@ -7263,6 +7268,21 @@ LOOPBACK_SATURATED_RATIO = 0.7
 LOOPBACK_OFFER_MIN_MBPS = 400.0
 LOOPBACK_SCOPES = ("access", "unknown")
 LOOPBACK_NOT_RUN_MARK = "环回测速未执行"
+# ── v1.26.5 判读口径 ──
+# 「已达本工具测量上限」只对应 at_ceiling (实测 ≥ 800 Mbps)。有线接入却没把链路
+# 压满 (load_limited) 是另一回事 —— 那是这一轮工具施加的负载不够, 测得值是下限。
+# 两者曾共用同一句文案: 千兆链路上测出 58.3 Mbps 并排写着「协商 1000 Mbps ·
+# 已达本工具测量上限」, 读起来像工具上限只有几十兆 (2026-11-30 Simon 实机反馈)。
+LOOPBACK_TEXT_CEILING = "已达本工具测量上限"
+LOOPBACK_TEXT_LIMITED = "未压满链路"
+LOOPBACK_BADGE_LIMITED = "未压满"        # 中性蓝徽章 (.hint), 状态值不变
+# 没压满时先补测一次再下结论: 发送端是 8 个 Python 线程, 机器 CPU 被抢时施加
+# 负载会骤降 (实测满载时 457~532 Mbps, 注释记录的能力是 820~900 Mbps), 而判定
+# 门槛是 400 Mbps —— 余量很薄, 结论会随 CPU 负载在「未压满」与「有瓶颈」之间翻转。
+LOOPBACK_RETRY_DURATION = 3              # 补测采样秒数
+LOOPBACK_RETRY_BUDGET_RATIO = 0.45       # 已用时长超过模块超时的这个比例就不补测
+# 判读类别里「测得值可以拿来和使用侧对照」的三类
+LOOPBACK_JUDGEABLE_KINDS = ("consistent", "bottleneck", "measured")
 
 # 环回测速的实时进度 (模块级): 采样线程低频更新帧数/已发数。
 # 用途: 模块执行超时时, probe 线程还挂在后台, runner 拿不到返回值 ——
@@ -7911,6 +7931,215 @@ def _loopback_scope_auto():
     return "access" if val == "access" else "unknown"
 
 
+# Get-NetAdapterStatistics 的**真实**属性名 (2026-11-30 在本机逐个核对)。注意没有
+# SentPacketErrors / SentDiscardedPackets 这两个属性 —— Select-Object 选了不存在的
+# 属性名 PowerShell 不报错、取值为空, 发送侧计数会静默恒为 0。
+_LOOPBACK_NIC_STAT_FIELDS = {
+    "tx_discards": "OutboundDiscardedPackets",
+    "tx_errors": "OutboundPacketErrors",
+    "rx_discards": "ReceivedDiscardedPackets",
+    "rx_errors": "ReceivedPacketErrors",
+}
+
+
+def _loopback_nic_stats(if_index):
+    """出口网卡的驱动丢弃/错误计数 (开机累计值)。
+
+    返回 {"tx_discards", "tx_errors", "rx_discards", "rx_errors"}; 取不到返回 None
+    (调用方降级为「不做归因」, 不猜)。环回判定用的是采样前后的**差分**, 而采样只有
+    几秒 —— 必须绕过 run_cmd 的 5 秒命令缓存, 否则第二次读到的是第一次的值。
+    """
+    try:
+        idx = int(if_index)
+        if idx != if_index:            # "8"、2.5 这类不是接口索引
+            return None
+    except (TypeError, ValueError):
+        return None
+    if idx <= 0:
+        return None
+    pairs = "; ".join("%s=$s.%s" % (k, prop)
+                      for k, prop in _LOOPBACK_NIC_STAT_FIELDS.items())
+    code, out, _ = run_ps(
+        "$a = Get-NetAdapter -InterfaceIndex %d -ErrorAction SilentlyContinue; "
+        "if (-not $a) { exit 1 }; "
+        "$s = Get-NetAdapterStatistics -Name $a.Name -ErrorAction SilentlyContinue; "
+        "if (-not $s) { exit 1 }; "
+        "[PSCustomObject]@{ %s } | ConvertTo-Json -Compress" % (idx, pairs),
+        timeout=15, use_cache=False)
+    if not out or not out.strip():
+        return None
+    try:
+        data = json.loads(out)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    res = {}
+    for k in _LOOPBACK_NIC_STAT_FIELDS:
+        try:
+            res[k] = int(data.get(k) or 0)
+        except (TypeError, ValueError):
+            res[k] = 0
+    return res
+
+
+def _loopback_nic_delta(before, after):
+    """两次网卡计数的差分。任一次缺失、计数回绕 (差为负) → None。"""
+    if not before or not after:
+        return None
+    delta = {}
+    for k in _LOOPBACK_NIC_STAT_FIELDS:
+        try:
+            d = int(after.get(k) or 0) - int(before.get(k) or 0)
+        except (TypeError, ValueError):
+            return None
+        if d < 0:
+            return None
+        delta[k] = d
+    return delta
+
+
+def _loopback_limiter(nic_delta):
+    """瓶颈的归因: 丢帧发生在本机网卡之后, 还是本机收发侧。
+
+    beyond_nic : 本机收发无丢弃无错误 → 帧是在本机网卡之后被丢的 (网关端口协商 /
+                 回程转发, 其次才是线缆)。实测依据: 发出 47.6 万帧、驱动 0 丢弃 0
+                 错误, 网关只回送 17.6% —— 受限点在网关一侧。
+    local_tx   : 本机发送侧有丢弃/错误 → 实际上线的负载低于施加值。
+    local_rx   : 本机接收侧有丢弃/错误 → 接收方向的链路质量有问题。
+    unknown    : 计数不可用, 不下归因结论。
+    """
+    if not nic_delta:
+        return "unknown"
+    if nic_delta.get("tx_discards") or nic_delta.get("tx_errors"):
+        return "local_tx"
+    if nic_delta.get("rx_discards") or nic_delta.get("rx_errors"):
+        return "local_rx"
+    return "beyond_nic"
+
+
+# 归因 → 发现项文案与「优先查什么」。探针 (拼发现项) 与渲染层 (指标行「受限位置」、
+# 章节结论的「优先查…」) 共用这一份, 不各写一套。
+#   desc_fmt / hint_fmt 的占位: %d%% = 网关回送比例; %d = 本机侧丢弃帧数、错误帧数
+_LOOPBACK_LIMITER_TEXT = {
+    "beyond_nic": {
+        "where": "本机网卡之后 (网关一侧)",
+        "check": "网关/交换机端口",
+        "desc_fmt": ("环回速率明显低于网卡协商速率。采样期间本机网卡收发无丢弃、"
+                     "无错误, 而网关只回送了 %d%% 的报文 —— 更可能是网关一侧的问题"
+                     "(本机所接端口的协商速率或网关的回程转发能力), 其次才是线缆。"),
+        "hint_fmt": ("本机网卡收发无丢弃无错误, 网关只回送了 %d%%: 更可能是网关端口"
+                     "协商速率或回程转发能力, 其次才是线缆"),
+        "recs": ["在网关/交换机上查看本机所接端口: 协商速率是否千兆、"
+                 "有无 CRC 错误与丢包计数",
+                 "查看网关 CPU 占用; 网关回程转发能力不足也会压低环回速率",
+                 "以上无异常再换网线与水晶头复核"],
+    },
+    "local_tx": {
+        "where": "本机网卡发送侧",
+        "check": "网线/网口",
+        "desc_fmt": ("环回速率明显低于网卡协商速率。采样期间本机网卡发送侧丢弃 "
+                     "%d 帧、错误 %d 帧 —— 实际上线的负载低于工具施加值, "
+                     "先查本机网卡与驱动, 再查网线/网口。"),
+        "hint_fmt": ("采样期间本机网卡发送丢弃 %d 帧、错误 %d 帧, 实际上线的负载低于"
+                     "施加值; 先查本机网卡与驱动, 再查网线/网口"),
+        "recs": ["检查网卡高级属性: 关闭节能以太网/Green Ethernet/EEE, "
+                 "电源管理里取消勾选「允许计算机关闭此设备以节约电源」",
+                 "更新网卡驱动, 换一个网口或 USB 口试",
+                 "更换网线与水晶头后复测"],
+    },
+    "local_rx": {
+        "where": "本机网卡接收侧",
+        "check": "网线/网口",
+        "desc_fmt": ("环回速率明显低于网卡协商速率。采样期间本机网卡接收侧丢弃 "
+                     "%d 帧、错误 %d 帧 —— 接收方向的链路质量有问题, "
+                     "优先查网线、水晶头与网口。"),
+        "hint_fmt": ("采样期间本机网卡接收丢弃 %d 帧、错误 %d 帧; 接收方向链路质量"
+                     "有问题, 优先查网线、水晶头与网口"),
+        "recs": ["检查网线与水晶头, 换一根网线试",
+                 "确认路由器 LAN 口是千兆而不是百兆",
+                 "网关/路由器本身的包转发能力不足也会压低环回速率"],
+    },
+    "unknown": {
+        "where": "未能区分 (未取到网卡计数)",
+        "check": "网线/网口/网关",
+        "desc_fmt": ("环回速率明显低于网卡协商速率, 说明问题在「终端 ↔ 网关」"
+                     "这一段 (网线/水晶头/网口协商掉档/网关转发能力), "
+                     "不是运营商接入段的问题。本工具取不到本机网卡计数, "
+                     "无法进一步区分是线缆还是网关。"),
+        "hint_fmt": "未取到本机网卡计数, 无法区分是线缆、网口还是网关转发受限",
+        "recs": ["检查网线与水晶头, 换一个插口试",
+                 "确认路由器 LAN 口是千兆而不是百兆",
+                 "网关/路由器本身的包转发能力不足也会压低环回速率"],
+    },
+}
+
+
+def _loopback_load_limited(out):
+    """这一轮测量有没有把链路压满 (与最终判定同一组常量, 补测前预判用)。"""
+    try:
+        offered = float((out or {}).get("offered_mbps") or 0)
+        ratio = float((out or {}).get("return_ratio") or 0)
+    except (TypeError, ValueError):
+        return True
+    return (not (ratio < LOOPBACK_SATURATED_RATIO)
+            or offered < LOOPBACK_OFFER_MIN_MBPS)
+
+
+def _loopback_bottleneck_issue(mbps, negotiated, ratio, return_ratio, nic, limiter):
+    """瓶颈发现项 (五条件成立时才由调用方创建; 说明与建议按归因取)。"""
+    t = _LOOPBACK_LIMITER_TEXT.get(limiter) or _LOOPBACK_LIMITER_TEXT["unknown"]
+    args = _loopback_limiter_args(limiter, return_ratio, nic)
+    return Issue(
+        id="loopback.link_bottleneck",
+        severity=Severity.MEDIUM,
+        title="终端到网关这一段有瓶颈 (实测 %.1f Mbps / 协商 %.0f Mbps, 仅 %.0f%%)"
+              % (mbps, negotiated, ratio),
+        description=t["desc_fmt"] % args,
+        confidence=0.85,
+        recommendations=list(t["recs"]))
+
+
+def _loopback_limiter_args(limiter, return_ratio, nic):
+    """归因文案的占位参数 (百分数回送比例 / 本机侧丢弃帧数 / 错误帧数)。"""
+    rr = int(round(float(return_ratio or 0) * 100))
+    if limiter == "beyond_nic":
+        return (rr,)
+    if limiter in ("local_tx", "local_rx"):
+        n = nic or {}
+        return (int(n.get("tx_discards" if limiter == "local_tx" else "rx_discards") or 0),
+                int(n.get("tx_errors" if limiter == "local_tx" else "rx_errors") or 0))
+    return ()
+
+
+def _loopback_not_saturated_issue(offered, return_ratio, retried):
+    """未压满链路的提示项 (信息级): 说清是这一轮没压满, 不是链路没问题。"""
+    bits = []
+    if offered and offered < LOOPBACK_OFFER_MIN_MBPS:
+        # 施加负载不够: 多半是发送端被 CPU 拖慢 (8 个 Python 线程)
+        bits.append("只施加了 %.0f Mbps 负载" % offered)
+    elif offered:
+        # 负载够但网关几乎全回送了: 这个负载下链路没到顶, 测得值只是下限
+        bits.append("施加 %.0f Mbps 时网关回送了 %d%%"
+                    % (offered, int(round(float(return_ratio or 0) * 100))))
+    if retried:
+        bits.append("补测一次仍未压满")
+    load = " (%s)" % ", ".join(bits) if bits else ""
+    low_load = bool(offered and offered < LOOPBACK_OFFER_MIN_MBPS)
+    recs = (["关闭占用 CPU 的程序 (浏览器、杀毒扫描等) 后重测",
+             "多次重测仍如此, 说明本机网卡不支持高速注入, 换一台终端测"]
+            if low_load else
+            ["重测一次; 仍如此可延长采样时长 (--loopback-duration 10)",
+             "网关几乎全部回送说明这个负载下链路没到顶, 测得值只能当下限看"])
+    return Issue(
+        id="loopback.not_saturated",
+        severity=Severity.INFO,
+        title="环回测速未压满链路%s, 测得值是下限, 本轮无法判定有无瓶颈" % load,
+        description="工具这一轮施加的负载没把链路打满, 测得的速率只能当作下限, "
+                    "不能据此判断终端到网关这一段有没有瓶颈。",
+        recommendations=recs)
+
+
 @_register_probe("loopback")
 def probe_loopback_v2(duration_s=None, scope=None, callback=None):
     """环回测速 Probe —— 测「终端 → 网关 → 终端」这一段的吞吐。
@@ -7977,8 +8206,43 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
     if scope == "unknown":
         scope = _loopback_scope_auto()
 
+    # 无线接入的注入能力不稳 (实测只能施加 ~28 Mbps), 环回数字不可用于判定
+    is_wireless = bool(re.search(r"wireless|wi-?fi|802\.11", desc or "",
+                                 re.IGNORECASE))
+    # 网卡驱动计数: 采样前后各读一次, 差分用来区分「丢帧在本机网卡之后」还是
+    # 「本机收发侧有丢弃/错误」(v1.26.5 归因)。读不到 → nic=None, 归因降级为
+    # unknown, 发现项用保守文案 —— 不猜。
+    nic_before = _loopback_nic_stats(route.get("if_index"))
+
     out = _loopback_measure(our_ip, gw_ip, our_mac, gw_mac, dev_name,
                              duration_s=duration_s, callback=callback)
+    retried = False
+    first_offered = None
+    # 没压满链路 → 先补测一次再下结论 (v1.26.5): 发送端是 8 个 Python 线程, CPU 被
+    # 抢时施加负载会骤降, 而判定门槛是 400 Mbps —— 不补测的话, 结论会随 CPU 负载在
+    # 「未压满」与「有瓶颈」之间翻转 (2026-11-30 实测: 同机几分钟内两个分支都出现过)。
+    if (out.get("ok") and not is_wireless and _loopback_load_limited(out)
+            and time.monotonic() - started_mono
+            < _module_timeout("loopback") * LOOPBACK_RETRY_BUDGET_RATIO):
+        first_offered = float(out.get("offered_mbps") or 0)
+        retry_duration = min(int(duration_s or 0), LOOPBACK_RETRY_DURATION)
+        if callback:
+            callback("施加负载不足, 补测一次 (%d 秒)..." % retry_duration)
+        out2 = _loopback_measure(our_ip, gw_ip, our_mac, gw_mac, dev_name,
+                                 duration_s=retry_duration, callback=callback)
+        retried = True
+        # 取施加负载更高的一轮; 补测失败 (被打断/网关没回送) 则保留首轮
+        if out2.get("ok") and (float(out2.get("offered_mbps") or 0)
+                               > first_offered):
+            out = out2
+
+    # 计数差分覆盖全部轮次: 有一轮本机侧有丢弃就不算「本机之后」, 偏保守
+    nic = None
+    if out.get("ok") and nic_before is not None:
+        nic = _loopback_nic_delta(nic_before,
+                                  _loopback_nic_stats(route.get("if_index")))
+    limiter = _loopback_limiter(nic)
+
     if not out.get("ok"):
         if out.get("interrupted"):
             # 采样被打断: 报「未检测」(带 LOOPBACK_NOT_RUN_MARK → 状态归一为
@@ -7999,12 +8263,12 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
     # 路径被打满 = 送出去的大半没回来 → 测得值≈路径能力, 可以拿来判链路
     # 未打满 = 路径还有余量 → 测得值只是下限, 不能据此说链路有瓶颈
     saturated = return_ratio < LOOPBACK_SATURATED_RATIO
-    # 无线接入的注入能力不稳 (实测只能施加 ~28 Mbps), 环回数字不可用于判定
-    is_wireless = bool(re.search(r"wireless|wi-?fi|802\.11", desc or "",
-                                 re.IGNORECASE))
     # 施加负载不足 → 工具没能把链路压满, 测得值是下限而非路径能力
     load_limited = (not saturated) or offered < LOOPBACK_OFFER_MIN_MBPS
     ratio = round(mbps / negotiated * 100, 1) if negotiated else 0.0
+    # 测得值与网卡协商速率相符 (如百兆链路跑出 94 Mbps): 不是「没压满」, 不加标注
+    consistent = bool(negotiated and ratio
+                      and ratio >= LOOPBACK_MIN_RATIO_PCT)
 
     issues = []
     # 出发现项的四个条件必须同时成立 (spec 2.1):
@@ -8017,19 +8281,17 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
     if (negotiated and ratio and ratio < LOOPBACK_MIN_RATIO_PCT
             and saturated and not is_wireless and not load_limited
             and not at_ceiling):
-        issues.append(Issue(
-            id="loopback.link_bottleneck",
-            severity=Severity.MEDIUM,
-            title="终端到网关这一段有瓶颈 (实测 %.1f Mbps / 协商 %.0f Mbps, 仅 %.0f%%)"
-                  % (mbps, negotiated, ratio),
-            description="环回速率明显低于网卡协商速率, 说明问题在「终端 ↔ 网关」"
-                        "这一段 (网线/水晶头/网口协商掉档/网关转发能力), "
-                        "不是运营商接入段的问题。",
-            confidence=0.85,
-            recommendations=["检查网线与水晶头, 换一个插口试",
-                             "确认路由器 LAN 口是千兆而不是百兆",
-                             "网关/路由器本身的包转发能力不足也会压低环回速率"],
-        ))
+        issues.append(_loopback_bottleneck_issue(mbps, negotiated, ratio,
+                                                 return_ratio, nic, limiter))
+
+    # 有线、没撞上限、却没压满 → 测得值是下限, 不能当「正常」带过 (v1.26.5):
+    # 信息级提示进待办数据与模块详情, 不进顶部需关注、不扣分 (豁免口径不变)。
+    if load_limited and not is_wireless and not at_ceiling and not consistent:
+        issues.append(_loopback_not_saturated_issue(offered, return_ratio,
+                                                    retried))
+    # 已确认瓶颈 → 状态如实为「警告」(仍豁免不扣分, 2026-11-30 Simon 拍板)。
+    # 此前恒为「完成」: 同一份报告里发现项说「这一段有瓶颈」, 徽章却是绿色。
+    bottleneck = any(i.id == "loopback.link_bottleneck" for i in issues)
 
     evidence = [
         Evidence(id="loopback.rate.mbps", source="loopback.rate",
@@ -8060,6 +8322,10 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
         "load_limited": load_limited,
         "saturated": saturated,
         "is_wireless": is_wireless,
+        "nic": nic,
+        "limiter": limiter,
+        "retried": retried,
+        "first_offered_mbps": first_offered,
         "return_ratio": out.get("return_ratio"),
         "frames": out.get("frames"),
         "bytes": out.get("bytes"),
@@ -8083,7 +8349,8 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
     }
 
     return DiagnosticResult(
-        module_id="loopback", status=Status.OK,
+        module_id="loopback",
+        status=Status.WARNING if bottleneck else Status.OK,
         started_at=started_at,
         duration_ms=int((time.monotonic() - started_mono) * 1000),
         metrics=metrics, evidence=evidence, issues=issues)
@@ -16750,10 +17017,11 @@ def _module_timeout(key):
         return 30 + 12 * n_levels + 10
     if key == "loopback":
         # 采样时长随 --loopback-duration 伸缩: 采样 d 秒 + ARP 解析/网卡定位余量
+        # + 两次网卡计数读取 + 一次补测 (v1.26.5 起 30 → 45)
         d = max(LOOPBACK_MIN_DURATION,
                 min(LOOPBACK_MAX_DURATION,
                     int(LOOPBACK_CONFIG.get("duration", LOOPBACK_DEFAULT_DURATION) or 0)))
-        return 30 + d * 3
+        return 45 + d * 3
     return MODULE_TIMEOUTS.get(key, DEFAULT_MODULE_TIMEOUT)
 
 
@@ -17652,6 +17920,97 @@ def _metrics_speedtest(res):
     return out
 
 
+def _loopback_verdict_kind(res):
+    """环回结果的判读类别 —— 五处渲染、徽章与提示项的**唯一来源** (v1.26.5)。
+
+    按序命中即停:
+      failed      未测成 (无结果 / 含 error / 无速率)
+      wireless    无线接入, 注入能力受限, 仅供参考
+      ceiling     实测 ≥ 800 Mbps, 已达工具上限
+      consistent  实测/协商 ≥ 80%, 测得值与网卡协商速率相符
+      bottleneck  探针已报「终端到网关这一段有瓶颈」(五条件成立)
+      limited     有线却没压满链路, 测得值是下限
+      measured    其余: 有测量依据, 无协商速率可对照
+
+    「可与使用侧对照」= LOOPBACK_JUDGEABLE_KINDS (consistent/bottleneck/measured);
+    其余三类只报数并写明原因。
+    """
+    if not res or "error" in res or not res.get("mbps"):
+        return "failed"
+    if res.get("is_wireless"):
+        return "wireless"
+    if res.get("at_ceiling"):
+        return "ceiling"
+    ratio = res.get("ratio_pct") or 0
+    if res.get("negotiated_mbps") and ratio and ratio >= LOOPBACK_MIN_RATIO_PCT:
+        return "consistent"
+    for it in (res.get("issues") or []):
+        if isinstance(it, dict) and it.get("type") == "loopback.link_bottleneck":
+            return "bottleneck"
+    if res.get("load_limited"):
+        return "limited"
+    return "measured"
+
+
+def _loopback_kind_text(kind, res):
+    """判读类别 → 各处文案 (改环回文案只改这里)。
+
+    返回 {"tail": 模块结论后缀, "metric": 关键指标行 (label, value, level[, hint])
+    或 None, "note": 章节注释, "why": 章节结论里的原因, "brief": 一页版摘要片段}。
+    「已达本工具测量上限」只属于 ceiling; limited 是另一回事 —— 这一轮工具施加的
+    负载不够 (v1.26.5 之前两者共用同一句)。
+    """
+    res = res or {}
+    empty = {"tail": "", "metric": None, "note": "", "why": "", "brief": ""}
+    if kind == "wireless":
+        return {"tail": " (无线接入, 环回注入能力受限, 结果仅供参考)",
+                "metric": ("接入方式", "无线 (环回注入能力受限, 结果仅供参考)", "warn"),
+                "note": "无线接入, 二层注入能力受限, 数字仅供参考",
+                "why": "无线接入, 数字仅供参考",
+                "brief": "无线接入仅供参考"}
+    if kind == "ceiling":
+        note = "%s, 实际能力可能更高" % LOOPBACK_TEXT_CEILING
+        return {"tail": " (%s)" % note,
+                "metric": ("测量上限", LOOPBACK_TEXT_CEILING, "warn",
+                           "实际能力可能更高, 该数字不代表链路上限"),
+                "note": note, "why": note, "brief": LOOPBACK_TEXT_CEILING}
+    if kind == "limited":
+        offered = float(res.get("offered_mbps") or 0)
+        rr_pct = int(round(float(res.get("return_ratio") or 0) * 100))
+        if offered > 0 and offered < LOOPBACK_OFFER_MIN_MBPS:
+            note = "%s (只施加 %.0f Mbps), 测得值是下限" % (LOOPBACK_TEXT_LIMITED, offered)
+            hint = ("本次测量只施加 %.0f Mbps 负载 (需 ≥%.0f Mbps), 链路没有被压满, "
+                    "不能据此判断有无瓶颈; 关闭占用 CPU 的程序后重测"
+                    % (offered, LOOPBACK_OFFER_MIN_MBPS))
+        elif offered > 0:
+            note = ("%s (施加 %.0f Mbps 时网关回送了 %d%%), 测得值是下限"
+                    % (LOOPBACK_TEXT_LIMITED, offered, rr_pct))
+            hint = ("本次测量施加 %.0f Mbps 负载时网关回送了 %d%%, 链路没有被压满, "
+                    "测得值是下限; 重测或延长采样时长"
+                    % (offered, rr_pct))
+        else:
+            note = "%s, 测得值是下限" % LOOPBACK_TEXT_LIMITED
+            hint = ("本次测量没有把链路压满 (需施加 ≥%.0f Mbps 负载), 测得值是下限; "
+                    "关闭占用 CPU 的程序后重测" % LOOPBACK_OFFER_MIN_MBPS)
+        return {"tail": " (%s, 测得值是下限)" % LOOPBACK_TEXT_LIMITED,
+                "metric": ("结果可判性", "未压满链路, 仅为下限", "warn", hint),
+                "note": note, "why": note, "brief": "未压满链路, 仅为下限"}
+    if kind == "consistent":
+        return dict(empty, note="实测已达网卡协商速率的 %.0f%%"
+                    % float(res.get("ratio_pct") or 0))
+    return empty
+
+
+def _loopback_limiter_view(res):
+    """「受限位置」的展示三元组 (位置, 说明, 优先查什么); 无归因数据返回 None。"""
+    t = _LOOPBACK_LIMITER_TEXT.get((res or {}).get("limiter"))
+    if not t:
+        return None
+    hint = t["hint_fmt"] % _loopback_limiter_args(
+        res.get("limiter"), res.get("return_ratio"), res.get("nic"))
+    return t["where"], hint, t["check"]
+
+
 def _verdict_loopback(res):
     """环回测速的一句话结论。
 
@@ -17668,13 +18027,8 @@ def _verdict_loopback(res):
     mbps = res.get("mbps")
     if not mbps:
         return "环回测速无有效结果"
+    tail = _loopback_kind_text(_loopback_verdict_kind(res), res)["tail"]
     scope = res.get("scope") or "unknown"
-    if res.get("is_wireless"):
-        tail = " (无线接入, 环回注入能力受限, 结果仅供参考)"
-    elif res.get("at_ceiling") or res.get("load_limited"):
-        tail = " (已达本工具测量上限, 实际能力可能更高)"
-    else:
-        tail = ""
     if scope == "access":
         return "环回 %.1f Mbps (终端→网关, 对端在运营商接入侧)%s" % (mbps, tail)
     return "环回 %.1f Mbps (终端→默认网关, 反映终端到网关这一段)%s" % (mbps, tail)
@@ -17687,7 +18041,8 @@ def _metrics_loopback(res):
     **不是下行带宽**; 达标与否只在确认对端在接入侧时才给。
     """
     out = []
-    if not res or "error" in res:
+    kind = _loopback_verdict_kind(res)
+    if kind == "failed":
         return out
     mbps = res.get("mbps")
     if mbps is not None:
@@ -17696,26 +18051,24 @@ def _metrics_loopback(res):
     if neg:
         out.append(("网卡协商速率", "%.0f Mbps" % neg, "ok"))
     ratio = res.get("ratio_pct") or 0
-    # 实测/协商 只在「路径确实被打满 + 有线接入 + 施加负载够 + 没撞工具上限」
-    # 时才有判断意义 (与出发现项的条件完全一致): 否则 tooltip 说「说明这一段
-    # 有瓶颈」, 而同页章节结论说「无法判定瓶颈在哪一侧」—— 一页两套说法。
-    if (neg and ratio and res.get("saturated") and not res.get("is_wireless")
-            and not res.get("load_limited") and not res.get("at_ceiling")):
-        out.append(("实测/协商", "%.0f%%" % ratio,
-                    "ok" if ratio >= LOOPBACK_MIN_RATIO_PCT else "warn",
+    # 实测/协商 只在测得值可对照时才有判断意义 (与出发现项的条件一致): 否则
+    # tooltip 说「说明这一段有瓶颈」, 而同页章节结论说「无法判定瓶颈在哪一侧」——
+    # 一页两套说法。
+    if neg and ratio and kind in LOOPBACK_JUDGEABLE_KINDS:
+        ok = ratio >= LOOPBACK_MIN_RATIO_PCT
+        out.append(("实测/协商", "%.0f%%" % ratio, "ok" if ok else "warn",
+                    "测得值与网卡协商速率相符" if ok else
                     "低于 %.0f%% 说明终端到网关这一段有瓶颈"
                     % int(LOOPBACK_MIN_RATIO_PCT)))
     out.append(("测速区间", "终端 → 网关 (流量不出接入网)", "ok"))
     out.append(("对端", res.get("scope_label") or "默认网关 (类型未知)", "ok"))
-    if res.get("is_wireless"):
-        out.append(("接入方式", "无线 (环回注入能力受限, 结果仅供参考)", "warn"))
-    if res.get("at_ceiling"):
-        out.append(("测量上限", "已达本工具测量上限", "warn",
-                    "实际能力可能更高, 该数字不代表链路上限"))
-    elif res.get("load_limited"):
-        out.append(("测量上限", "已达本工具测量上限", "warn",
-                    "本次施加 %.0f Mbps 负载未跑满, 测得值是下限"
-                    % (res.get("offered_mbps") or 0)))
+    caveat = _loopback_kind_text(kind, res)["metric"]
+    if caveat:
+        out.append(caveat)
+    if kind == "bottleneck":
+        view = _loopback_limiter_view(res)
+        if view:
+            out.append(("受限位置", view[0], "warn", view[1]))
     return out
 
 
@@ -19495,6 +19848,10 @@ def _present_module(key, raw_result, status):
     # 「提示」表达"检测完成但有件小事要说", 不新增状态值, 计数/评分口径不变。
     if key == "ipv6" and (raw_result or {}).get("ipv6_source") == "virtual":
         out["badge_text"] = "提示"
+    # v1.26.5: 环回「未压满链路」同理 —— 绿色「完成」会被读成「这一段没问题」,
+    # 实际是这一轮工具没把链路压满、结果无法判读。状态值与计分口径都不变。
+    if key == "loopback" and _loopback_verdict_kind(raw_result) == "limited":
+        out["badge_text"] = LOOPBACK_BADGE_LIMITED
     return out
 
 
@@ -21529,6 +21886,9 @@ def _loopback_section(report, by_key):
     mbps = lb.get("mbps")
     neg = lb.get("negotiated_mbps") or 0
     scope = lb.get("scope") or "unknown"
+    # 判读类别的唯一来源 (v1.26.5): 注释、结论原因、要不要和使用侧对照都从它取
+    kind = _loopback_verdict_kind(lb)
+    kind_text = _loopback_kind_text(kind, lb)
 
     if failed:
         access_val = "未检测"
@@ -21544,26 +21904,16 @@ def _loopback_section(report, by_key):
                 notes.append("对照网卡协商速率 %.0f Mbps" % float(neg))
         except (TypeError, ValueError):
             pass
-        if lb.get("is_wireless"):
-            notes.append("无线接入, 二层注入能力受限, 数字仅供参考")
-        elif lb.get("load_limited") or lb.get("at_ceiling"):
-            notes.append("已达本工具测量上限, 实际能力可能更高")
+        if kind_text["note"]:
+            notes.append(kind_text["note"])
         notes.append("往返路径 (终端→网关→终端), 速率受较慢一侧限制, 不代表链路的单向能力")
         access_note = " · ".join(notes)
 
-    # 接入侧数字**能不能拿来比**: 无线 / 没跑满 / 撞到工具上限时, 测得值只是
+    # 接入侧数字**能不能拿来比**: 无线 / 没压满 / 撞到工具上限时, 测得值只是
     # 参考或下限, 拿它和使用侧比大小会得出反向的错误结论 (无线 0.8 Mbps 与
     # speedtest 0.5 Mbps 比 → 得出「接入侧更高」, 实际两个数都不能判读)。
-    lb_judgeable = bool(lb.get("saturated")) and not lb.get("is_wireless") \
-        and not lb.get("load_limited") and not lb.get("at_ceiling")
-    if lb.get("is_wireless"):
-        lb_unjudgeable_why = "无线接入, 数字仅供参考"
-    elif lb.get("at_ceiling"):
-        lb_unjudgeable_why = "已达本工具测量上限, 实际能力可能更高"
-    elif lb.get("load_limited"):
-        lb_unjudgeable_why = "已达本工具测量上限 (本次未跑满路径, 测得值是下限)"
-    else:
-        lb_unjudgeable_why = ""
+    lb_judgeable = kind in LOOPBACK_JUDGEABLE_KINDS
+    lb_unjudgeable_why = "" if lb_judgeable else kind_text["why"]
 
     if spd_dl is not None:
         usage_val = "%.1f Mbps" % spd_dl
@@ -21595,9 +21945,13 @@ def _loopback_section(report, by_key):
             # 关系词要说准: 接入侧明显低于使用侧时, 说「接近」是错的 (那是
             # 「接入侧更慢」, 结论仍是接入段有瓶颈, 但理由不能写成「接近」)
             rel = "低于" if lbv < spd_dl else "与"
+            # 「优先查什么」按归因取 (v1.26.5): 本机网卡收发无错误时不该先让人去
+            # 换网线 —— 实测受限点在网关一侧, 装维照旧文案会白跑一趟。
+            view = _loopback_limiter_view(lb) if kind == "bottleneck" else None
+            check = view[2] if view else "网线/网口/网关"
             verdict = ("接入侧 <b>%.1f Mbps</b> %s使用侧 <b>%.1f Mbps</b> → "
-                       "瓶颈在接入段或终端侧, 优先查网线/网口/网关"
-                       % (lbv, rel, spd_dl))
+                       "瓶颈在接入段或终端侧, 优先查%s"
+                       % (lbv, rel, spd_dl, check))
     else:
         verdict = "本次未测公网测速, 无法做接入侧/使用侧对照"
 
@@ -22992,10 +23346,8 @@ def render_report_html_brief_v2(report):
             if _spd_dl:
                 # 接入侧数字不可判读时不做大小对照 (无线 / 没跑满 / 撞工具上限的
                 # 数字是参考值或下限, 拿来比大小会得出反向结论)
-                _lb_judgeable = (bool(_lb.get("saturated"))
-                                 and not _lb.get("is_wireless")
-                                 and not _lb.get("load_limited")
-                                 and not _lb.get("at_ceiling"))
+                _lb_judgeable = (_loopback_verdict_kind(_lb)
+                                 in LOOPBACK_JUDGEABLE_KINDS)
                 if _lb_judgeable and _lbm >= _spd_dl * 1.5:
                     _lbbits.append(f"接入侧高于使用侧 {_spd_dl:.1f} Mbps")
                 else:
@@ -23004,10 +23356,9 @@ def render_report_html_brief_v2(report):
                 _lbbits.append("测的是终端→默认网关这一段")
             # 数字不可判读时必须在一页版就说明: 否则客户只看到「环回 0.8 Mbps」,
             # 会以为线路坏了 (完整版里才有注解就晚了)。与完整版章节同口径。
-            if _lb.get("is_wireless"):
-                _lbbits.append("无线接入仅供参考")
-            elif _lb.get("load_limited") or _lb.get("at_ceiling"):
-                _lbbits.append("已达本工具测量上限")
+            _lb_brief = _loopback_kind_text(_loopback_verdict_kind(_lb), _lb)["brief"]
+            if _lb_brief:
+                _lbbits.append(_lb_brief)
             loopline_html = ('<div class="loopline"><span class="k">环回</span>'
                              f'{" · ".join(_lbbits)}</div>')
 
