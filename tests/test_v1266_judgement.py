@@ -1113,6 +1113,91 @@ class TestWeb(unittest.TestCase):
         self.assertEqual(np.determine_status(res), "完成")
         self.assertIn("3/3 正常", res.get("summary", ""))
 
+    def test_d21_cert_soon_not_reported_as_slow(self):
+        """返修: 「证书即将到期」不是「慢」—— 不得拼出「证书偏慢」。"""
+        res = self._detect({"status_code": 200, "final_status": 200,
+                            "ttfb_ms": 41.0, "dns_ms": 10.0, "tcp_ms": 20.0,
+                            "tls_ms": 30.0, "cert_days_left": 12})
+        summary = res.get("summary", "")
+        self.assertNotIn("证书偏慢", summary,
+                         "证书到期与快慢无关, 写成「证书偏慢」是事实错误")
+        self.assertIn("证书即将到期", summary)
+        self.assertIn("可达", summary,
+                      "有警告项时结论句不得写「N/N 正常」")
+
+
+class TestBriefSpeedtestFailure(unittest.TestCase):
+    """返修: 测速工具失败时, 一页版不得写成「实测 0.0 Mbps / 未达标」"""
+
+    SPDT_FAIL = {
+        "measured": False, "download_mbps": 0.0, "upload_mbps": None,
+        "method": "国内HTTP",
+        "issues": [{"type": "no_measurement", "severity": "warning",
+                    "message": "未取到有效测速结果 (测速源全部失败)",
+                    "detail": "本次未获得任何有效速率样本"}],
+        "assessment": "未取到有效测速结果",
+    }
+
+    def _report(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import _a4_pagecheck as PC
+        modules = [{
+            "key": "speedtest", "name": "宽带测速", "status": "警告",
+            "verdict": "测速 (国内HTTP): 未取到有效测速结果 (测速源全部失败)",
+            "key_metrics": [
+                {"label": m[0], "value": m[1], "level": m[2] if len(m) > 2 else "ok"}
+                for m in np._metrics_speedtest(self.SPDT_FAIL)],
+            "issues": [{
+                "severity": "警告", "text": "未取到有效测速结果 (测速源全部失败)",
+                "impact": "本次未获得任何有效速率样本", "action": "稍后复测"}],
+            "has_tech_details": True, "raw": dict(self.SPDT_FAIL),
+        }]
+        rep = PC._mk_report(modules)
+        rep["version"] = "1.26.6"
+        rep["health"] = {"score": 98, "grade": "A", "label": "优秀",
+                         "verdict": "1 个模块需关注 (含 0 个异常)"}
+        rep["counts"] = {"完成": 0, "警告": 1, "异常": 0, "错误": 0,
+                         "超时": 0, "未检测": 0}
+        rep["diagnosis"] = {"root_causes": [], "overall_confidence": 0.5,
+                            "rules_evaluated": 3, "rules_fired": 0}
+        rep["tech"] = {"thresholds": np.THRESHOLDS}
+        rep["meta_manual"] = {"plan": "500M"}
+        return rep
+
+    def _html(self):
+        rep = self._report()
+        return {
+            "brief": np.render_report_html_brief(rep),
+            "brief_v2": np.render_report_html_brief_v2(rep),
+            "customer": np.render_report_html_customer(rep),
+        }
+
+    def test_brief_no_zero_mbps_and_no_fail_verdict(self):
+        """阻断 1: 三份报告都不得出现「0.0 Mbps」或「未达标」。"""
+        for name, html in self._html().items():
+            self.assertNotIn("0.0 Mbps", html,
+                             f"{name}: 工具失败被写成了「实测 0.0 Mbps」")
+            self.assertNotIn("未达标", html,
+                             f"{name}: 工具失败被判成了「未达标」")
+            self.assertIn("未测到", html,
+                          f"{name}: 必须写明「未测到」")
+
+    def test_customer_metric_card_keeps_warn_empty(self):
+        """应修 3: warn 级空值指标要占格 (渲染层原先把「—」整行跳过)。"""
+        html = self._html()["customer"]
+        self.assertIn("未测到 (测速源失败)", html,
+                      "测速方式行要写「未测到 (测速源失败)」")
+        self.assertNotIn("测速方式</div><div class=\"val\">国内HTTP+上行", html,
+                         "失败时不能再写绿色的「测速方式 国内HTTP+上行」")
+
+    def test_metrics_speedtest_failure_card(self):
+        """应修 3/4: 指标卡显式给「下载 —」「上传 —」, 测速方式不再写成功态。"""
+        card = {m[0]: m for m in np._metrics_speedtest(self.SPDT_FAIL)}
+        self.assertEqual(card["下载"][1], "—")
+        self.assertEqual(card["上传"][1], "—")
+        self.assertIn("未测到", card["测速方式"][1])
+        self.assertEqual(card["测速方式"][2], "warn")
+
 
 # ── 独立验证返修 · 补齐的回归用例 (C-12 / C-13 / C-14 / C-15) ────────────
 # 独立验证发现: 这 4 条需求**零回归用例** —— 正是 C-12 在实机上把 Docker/K8s
@@ -1178,6 +1263,31 @@ class TestProxyHostsJudgement(unittest.TestCase):
         self.assertEqual(sev.get("hosts_hijack"), "critical")
         self.assertEqual(sev.get("hosts_suspicious"), "warning")
         self.assertEqual(sev.get("hosts_software_map"), "info")
+
+    def test_c12_subdomain_of_known_domain_is_hijack(self):
+        """复验建议 7: 白名单域名要覆盖子域 —— imap.qq.com 也是知名域名。"""
+        hosts = "127.0.0.1 imap.qq.com\n"
+        with mock.patch("builtins.open", mock.mock_open(read_data=hosts)):
+            res = np.ProxyDetector()._read_hosts()
+        self.assertIn("imap.qq.com", [e["domain"] for e in res["hijacked"]],
+                      "知名域名的子域被劫持, 不得只判「可疑」")
+
+    def test_c12_lookalike_domain_not_known(self):
+        """反向: evil-baidu.com 不是 baidu.com 的子域, 不得误判成知名域名。"""
+        hosts = "127.0.0.1 evil-baidu.com\n"
+        with mock.patch("builtins.open", mock.mock_open(read_data=hosts)):
+            res = np.ProxyDetector()._read_hosts()
+        self.assertIn("evil-baidu.com", [e["domain"] for e in res["software_maps"]])
+
+    def test_c12_suppressed_count_disclosed(self):
+        """复验建议 6: 指标卡要披露被主动抑制的条数。"""
+        with mock.patch("builtins.open", mock.mock_open(read_data=_PROXY_HOSTS)):
+            hosts = np.ProxyDetector()._read_hosts()
+        self.assertEqual(hosts.get("suppressed"), 2,
+                         "docker/k8s 两条软件自建映射应计数留痕")
+        card = {m[0]: m for m in np._metrics_proxy(
+            {"hosts_check": hosts, "verdict": "none"})}
+        self.assertIn("另 2 条软件自建未列出", card["hosts 文件"][1])
 
 
 class TestProxyVirtualAdapters(unittest.TestCase):
@@ -1288,6 +1398,19 @@ class TestReviewFixes(unittest.TestCase):
             res = det.detect()
         self.assertNotIn("正常", res.get("summary", ""))
         self.assertNotIn("正常", np._verdict_dhcp(res))
+
+    def test_dhcp_degraded_not_reported_twice(self):
+        """复验建议 9: 同一事实只报一次 (原先 errors + issues 各一条)。"""
+        det = np.DHCPDetector()
+        with mock.patch.object(np, "SCAPY_AVAILABLE", True), \
+             mock.patch.object(det, "detect_scapy", return_value=([], None)), \
+             mock.patch.object(det, "detect_fallback", return_value=[]):
+            res = det.detect()
+        self.assertEqual([i.get("type") for i in res.get("issues") or []],
+                         ["dhcp_incomplete"])
+        self.assertEqual([e for e in res.get("errors") or []
+                          if "未收到任何 DHCP Offer" in str(e)], [],
+                         "降级事实已由 issue 承载, errors 里不要再重复一遍")
 
     def test_egress_verdict_no_double_wei(self):
         """返修: egress 结论句不得出现「检测到到……」双「到」。"""

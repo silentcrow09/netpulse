@@ -5817,8 +5817,8 @@ class DHCPDetector:
         # 「结果不完整」自相矛盾 (与本轮 D-17「无证据不写未发现」同一口径)。
         # 这里补一条 warning 级 issue, 状态随之升「警告」。
         if method == "scapy+fallback":
-            errors.append("完整检测未收到任何 DHCP Offer (可能被防火墙拦截), "
-                          "结果不完整")
+            # v1.26.6 (复验建议 9): 原先这句话既进 errors 又进 issues, 报告卡里
+            # 同一事实出现两次 (一条警告 + 一条信息)。这里只保留 issue。
             issues.append({
                 "type": "dhcp_incomplete",
                 "severity": "warning",
@@ -12527,9 +12527,22 @@ class ProxyDetector:
                 return True
         return False
 
+    def _is_known_domain(self, domain):
+        """域名是否属于「知名公网站名」表里的域名 (含子域)。
+
+        v1.26.6 (复验建议 7): 原先只做**精确匹配** —— 表里有 mail.qq.com, 就没有
+        imap.qq.com, 于是把 imap.qq.com 指到私网只判「可疑」(warning), 真正的
+        劫持反而漏掉降级。改成「本身在表里」或「是表里某域名的子域」才算知名。
+        注意用 "." + 域名 拼后缀, evil-baidu.com 不会命中 baidu.com。
+        """
+        d = (domain or "").lower().rstrip(".")
+        if d in self.KNOWN_DOMAINS:
+            return True
+        return any(d.endswith("." + k) for k in self.KNOWN_DOMAINS)
+
     def _read_hosts(self):
         out = {"total_entries": 0, "hijacked": [], "suspicious": [],
-               "software_maps": []}
+               "software_maps": [], "suppressed": 0}
         path = os.path.join(os.environ.get("SYSTEMROOT", r"C:\Windows"),
                             r"System32\drivers\etc\hosts")
         try:
@@ -12548,7 +12561,7 @@ class ProxyDetector:
             ip, hosts = parts[0], [h.lower().rstrip(".") for h in parts[1:]]
             out["total_entries"] += 1
             for h in hosts:
-                known = h in self.KNOWN_DOMAINS
+                known = self._is_known_domain(h)
                 try:
                     addr = ipaddress.ip_address(ip)
                     bad = addr.is_private or addr.is_loopback
@@ -12570,6 +12583,8 @@ class ProxyDetector:
                     continue
                 if self._is_software_mapping_domain(h):
                     # 软件自建映射 (docker/k8s/localhost 家族) → 根本不报
+                    # (计数留痕: 指标卡要说明「另有 N 条软件自建未列出」)
+                    out["suppressed"] += 1
                     continue
                 if known:
                     out["hijacked"].append(entry)          # 已知公网站名 → 私网/回环
@@ -13378,16 +13393,18 @@ class WebPageTester:
         # 结论句不能还写「N/N 正常」(实测: TLS 握手慢 534ms, 徽章橙色,
         # 结论句却写「3/3 正常」, 装维一眼就跳过唯一那条发现项)。
         # 结论句按发现项分类拼装, 与 issues 同源。
-        _SLOW_TYPES = {"web_slow", "ttfb_slow", "dns_slow", "tcp_slow", "tls_slow",
-                       "cert_soon"}
+        _SLOW_TYPES = {"web_slow", "ttfb_slow", "dns_slow", "tcp_slow", "tls_slow"}
         _FAIL_TYPES = {"dns_fail", "tcp_fail", "tls_fail", "tls_cert_fail",
                        "http_fail", "http_status_error", "cert_expire"}
+        # v1.26.6 (复验阻断 2): 证书即将到期不是「慢」—— 原先把 cert_soon 塞进
+        # 慢项集合, 结论句拼出「证书偏慢」, 是事实错误的陈述 (证书过期与快慢无关)。
+        _CERT_TYPES = {"cert_soon"}
         # v1.26.6 (D-21 定稿): 结论句要**点名慢在哪一段**, 不能只给数量 ——
         # 「1 项指标偏慢」并着「平均首字节 37ms」会把装维引去查首字节,
         # 而实际慢的是 TLS 握手 (实测 553ms)。
         _SLOW_LABEL = {"web_slow": "首字节", "ttfb_slow": "首字节",
                        "dns_slow": "DNS 解析", "tcp_slow": "TCP 连接",
-                       "tls_slow": "TLS 握手", "cert_soon": "证书"}
+                       "tls_slow": "TLS 握手"}
         slow_names = []
         for i in issues:
             if i.get("type") in _SLOW_TYPES:
@@ -13396,6 +13413,7 @@ class WebPageTester:
                     slow_names.append(lb)
         n_slow_issue = sum(1 for i in issues if i.get("type") in _SLOW_TYPES)
         n_fail_issue = sum(1 for i in issues if i.get("type") in _FAIL_TYPES)
+        n_cert_issue = sum(1 for i in issues if i.get("type") in _CERT_TYPES)
         _parts = []
         if n_fail_issue:
             _parts.append(f"{n_fail_issue} 个目标异常")
@@ -13403,12 +13421,14 @@ class WebPageTester:
             _parts.append("、".join(slow_names) + "偏慢")
         elif n_slow_issue:
             _parts.append(f"{n_slow_issue} 项指标偏慢")
-        # 只有慢项时写「可达」而不是「正常」—— 目标都连上了, 但某一段慢,
+        if n_cert_issue:
+            _parts.append("证书即将到期")
+        # 有问题项时只写「可达」不写「正常」—— 目标连上了但某一段有问题,
         # 说「正常」会与徽章(警告)打架 (D-21)。
-        if n_fail_issue or not n_slow_issue:
-            _reach = f"{ok_count}/{total} 正常"
-        else:
+        if n_fail_issue or n_slow_issue or n_cert_issue:
             _reach = f"{ok_count}/{total} 可达"
+        else:
+            _reach = f"{ok_count}/{total} 正常"
         summary = f"网页体检: {_reach}{slow}"
         if _parts:
             summary += " — " + "、".join(_parts)
@@ -18827,32 +18847,38 @@ def _metrics_speedtest(res):
             # 「没测到」这个事实, 只剩一句「未取到有效测速结果」。
             out.append(("下载", "—", "warn"))
             out.append(("上传", "—", "warn"))
-        elif down:
-            out.append(("下载", f"{down} Mbps", "ok" if down >= 10 else "warn"))
-        if up is not None:
-            out.append(("上传", f"{up} Mbps", "ok" if up >= 5 else "warn"))
-        if idle is not None:
-            out.append(("延迟(网关)", f"{idle:.0f} ms",
-                        "ok" if idle < 30 else "warn"))
-        if grade:
-            lv = "ok" if grade.startswith(("A", "B")) else "warn"
-            g0 = grade.split(" ", 1)[0]
-            g_rest = grade[len(g0):].strip(" ()")
-            out.append(("缓冲膨胀", g0, lv, g_rest or "负载时延迟增加量"))
-        out.append(("测速方式", "国内HTTP+上行", "ok"))
-        # v1.18.1: 部分连接没跑完 (对端不收了 / 连接被重置) → 指标卡上直接标出,
-        # 别让人把「部分连接跑完」的结果当成全量结果。
-        up_res = res.get("up_result") or {}
-        dropped = int(up_res.get("dropped") or 0)
-        if dropped:
-            total_conn = int(up_res.get("threads") or 0)
-            out.append(("连接中断",
-                        f"{dropped}/{total_conn} 条" if total_conn else f"{dropped} 条",
-                        "warn", "部分连接未跑完, 上行速率可能偏低"))
+            # v1.26.6 (复验应修 4): 「测速方式」不能还写绿色的「国内HTTP+上行」——
+            # 与同卡结论「测速 (失败): 未取到有效测速结果」自相矛盾。
+            out.append(("测速方式", "未测到 (测速源失败)", "warn"))
+        else:
+            if down:
+                out.append(("下载", f"{down} Mbps", "ok" if down >= 10 else "warn"))
+            if up is not None:
+                out.append(("上传", f"{up} Mbps", "ok" if up >= 5 else "warn"))
+            if idle is not None:
+                out.append(("延迟(网关)", f"{idle:.0f} ms",
+                            "ok" if idle < 30 else "warn"))
+            if grade:
+                lv = "ok" if grade.startswith(("A", "B")) else "warn"
+                g0 = grade.split(" ", 1)[0]
+                g_rest = grade[len(g0):].strip(" ()")
+                out.append(("缓冲膨胀", g0, lv, g_rest or "负载时延迟增加量"))
+            out.append(("测速方式", "国内HTTP+上行", "ok"))
+            # v1.18.1: 部分连接没跑完 (对端不收了 / 连接被重置) → 指标卡上直接标出,
+            # 别让人把「部分连接跑完」的结果当成全量结果。
+            up_res = res.get("up_result") or {}
+            dropped = int(up_res.get("dropped") or 0)
+            if dropped:
+                total_conn = int(up_res.get("threads") or 0)
+                out.append(("连接中断",
+                            f"{dropped}/{total_conn} 条" if total_conn else f"{dropped} 条",
+                            "warn", "部分连接未跑完, 上行速率可能偏低"))
 
     # 预估宽带 (两种方式都显示)
     est = res.get("estimated_bandwidth") or {}
-    if est.get("text"):
+    # v1.26.6 (复验阻断 1): 没测到就没有「预估宽带」—— 拿 0.0 Mbps 去估档位
+    # 会写出「不足 1 兆」这种凭空结论。
+    if est.get("text") and res.get("measured") is not False:
         out.append(("预估宽带", est["text"], "ok"))
     return out
 
@@ -20245,16 +20271,20 @@ def _metrics_proxy(res):
         direct = "未测"
     vpns = res.get("vpn_adapters") or []
     hosts = res.get("hosts_check") or {}
+    # v1.26.6 (复验建议 6): 卡片要披露**被主动抑制**的条数 —— 只写「5 条指向本机」
+    # 会让人以为 hosts 里就这 5 条, 实际还有若干条软件自建映射没列出来。
+    _sup = int(hosts.get("suppressed") or 0)
+    _sup_txt = f" (另 {_sup} 条软件自建未列出)" if _sup else ""
     if hosts.get("hijacked"):
-        hosts_val, hosts_lvl = f"{len(hosts['hijacked'])} 条劫持", "err"
+        hosts_val, hosts_lvl = f"{len(hosts['hijacked'])} 条劫持{_sup_txt}", "err"
     elif hosts.get("suspicious"):
-        hosts_val, hosts_lvl = f"{len(hosts['suspicious'])} 条可疑", "warn"
+        hosts_val, hosts_lvl = f"{len(hosts['suspicious'])} 条可疑{_sup_txt}", "warn"
     elif hosts.get("software_maps"):
         # v1.26.6 (C-12 定稿): 指向本机的映射多为软件自写, 不再报「干净」
         # (那会让人以为 hosts 里什么都没有), 也不报「劫持」(误报)。
-        hosts_val, hosts_lvl = f"{len(hosts['software_maps'])} 条指向本机", "ok"
+        hosts_val, hosts_lvl = f"{len(hosts['software_maps'])} 条指向本机{_sup_txt}", "ok"
     else:
-        hosts_val, hosts_lvl = "干净", "ok"
+        hosts_val, hosts_lvl = ("干净" + _sup_txt) if _sup else "干净", "ok"
     out = [
         ("系统代理", sys_val, sys_lvl),
         ("代理可用性", avail[0], avail[1]),
@@ -22851,8 +22881,14 @@ def _module_cards_section(modules, report, SKEY):
         if metrics:
             metric_html = []
             for me in metrics:
-                # 空值指标 (—/N/A/无) 没有信息量, 不占卡片格
-                if str(me.get("value", "")).strip() in ("—", "N/A", "无", ""):
+                # 空值指标 (N/A/无/空) 没有信息量, 不占卡片格;
+                # 但值为「—」且被显式标成 warn/err 的是「测了没测到」这个
+                # **事实** (B2/D-9: 测速源全失败 → 下载 —), 必须占格 ——
+                # 否则卡片上根本不出现「没测到」, 只剩一句结论。
+                _mv = str(me.get("value", "")).strip()
+                if _mv == "—" and me.get("level", "ok") in ("warn", "err"):
+                    pass
+                elif _mv in ("—", "N/A", "无", ""):
                     continue
                 level = me.get("level", "ok")
                 hint = me.get("hint", "")
@@ -23958,8 +23994,15 @@ def render_report_html_brief(report):
         plan_mbps = float(m_plan.group(1))
 
     # ── 关键实测 4 格 ──
-    speed, _spd_label = _resolve_speed_chart_src(_raw("speedtest"))
+    spd_raw = _raw("speedtest")
+    speed, _spd_label = _resolve_speed_chart_src(spd_raw)
     dl, ul = speed.get("download_mbps"), speed.get("upload_mbps")
+    # v1.26.6 (复验阻断 1): 测速源全失败时探针把 measured 置 False、
+    # download_mbps 留 0.0 —— 直接渲染会把「工具失败」写成「宽带实测 0.0 Mbps」,
+    # 填了签约带宽还会判「未达标」。实测值一律以 measured 为准。
+    spd_measured = spd_raw.get("measured") is not False
+    if not spd_measured:
+        dl = ul = None
 
     def _fmt_mbps(v):
         try:
@@ -23983,12 +24026,16 @@ def render_report_html_brief(report):
                 f'<div class="note">{note}</div></div>')
 
     metrics = []
-    if _fmt_mbps(dl):
+    if not spd_measured:
+        # v1.26.6 (复验阻断 1): 没测到就写「未测到」, 不能写「实测 0.0 Mbps」。
+        metrics.append(_met("mid", "⬇ 宽带实测速率", "—<small>Mbps</small>",
+                            "未测到 (测速源全部失败)"))
+    elif _fmt_mbps(dl):
         metrics.append(_met(
             "good", "⬇ 宽带实测速率",
             f'{_fmt_mbps(dl)}<small>Mbps</small>',
             f'上传 {_fmt_mbps(ul)} Mbps' if _fmt_mbps(ul) else "来源 " + _html_esc(_spd_label)))
-    if plan_mbps and _fmt_mbps(dl):
+    if spd_measured and plan_mbps and _fmt_mbps(dl):
         try:
             pct = float(dl) / plan_mbps * 100.0
         except ZeroDivisionError:
@@ -24358,6 +24405,13 @@ def render_report_html_brief_v2(report):
     spd_download = speed_raw.get("download_mbps")
     spd_upload = speed_raw.get("upload_mbps")
     spd_method = speed_raw.get("method", "—")
+    # v1.26.6 (复验阻断 1): 测速源全失败 → measured=False、download_mbps 留 0.0。
+    # 直接渲染会把「工具失败」写成「下行实测 0.0 Mbps」, 填了签约带宽还会判
+    # 「未达标」—— 工具产物被当成链路结论 (C3)。实测值一律以 measured 为准。
+    spd_measured = speed_raw.get("measured") is not False
+    if not spd_measured:
+        spd_download = spd_upload = None
+        spd_method = "未测到 (测速源失败)"
     ping = _raw("gateway").get("ping") or {}
     g_avg = ping.get("avg_ms")
     g_loss = ping.get("loss_pct")
@@ -24711,11 +24765,18 @@ def render_report_html_brief_v2(report):
     circumference = 263.89
     dasharray = f"{circumference * score / 100:.1f} {circumference:.1f}"
 
-    if plan_mbps is None or spd_download is None:
+    if plan_mbps is None:
         plan_html = (f'<div class="plan">'
                      f'<div class="head">签约带宽</div>'
                      f'<div class="big num">—</div>'
                      f'<div class="desc">未填写签约带宽</div></div>')
+    elif spd_download is None:
+        # v1.26.6 (复验阻断 1): 填了签约带宽但没测到 —— 不能写「未填写签约带宽」
+        # (与事实不符), 也不能写「未达标」(工具失败不是链路不达标)。
+        plan_html = (f'<div class="plan">'
+                     f'<div class="head">签约带宽</div>'
+                     f'<div class="big num">{_html_esc(plan_str or f"{int(plan_mbps)}M")}</div>'
+                     f'<div class="desc">未测到实测值, 无法判定达标</div></div>')
     else:
         plan_class = "" if plan_ok else "fail"
         plan_html = (f'<div class="plan {plan_class}">'
