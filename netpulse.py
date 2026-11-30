@@ -8264,7 +8264,8 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
     # 未打满 = 路径还有余量 → 测得值只是下限, 不能据此说链路有瓶颈
     saturated = return_ratio < LOOPBACK_SATURATED_RATIO
     # 施加负载不足 → 工具没能把链路压满, 测得值是下限而非路径能力
-    load_limited = (not saturated) or offered < LOOPBACK_OFFER_MIN_MBPS
+    # (与补测前的预判 _loopback_load_limited 同一口径, 同一处算, 不写两份)
+    load_limited = _loopback_load_limited(out)
     ratio = round(mbps / negotiated * 100, 1) if negotiated else 0.0
     # 测得值与网卡协商速率相符 (如百兆链路跑出 94 Mbps): 不是「没压满」, 不加标注
     consistent = bool(negotiated and ratio
