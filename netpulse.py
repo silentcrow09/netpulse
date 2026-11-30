@@ -22293,7 +22293,7 @@ details.collapse p.muted{color:#94a3b8;font-size:11.5px;margin-top:6px}
 .kw.err{background:#fecaca;color:#991b1b}
 details.collapse .subcap code{background:#fff;padding:1px 6px;border-radius:3px;border:1px solid #cbd5e1;font-size:11.5px;color:#475569}
 @media(max-width:960px){.nav{display:none}.main{margin:0 14px}.hero{flex-wrap:wrap}.gauge{margin:0}.charts{grid-template-columns:1fr}}
-@media print{body{background:#fff;padding:0;font-size:12px}.nav,.sec .cnt,.chart .tag{display:none}.main{margin:0}.hero,.stat-card,.chart,.mod,.todo,.overview,.host-card{box-shadow:none}.hero{background:#f8fafc !important;border:1px solid #ddd !important;-webkit-print-color-adjust:exact;print-color-adjust:exact}.mod,.host-card,.todo{break-inside:avoid}details.mod>summary .arr,details.collapse>summary::before{display:none}details.mod>summary{cursor:default}details.mod,details.collapse{border-style:solid}}
+@media print{body{background:#fff;padding:0;font-size:12px}.nav,.sec .cnt,.chart .tag{display:none}.main{margin:0}.hero,.stat-card,.chart,.mod,.todo,.overview,.host-card{box-shadow:none}.hero{background:#f8fafc !important;border:1px solid #ddd !important;-webkit-print-color-adjust:exact;print-color-adjust:exact}.mod,.host-card{break-inside:avoid}.todo{break-inside:auto}.issue{break-inside:avoid}details.mod>summary .arr,details.collapse>summary::before{display:none}details.mod>summary{cursor:default}details.mod,details.collapse{border-style:solid}}
 footer{text-align:center;color:#94a3b8;font-size:12px;margin-top:36px;padding-top:20px;border-top:1px solid #e6e9f0}
 """.replace("%%STAT_COUNT_COLORS%%", _CSS_STAT_COUNT_COLORS)
    .replace("%%DOT_COLORS%%", _CSS_DOT_COLORS)) + _DIAGNOSIS_CSS  # 阶段 C · v1.3.0: 根因摘要 CSS
@@ -23099,7 +23099,9 @@ def _tech_appendix_section(report):
         mod_name = MODULE_MAP.get(mod_key, (mod_key,))[0]
         for metric_key, cfg in mod_th.items():
             label = cfg.get("label", metric_key)
-            warn = cfg.get("warn", "—")
+            # 单侧阈值 (如「TCP 可达数」只有一个下限 warn_total) 也展示出来,
+            # 否则该行整列是「—」, 读者会以为这条判据没生效 (D-28 的同类问题)。
+            warn = cfg.get("warn", cfg.get("warn_total", "—"))
             err = cfg.get("err", "—")
             unit = cfg.get("unit", "")
             lower = cfg.get("lower_better", True)
