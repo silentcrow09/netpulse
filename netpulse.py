@@ -613,25 +613,94 @@ def _is_known_fake_gateway(gateway, metric=None):
     return False
 
 
-# VPN 客户端常见虚拟接口名关键字 (Tailscale / ZeroTier / Wireguard 等)
-# 匹配到的话, 对应接口的默认路由通常是"假网关"或 VPN 内部地址,
-# 不能直接 ping (要么不可达, 要么走 VPN 隧道, 都会误报)
-_VPN_INTERFACE_KEYWORDS = (
-    "zerotier", "tailscale", "wireguard", "wg", "tap", "tun",
+# 虚拟/隧道接口识别 —— 全仓唯一关键字来源 (v1.26.6 / X1)
+#
+# 原先有三份互不相同的表: _VPN_INTERFACE_KEYWORDS (只含 VPN 产品词)、
+# _VIRTUAL_IFACE_KEYWORDS (含虚拟化平台与加速器隧道)、LINKSPEED_VIRTUAL_KEYWORDS
+# (又是另一份并集)。同一块虚拟网卡在 linkspeed 认得、在 ipv6/proxy 可能不认,
+# 结论互相打架 (实测: VirtualBox Host-Only 两处结论相反)。
+# 另: Get-NetAdapter 的 Virtual 属性是 Windows 的**权威**判定, 数据里早就
+# 取到了 (见 get_network_adapters), 却一直用关键字表代打 —— 关键字表只作兜底。
+# VPN/隧道产品关键字 —— 速率**不代表物理链路** (恒为 ok, 不参与扣分)
+VPN_IFACE_KEYWORDS = (
+    "zerotier", "tailscale", "wireguard", "wintun", "tun", "tap",
     "nordvpn", "expressvpn", "surfshark", "protonvpn", "windscribe",
     "hamachi", "lan-turtle", "openconnect", "anyconnect",
-    "default",  # Windows route print 对某些 VPN 虚拟接口显示为 "Default" 而不是接口名
+    "cisco anyconnect", "forticl", "forticlient", "globalprotect",
+    "tap-windows", "vpn-adapter", "openvpn", "pptp", "l2tp", "ikev2",
+    "sing-box", "v2ray", "clash", "mihomo",
 )
 
+# 软件虚拟化平台网卡关键字 —— 同样不是物理插口 (没有网线, 不能让装维去
+# 查水晶头), 但**档位仍按有线阈值算** (v1.18.3 既有口径, 不改扣分)。
+# 与 VPN 产品必须分开: 二者的档位处理相反。
+SW_BRIDGE_KEYWORDS = (
+    "vethernet", "hyper-v", "virtualbox", "vmware", "docker", "wsl",
+    "isatap", "teredo", "6in4", "tunnel", "隧道",
+)
 
-def _is_vpn_interface(interface_name):
-    """判断 default_routes 里的 interface 字段是否指向 VPN 虚拟接口。"""
-    if not interface_name:
-        return False
-    name = interface_name.lower()
-    if name == "default":  # VPN 虚拟接口常见空字符串/默认值
-        return True
-    return any(kw in name for kw in _VPN_INTERFACE_KEYWORDS)
+# 全部虚拟/隧道接口关键字 (单一来源) —— 上两组之并
+VIRTUAL_IFACE_KEYWORDS = VPN_IFACE_KEYWORDS + SW_BRIDGE_KEYWORDS
+
+
+def _is_vpn_interface(interface_name, virtual_attr=None):
+    """判断 default_routes 里的 interface 字段是否指向 VPN/虚拟接口。
+
+    v1.26.6 (X1): 收敛到 _is_virtual_iface (全仓唯一判定)。原先这里用另一份
+    关键字表, 并把字面 "default" 当 VPN 特征 —— 而 route print 的
+    Persistent Routes 行 Interface 列正是 "Default", 于是真网关被判成
+    「VPN 占位路由 (无害)」, 装维据此把真实网关排除在排查范围外 (M8)。
+    """
+    return _is_virtual_iface(interface_name, virtual_attr=virtual_attr)
+
+
+def _count_real_issues(issues):
+    """只统计**真实问题** (warning / critical / 裸字符串), info 级不计。
+
+    v1.26.6 (C-09 / C-11): summary 里的「N 个问题」原先用 len(issues),
+    把 info 级条目 (如「检测到 ZeroTier 假网关, 设计行为, 无害」) 也算成
+    问题 —— 同一份报告里 summary 说「1 个问题」而客户视图说「正常」。
+    口径与徽章、报告层一致: 只数真实问题。
+    """
+    return sum(
+        1 for i in (issues or [])
+        if isinstance(i, str)
+        or (isinstance(i, dict) and i.get("severity") in ("warning", "critical"))
+    )
+
+
+def _iface_alias_by_ip():
+    """接口 IP → 接口别名 映射。
+
+    v1.26.6 (C-03): `route print` 与 `route print 0.0.0.0` 的 Interface 列写的
+    是**本机在该接口上的 IP** (如 172.25.131.131), 不是接口名。拿它去匹配
+    VPN/虚拟接口关键字永远不命中 —— VPN 占位路由因此被当成真实默认路由,
+    装维照着去查并不存在的「路由配置错误」, 或让客户去停正在使用的 VPN。
+    本函数把 IP 映射回接口别名, 供两处判定共用。
+    """
+    mapping = {}
+    try:
+        code, out, _ = run_ps(
+            "Get-NetIPAddress -AddressFamily IPv4 | "
+            "Select-Object IPAddress,InterfaceAlias | ConvertTo-Json")
+    except Exception:
+        return mapping
+    if not out or not out.strip():
+        return mapping
+    try:
+        data = json.loads(out)
+    except Exception:
+        return mapping
+    if not isinstance(data, list):
+        data = [data]
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        ip = str(item.get("IPAddress") or "").strip()
+        alias = str(item.get("InterfaceAlias") or "").strip()
+        if ip and alias:
+            mapping.setdefault(ip, alias)
+    return mapping
 
 
 def _is_valid_unicast_mac(mac):
@@ -1160,7 +1229,9 @@ def probe_gateway_v2(count=20, callback=None):
     if jitter >= 50:
         issues.append(Issue(
             id="gateway.jitter", severity=Severity.CRITICAL,
-            title=f"网关抖动 {jitter}ms 超过阈值 20ms",
+            # v1.26.6 (B8): 文案里的阈值必须等于实际触发阈值 —— 原先 ≥50ms
+            # 走本分支却写「超过阈值 20ms」, 装维按 20ms 去核对会以为误报。
+            title=f"网关抖动 {jitter}ms 超过阈值 50ms",
             description="视频会议卡顿、VoIP 通话断续、在线游戏跳ping",
             confidence=0.9,
             recommendations=["优先排查 WiFi 信号/网线质量; 路由器 QoS 设置可能也有影响"],
@@ -5718,10 +5789,25 @@ class DHCPDetector:
 
         # 分析结果
         interference = len(servers) > 1
+        # v1.26.6 (M3): DHCP 抢答进 issues —— determine_status 只看 issues,
+        # 原先把抢答写进 errors, 徽章因此恒为「完成」、结论写「正常」,
+        # 而抢答是「私接路由器抢发 IP」的高价值线索, 装维最需要看到它。
+        issues = []
         if dhcp_conflict:
-            errors.append(
-                f"检测到 DHCP 抢答: 实际响应 Offer 的服务器 ({', '.join(offer_sources)}) "
-                f"与系统当前使用的 {current_dhcp} 不一致 — 可能存在误开 DHCP 的设备")
+            issues.append({
+                "type": "dhcp_conflict",
+                "severity": "warning",
+                "message": (f"检测到 DHCP 抢答: 实际响应 Offer 的服务器 "
+                            f"({', '.join(offer_sources)}) 与系统当前使用的 "
+                            f"{current_dhcp} 不一致"),
+                "detail": ("可能存在误开 DHCP 的设备 (家用路由/旁路由), 会导致"
+                           "终端拿到错误 IP, 表现为间歇性断网与 DNS 异常"),
+            })
+        # v1.26.6 (M4): 完整检测 (scapy 可用) 却没收到任何 Offer 时, 结果不可信
+        # —— 原先与「ipconfig 降级」共用一句「正常」。
+        if method == "scapy+fallback":
+            errors.append("完整检测未收到任何 DHCP Offer (可能被防火墙拦截), "
+                          "结果不完整")
         self.results = {
             "servers": servers,
             "interference": interference,
@@ -5730,6 +5816,7 @@ class DHCPDetector:
             "dhcp_conflict": dhcp_conflict,
             "method": method,
             "errors": errors,
+            "issues": issues,
             "timestamp": datetime.now().isoformat(),
             "summary": f"发现 {len(servers)} 个 DHCP 服务器" +
                        (" — 存在多服务器干扰!" if interference else "") +
@@ -5823,7 +5910,8 @@ class GatewayTester:  # @deprecated v1.2.0 (B7): 已迁移到 probe_gateway_v2 (
         if jitter >= 50:
             issues.append({
                 "type": "gateway_jitter", "severity": "critical",
-                "message": f"网关抖动 {jitter}ms 超过阈值 20ms",
+                # v1.26.6 (B8): 文案阈值 = 触发阈值 (与 probe_gateway_v2 同源)
+                "message": f"网关抖动 {jitter}ms 超过阈值 50ms",
                 "detail": "视频会议卡顿、VoIP 通话断续、在线游戏跳ping",
                 "action": "优先排查 WiFi 信号/网线质量; 路由器 QoS 设置可能也有影响",
             })
@@ -6326,8 +6414,15 @@ class LinkSpeedDetector:
                 "description": adapter["description"],
                 "status": adapter["status"],
                 "media_type": adapter.get("media_type", ""),
-                "is_wifi": "802.11" in adapter.get("description", "") or \
-                           "Wi-Fi" in adapter["name"] or "Wireless" in adapter["name"],
+                # v1.26.6 (M1): is_wifi 以权威的 MediaType 为准
+                # (Get-NetAdapter.MediaType: "Native 802.11" / "802.3"),
+                # 描述与名称字符串只作兜底 —— 中文 Windows 的现代 WiFi 网卡
+                # (如 Intel(R) Wi-Fi 6E AX211) 描述里没有 "802.11", 靠字符串
+                # 猜会被当成有线, 装维照着「协商到百兆」去查一根不存在的网线。
+                "is_wifi": ("802.11" in (adapter.get("media_type", "") or "").lower()
+                            or "802.11" in (adapter.get("description", "") or "").lower()
+                            or "wi-fi" in (adapter.get("name", "") or "").lower()
+                            or "wireless" in (adapter.get("name", "") or "").lower()),
                 "link_speed_raw": adapter.get("link_speed", ""),
                 # v1.18.3: 软件虚拟网卡标志 (Windows Virtual 属性) —— 供
                 # 「网口对照」区分物理口与虚拟桥接口 (VirtualBox/Hyper-V 等)
@@ -6417,34 +6512,41 @@ class LinkSpeedDetector:
         for d in adapter_details:
             if d["status"] not in ("Up", "已启用"):
                 continue
-            if d.get("is_wifi") and d.get("speed_mbps", 0) < LINKSPEED_WIFI_WARN:
+            # v1.26.6 (M2): 档位判定与 issue 判定同源 —— 复用 _linkspeed_tier
+            # (全仓唯一实现)。原先探针按 *_WARN (有线 100 / WiFi 54) 产 issue,
+            # 报告层按 *_OK (有线 1000 / WiFi 150) 判档位, 中间区间
+            # (有线 100~1000 / WiFi 54~150) 两边都不落: 徽章绿着、结论却写
+            # 「档位偏低」, 且不进待办清单。
+            _kind, _spd, level, _hint, is_virtual = _linkspeed_tier(d)
+            if level == "ok":
+                # VPN/隧道网卡恒为 ok (速率不代表物理链路), 不产问题项
+                continue
+            if d.get("is_wifi"):
                 issues.append({
                     "type": "wifi_rate_low",
                     "severity": "warning",
                     "message": f"WiFi 适配器 {d['name']} 协商速率仅 {d.get('speed_mbps', 0):.1f} Mbps",
                     "detail": "极低速 WiFi 通常由信号弱/距离远/障碍物/驱动异常导致, 建议靠近路由器或检查天线",
                 })
-            elif (not d.get("is_wifi")) and d.get("speed_mbps", 0) > 0 \
-                    and d.get("speed_mbps", 0) < LINKSPEED_WIRED_WARN:
-                if d.get("virtual"):
-                    # 软件桥接网卡 (VirtualBox / Hyper-V / WSL 等): 根本没有网线,
-                    # 不能让装维去查一根不存在的网线 (与模块卡的「虚拟」标签同一
-                    # 口径, 见 docs/verify.md 例外 3)。issue 的类型/严重度/数量
-                    # 一律不变 —— 只换面向人的文案。
-                    issues.append({
-                        "type": "ethernet_rate_low",
-                        "severity": "warning",
-                        "virtual": True,
-                        "message": f"虚拟网卡 {d['name']} 协商速率仅 {d.get('speed_mbps', 0):.1f} Mbps",
-                        "detail": "虚拟网卡的协商速率不代表物理链路, 一般无需处理; 若确实影响业务, 先确认这个虚拟网卡是否还需要",
-                    })
-                else:
-                    issues.append({
-                        "type": "ethernet_rate_low",
-                        "severity": "warning",
-                        "message": f"有线适配器 {d['name']} 协商速率仅 {d.get('speed_mbps', 0):.1f} Mbps",
-                        "detail": "有线协商到非千兆可能是网线/端口/驱动降速, 建议检查网线类别 (千兆需 Cat5e+) 与端口",
-                    })
+            elif is_virtual:
+                # 软件桥接网卡 (VirtualBox / Hyper-V / WSL 等): 根本没有网线,
+                # 不能让装维去查一根不存在的网线 (与模块卡的「虚拟」标签同一
+                # 口径, 见 docs/verify.md 例外 3)。issue 的类型/严重度/数量
+                # 一律不变 —— 只换面向人的文案。
+                issues.append({
+                    "type": "ethernet_rate_low",
+                    "severity": "warning",
+                    "virtual": True,
+                    "message": f"虚拟网卡 {d['name']} 协商速率仅 {d.get('speed_mbps', 0):.1f} Mbps",
+                    "detail": "虚拟网卡的协商速率不代表物理链路, 一般无需处理; 若确实影响业务, 先确认这个虚拟网卡是否还需要",
+                })
+            else:
+                issues.append({
+                    "type": "ethernet_rate_low",
+                    "severity": "warning",
+                    "message": f"有线适配器 {d['name']} 协商速率仅 {d.get('speed_mbps', 0):.1f} Mbps",
+                    "detail": "有线协商到非千兆可能是网线/端口/驱动降速, 建议检查网线类别 (千兆需 Cat5e+) 与端口",
+                })
             if (d.get("rx_errors", 0) + d.get("tx_errors", 0)) > 0:
                 issues.append({
                     "type": "nic_errors",
@@ -6594,14 +6696,28 @@ class WiFiAnalyzer:  # @deprecated v1.2.0 (B11): 已迁移到 probe_wifi_v2 (SEC
                 if m:
                     current_ssid = m.group(1).strip()
 
-        overall_interference = "正常"
-        max_score = max((ca["interference_score"] for ca in channel_analysis), default=0)
-        if max_score >= 15:
-            overall_interference = "严重干扰"
-        elif max_score >= 8:
-            overall_interference = "干扰较高"
-        elif max_score >= 4:
-            overall_interference = "存在干扰"
+        # v1.26.6 (M7): 干扰等级按**客户端当前所在信道**判定 —— 原先取全域
+        # 最差信道的分数, 与客户端实际连着的信道无关: 客户端明明在干扰轻微的
+        # 信道上, 却被报「严重干扰」升「异常」扣 20 分; 结论句里等级取自最差
+        # 信道、建议信道取自最优信道, 而建议往往就是客户端当前信道 (等于让
+        # 人「切到你已经在的信道」)。环境总体质量降为参考信息, 不参与判定。
+        def _interference_label(score):
+            if score >= 15:
+                return "严重干扰"
+            if score >= 8:
+                return "干扰较高"
+            if score >= 4:
+                return "存在干扰"
+            return "正常"
+
+        cur_score = 0
+        for ca in channel_analysis:
+            if ca["channel"] == current_channel:
+                cur_score = ca["interference_score"]
+                break
+        overall_interference = _interference_label(cur_score)
+        env_score = max((ca["interference_score"] for ca in channel_analysis), default=0)
+        env_interference = _interference_label(env_score)
 
         # issues 与 _issues_wifi 同一数据源: determine_status 只看 result["issues"],
         # 否则"干扰高/严重"时卡片有警告行、徽章却仍是"完成"。
@@ -6610,7 +6726,8 @@ class WiFiAnalyzer:  # @deprecated v1.2.0 (B11): 已迁移到 probe_wifi_v2 (SEC
             issues.append({
                 "type": "wifi_interference",
                 "severity": "critical" if "严重" in overall_interference else "warning",
-                "message": f"WiFi 信道干扰{overall_interference}",
+                "message": (f"WiFi 当前信道 {current_channel} 干扰{overall_interference}"
+                            if current_channel else f"WiFi 信道干扰{overall_interference}"),
                 "detail": "WiFi 速率下降、延迟增加, 设备连接不稳定",
                 "action": ("① 在路由器后台将信道切换到推荐信道 "
                            "② 优先使用 5GHz 频段 (穿墙弱但干扰少) "
@@ -6631,10 +6748,23 @@ class WiFiAnalyzer:  # @deprecated v1.2.0 (B11): 已迁移到 probe_wifi_v2 (SEC
             channel_advice = (f" (当前 5G 信道 {current_channel} 干扰较大, "
                               f"建议换到信道 {best_5g['channel']})")
 
+        # v1.26.6 (M7): 建议信道只在**确实比当前信道更干净**时才给, 且必须
+        # 同频段 —— 原来无条件输出「建议 2.4G 信道 X / 建议 5G 信道 Y」,
+        # 结论句里的两个数来自不同频段、不同用途, 装维照着换信道的方向都
+        # 判不出来。
         summary = f"发现 {len(all_bssids)} 个 BSSID, 干扰等级: {overall_interference}"
-        if best_2g:
+        if current_channel:
+            summary += f" (当前信道 {current_channel})"
+        cur_ca = None
+        for ca in channel_analysis:
+            if ca["channel"] == current_channel:
+                cur_ca = ca
+                break
+        if cur_band == "2.4GHz" and best_2g and best_2g["channel"] != current_channel \
+                and (cur_ca is None or best_2g["interference_score"] < cur_ca["interference_score"]):
             summary += f", 建议 2.4G 信道 {best_2g['channel']}"
-        if best_5g:
+        elif cur_band == "5GHz" and best_5g and best_5g["channel"] != current_channel \
+                and (cur_ca is None or best_5g["interference_score"] < cur_ca["interference_score"]):
             summary += f", 建议 5G 信道 {best_5g['channel']}"
         summary += channel_advice
 
@@ -6647,6 +6777,9 @@ class WiFiAnalyzer:  # @deprecated v1.2.0 (B11): 已迁移到 probe_wifi_v2 (SEC
             "current_channel": current_channel,
             "current_ssid": current_ssid,
             "overall_interference": overall_interference,
+            # v1.26.6 (M7): 环境总体干扰 (全域最差信道) 只作参考信息,
+            # 不参与状态判定 —— 判定只看客户端当前所在信道。
+            "env_interference": env_interference,
             "issues": issues,
             "timestamp": datetime.now().isoformat(),
             "summary": summary,
@@ -7084,9 +7217,71 @@ class SpeedTester:
                     final_ookla_id = resolved.get("server_id")
             speedtest_result = self.test_ookla(_cb, server_id=final_ookla_id)
 
+        # v1.26.6 (B1/B2): 产出 issues 与 assessment —— 原先 results 里没有这两
+        # 个字段, determine_status 恒返回「完成」, 于是「下载 5 Mbps」这种明确
+        # 不达标的情况徽章是绿的、健康分 100、退出码 0, 报告层却挂着异常级待办
+        # (徽章与待办互相打架)。同时把「工具没测到」与「测到就是慢」分开 ——
+        # 测速源全失败时 download 留 0.0, 原先被报告层判成「下载速率仅 0.0
+        # Mbps, 接近不可用」, 工具失败被当成了链路结论。
+        ookla_dl = None
+        ookla_ul = None
+        if isinstance(speedtest_result, dict) and "error" not in speedtest_result:
+            ookla_dl = speedtest_result.get("download_mbps")
+            ookla_ul = speedtest_result.get("upload_mbps")
+        measured = ("error" not in http_result) or bool(ookla_dl)
+        # 判档用的速率: 优先 Ookla (官方标准), 回退 HTTP/国内上行
+        eff_down = ookla_dl if ookla_dl else download
+        eff_up = ookla_ul if ookla_ul else upload
+        th_st = THRESHOLDS["speedtest"]
+        issues = []
+        if not measured:
+            assessment = "未取到有效测速结果"
+            issues.append({
+                "type": "no_measurement",
+                "severity": "warning",
+                "message": "未取到有效测速结果 (测速源全部失败)",
+                "detail": "本次未获得任何有效速率样本, 无法据此判断宽带是否达标",
+            })
+        else:
+            assessment = "测速正常"
+            if isinstance(eff_down, (int, float)):
+                if eff_down < th_st["download_mbps"]["err"]:
+                    issues.append({
+                        "type": "download_critical",
+                        "severity": "critical",
+                        "message": f"下载速率仅 {eff_down} Mbps, 接近不可用",
+                        "detail": "基本无法正常上网",
+                    })
+                elif eff_down < th_st["download_mbps"]["warn"]:
+                    issues.append({
+                        "type": "download_low",
+                        "severity": "warning",
+                        "message": f"下载速率仅 {eff_down} Mbps, 远低于常见宽带档位",
+                        "detail": "网页/视频会明显卡顿",
+                    })
+            if isinstance(eff_up, (int, float)) \
+                    and eff_up < th_st["upload_mbps"]["warn"]:
+                issues.append({
+                    "type": "upload_low",
+                    "severity": "warning",
+                    "message": f"上传速率仅 {eff_up} Mbps",
+                    "detail": "视频通话上传卡、网盘备份慢",
+                })
+        if grade_text in ("D", "F"):
+            issues.append({
+                "type": "bufferbloat_grade",
+                "severity": "warning",
+                "message": f"缓冲膨胀评级 {grade_text}",
+                "detail": "一边下载一边游戏/通话会明显变卡 (延迟暴涨)",
+            })
+
         results = {
             "download_mbps": round(download, 2),
             "upload_mbps": round(upload, 2) if upload is not None else None,
+            # v1.26.6 (B2): 是否取到有效测量 —— 报告层据此区分「没测到」与「测到慢」
+            "measured": measured,
+            "issues": issues,
+            "assessment": assessment,
             "download_method": "国内HTTP多连接",
             "upload_method": (up_result.get("method", "未知")
                               if up_result else "未测"),
@@ -8579,6 +8774,64 @@ class Iperf3Tester:
             summary = (f"iperf3 链路吞吐 (到 {server}:{port}): "
                        f"↓{format_speed(dl) if dl is not None else '失败'}, "
                        f"↑{format_speed(ul) if ul is not None else '失败'}")
+        # v1.26.6 (B6/B7): 产出 issues 与 assessment —— 原先 results 里没有这两
+        # 个字段, determine_status 恒返回「完成」, 单向失败时徽章也是绿的。
+        # UDP 模式固定 1 Mbps 发包率 (测抖动/丢包, 不测吞吐), 吞吐判据不得在
+        # UDP 下生效 —— 原先那样会报「到服务器的下载吞吐仅 1.0 Mbps」。
+        th_ip = THRESHOLDS["iperf3"]["throughput_mbps"]
+        dl_err = down.get("error") if "error" in down else None
+        ul_err = up.get("error") if "error" in up else None
+        issues = []
+        assessment = "到服务器链路正常"
+        if dl_err or ul_err:
+            sides = "、".join(s for s, e in (("下载", dl_err), ("上传", ul_err)) if e)
+            issues.append({
+                "type": "direction_failed",
+                "severity": "critical" if (dl_err and ul_err) else "warning",
+                "message": f"iperf3 {sides}方向测试失败",
+                "detail": "无法测得该方向的链路吞吐",
+            })
+            assessment = f"{sides}方向测试失败"
+        elif not udp:
+            for val, label in ((dl, "下载"), (ul, "上传")):
+                if isinstance(val, (int, float)) and val < th_ip["warn"]:
+                    issues.append({
+                        "type": "throughput_low",
+                        "severity": ("critical" if val < th_ip["err"] else "warning"),
+                        "message": f"到服务器的{label}吞吐仅 {val} Mbps",
+                        "detail": "点对点链路吞吐远低于常见水平",
+                    })
+            if any(i["type"] == "throughput_low" for i in issues):
+                assessment = "到服务器吞吐偏低"
+        else:
+            for side, label in (("down", "下载"), ("up", "上传")):
+                src = down if side == "down" else up
+                if "error" in src:
+                    continue
+                loss = src.get("loss_pct")
+                jit = src.get("jitter_ms")
+                if isinstance(loss, (int, float)) and loss > 5:
+                    issues.append({
+                        "type": "udp_loss",
+                        "severity": "critical",
+                        "message": f"UDP {label}丢包 {loss}%",
+                        "detail": ("语音通话/游戏会明显卡顿掉线; TCP 正常而 UDP 丢包高"
+                                   "多为 QoS 限速或链路突发"),
+                    })
+                elif isinstance(loss, (int, float)) and loss > 1:
+                    issues.append({
+                        "type": "udp_loss",
+                        "severity": "warning",
+                        "message": f"UDP {label}丢包 {loss}%",
+                        "detail": "语音质量可感知下降",
+                    })
+                if isinstance(jit, (int, float)) and jit > 100:
+                    issues.append({
+                        "type": "udp_jitter",
+                        "severity": "warning",
+                        "message": f"UDP {label}抖动 {jit} ms",
+                        "detail": "语音通话断续、游戏操作不跟手",
+                    })
         results = {
             "method": "iperf3",
             "server": server,
@@ -8599,6 +8852,8 @@ class Iperf3Tester:
             "upload_error": up.get("error") if "error" in up else None,
             "note": "iperf3 测量的是到服务器 %s 的链路吞吐, 不代表互联网宽带速率"
                     % server,
+            "issues": issues,
+            "assessment": assessment,
             "summary": summary,
             "timestamp": datetime.now().isoformat(),
         }
@@ -9344,7 +9599,12 @@ class MultiEgressDetector:
         default_routes = []
         for line in out.split("\n"):
             parts = line.split()
-            if len(parts) >= 4 and parts[0] == "0.0.0.0" and parts[1] == "0.0.0.0":
+            # v1.26.6 (M8): 必须 ≥5 列 (dest/mask/gateway/interface/metric) ——
+            # 原先 ≥4 列会把「Persistent Routes」段的行也算进来: 该行只有 4 列,
+            # Interface 列字面是 "Default", 于是真网关被当成 VPN 占位路由
+            # (「ZeroTier 假网关, 设计行为, 无害」), 装维据此把真实网关排除在
+            # 排查范围外。解析规则与 get_default_gateway() 统一。
+            if len(parts) >= 5 and parts[0] == "0.0.0.0" and parts[1] == "0.0.0.0":
                 dest = parts[0]
                 mask = parts[1]
                 gateway = parts[2]
@@ -9361,15 +9621,22 @@ class MultiEgressDetector:
         # 排除假网关 / VPN 虚拟接口占位 (ZeroTier 25.255.255.254 / Tailscale
         # 默认接口的 gateway 等)。这些地址要么不可达, 要么走 VPN 隧道, 都不算
         # 真正的"多出口"
+        # v1.26.6 (C-03): route print 的 Interface 列是接口 IP, 先映射成接口
+        # 别名再判虚拟口 —— 否则 VPN 占位路由永远识别不出来。
+        alias_map = _iface_alias_by_ip()
+
+        def _is_vpn_route(r):
+            return _is_virtual_iface(alias_map.get(r.get("interface", ""), ""))
+
         real_default = [
             r for r in default_routes
             if not _is_known_fake_gateway(r.get("gateway", ""))
-            and not _is_vpn_interface(r.get("interface", ""))
+            and not _is_vpn_route(r)
         ]
         fake_default = [
             r for r in default_routes
             if _is_known_fake_gateway(r.get("gateway", ""))
-            or _is_vpn_interface(r.get("interface", ""))
+            or _is_vpn_route(r)
         ]
 
         if len(real_default) > 1:
@@ -9533,7 +9800,9 @@ class MultiEgressDetector:
             iface = route.get("interface", "")
             # 跳过"假网关"占位 (ZeroTier 等 VPN 的不可达地址, ping 必 100% 丢,
             # 报故障会误导用户)。改成 info 标注
-            if _is_known_fake_gateway(gw) or _is_vpn_interface(iface):
+            # v1.26.6 (C-03): iface 是 route print 的接口 IP, 先映射成别名
+            if _is_known_fake_gateway(gw) or _is_virtual_iface(
+                    alias_map.get(iface, "")):
                 # 区分两种情况给不同状态文案
                 if _is_known_fake_gateway(gw):
                     reason = "VPN 占位 (假网关, 已跳过)"
@@ -9608,7 +9877,8 @@ class MultiEgressDetector:
             "multiple_egress": multiple_egress,
             "timestamp": datetime.now().isoformat(),
             "summary": f"{'检测到多外网出口' if multiple_egress else '单一外网出口'}" +
-                       (f", {len(issues)} 个问题" if issues else "，正常"),
+                       (f", {_count_real_issues(issues)} 个问题"
+                        if _count_real_issues(issues) else "，正常"),
         }
         if callback:
             callback(self.results["summary"])
@@ -9659,7 +9929,9 @@ class DNSTester:  # @deprecated v1.2.0 (B8): 已迁移到 probe_dns_v2 (SECTION 
         # 汇总
         success_count = sum(1 for r in results if r["success"])
         total_count = len(results)
-        avg_time = sum(r["time_ms"] for r in results if r["success"]) / max(success_count, 1)
+        # v1.26.6 (C-05): 无成功样本时平均值为「没测到」(None), 不是 0 ms
+        avg_time = (sum(r["time_ms"] for r in results if r["success"])
+                    / success_count) if success_count else None
 
         # 检测 DNS 污染 (同一域名不同 DNS 返回不同结果)
         domain_ips = defaultdict(set)
@@ -9712,14 +9984,16 @@ class DNSTester:  # @deprecated v1.2.0 (B8): 已迁移到 probe_dns_v2 (SECTION 
             grp = [r for r in results if r["dns_server"] == dns_ip]
             ok = sum(1 for r in grp if r["success"])
             tot = len(grp)
-            avg = sum(r["time_ms"] for r in grp if r["success"]) / max(ok, 1)
+            # v1.26.6 (C-05): 全失败的服务器平均值为 None (未测到), 不写 0.0
+            avg = ((sum(r["time_ms"] for r in grp if r["success"]) / ok)
+                   if ok else None)
             st = "正常" if ok == tot else ("部分失败" if ok > 0 else "不可用")
             per_server.append({
                 "dns_server": dns_ip,
                 "dns_name": grp[0]["dns_name"],
                 "ok": ok,
                 "total": tot,
-                "avg_ms": round(avg, 1),
+                "avg_ms": round(avg, 1) if avg is not None else None,
                 "status": st,
             })
 
@@ -9760,8 +10034,11 @@ class DNSTester:  # @deprecated v1.2.0 (B8): 已迁移到 probe_dns_v2 (SECTION 
         cur_items = [r for r in results if r["dns_server"] in cur_set]
         cur_ok = [r for r in cur_items if r["success"]]
         cur_total = len(cur_items)
+        # v1.26.6 (C-05): 没有成功样本时平均响应**不是 0 ms**, 而是「没测到」——
+        # 原先取 0.0, 指标卡并排显示「0.0 ms (0/4)」, 读起来像瞬间响应,
+        # 装维会把「DNS 慢」的原因推到别处。
         cur_avg = (sum(r["time_ms"] for r in cur_ok) / len(cur_ok)
-                   if cur_ok else 0.0)
+                   if cur_ok else None)
         # 最快可用服务器 (用于"当前 DNS 慢时该换哪台"的建议)
         usable = [s for s in per_server if s.get("ok")]
         fastest = min(usable, key=lambda s: s.get("avg_ms", 9999)) if usable else None
@@ -9773,7 +10050,8 @@ class DNSTester:  # @deprecated v1.2.0 (B8): 已迁移到 probe_dns_v2 (SECTION 
         cur_best = (min(cur_servers, key=lambda s: s.get("avg_ms", 9999))
                     if cur_servers else None)
         cur_slow = [s for s in cur_servers
-                    if cur_best and s.get("avg_ms", 0) >= max(50.0, cur_best.get("avg_ms", 0) * 2)]
+                    if cur_best and s.get("avg_ms", 0) >= max(
+                        float(th_dns_warn), cur_best.get("avg_ms", 0) * 2)]
         # 失败明细 (哪台、哪个域名) —— 便于归因, 而不是只给一个总数
         failed_items = [{"dns_server": r["dns_server"], "dns_name": r["dns_name"],
                          "domain": r["domain"], "time_ms": r["time_ms"]}
@@ -9781,15 +10059,32 @@ class DNSTester:  # @deprecated v1.2.0 (B8): 已迁移到 probe_dns_v2 (SECTION 
 
         # 判定只看当前 DNS: 成功率与平均响应
         assessment = "正常"
-        if cur_total and cur_ok:
+        # v1.26.6 (C-07): 「慢」的阈值取自 THRESHOLDS —— 原先这里硬编码 100ms、
+        # 指标卡用 50/200、表里的 50/200 无人读取, 三套并存; 现统一读表,
+        # 徽章与指标卡的判定一致。
+        th_dns_warn = THRESHOLDS["dns"]["avg_time_ms"]["warn"]
+        th_dns_err = THRESHOLDS["dns"]["avg_time_ms"]["err"]
+        # v1.26.6 (C-04): 系统 DNS 为空 (没取到) 时不得判「正常」——
+        # 原先 cur_total==0 时 assessment 仍是「正常」, 徽章绿着, 装维据此
+        # 把 DNS 这条排查线排除掉。
+        if not cur_total:
+            assessment = "未检测到系统 DNS"
+            issues.append({
+                "type": "no_system_dns",
+                "severity": "warning",
+                "message": "未检测到系统 DNS 服务器",
+                "detail": ("本机未取到可用的系统 DNS 配置, 无法评估解析质量; "
+                           "可能是网卡未配置 DNS 或只配了 IPv6 DNS"),
+            })
+        elif cur_ok:
             cur_rate = len(cur_ok) / cur_total
             if cur_rate < 0.5:
                 assessment = "DNS 解析异常"
-            elif cur_avg > 100 or cur_slow:
+            elif cur_avg >= th_dns_warn or cur_slow:
                 # cur_slow: 当前 DNS 里混着明显更慢的那台 (如境外的 8.8.8.8)
                 # → 同样是"响应慢", 徽章必须与卡片里的警告一致
                 assessment = "DNS 响应慢"
-        elif cur_total:
+        else:
             assessment = "DNS 解析异常"
         if dns_hijack:
             assessment = "DNS 疑似劫持"
@@ -9800,11 +10095,11 @@ class DNSTester:  # @deprecated v1.2.0 (B8): 已迁移到 probe_dns_v2 (SECTION 
             "dns_hijack": dns_hijack,
             "success_count": success_count,
             "total_count": total_count,
-            "avg_time_ms": round(avg_time, 1),
+            "avg_time_ms": round(avg_time, 1) if avg_time is not None else None,
             # v1.20.0: 当前 DNS 口径 (指标与判定都用它)
             "current_success_count": len(cur_ok),
             "current_total_count": cur_total,
-            "current_avg_ms": round(cur_avg, 1),
+            "current_avg_ms": round(cur_avg, 1) if cur_avg is not None else None,
             "fastest_server": fastest,
             "current_best_server": cur_best,
             "current_slow_servers": cur_slow,
@@ -9815,7 +10110,8 @@ class DNSTester:  # @deprecated v1.2.0 (B8): 已迁移到 probe_dns_v2 (SECTION 
             "issues": issues,
             "timestamp": datetime.now().isoformat(),
             "summary": (f"DNS 测试: {success_count}/{total_count} 成功, "
-                        f"当前 DNS 平均 {cur_avg:.0f}ms"
+                        f"当前 DNS 平均 "
+                        f"{f'{cur_avg:.0f}ms' if isinstance(cur_avg, (int, float)) else '未测到'}"
                         + ("，疑似劫持" if dns_hijack else "")),
         }
         if callback:
@@ -10192,7 +10488,8 @@ class ARPAnalyzer:  # @deprecated v1.2.0 (B10): 已迁移到 probe_arp_v2 (SECTI
             "issues": issues,
             "timestamp": datetime.now().isoformat(),
             "summary": f"ARP 表: {total_entries} 条记录, {unique_macs} 个 MAC" +
-                       (f", {len(issues)} 个问题" if issues else "，正常"),
+                       (f", {_count_real_issues(issues)} 个问题"
+                        if _count_real_issues(issues) else "，正常"),
         }
         if callback:
             callback(self.results["summary"])
@@ -10292,26 +10589,68 @@ class BufferbloatTester:
         # 计算 Bufferbloat 等级
         # bloat 为负 (负载下延迟反而更低) 不应判为优秀, 而是"未恶化/无 Bufferbloat"
         bloat = loaded_rtt - idle_rtt
+        # v1.26.6 (B3): 负载期丢包必须参与判定 —— 原先只看 avg_ms, 全丢包时
+        # avg_ms=0 → bloat 为负 → 判「A (优秀, 无 Bufferbloat)」, 指标全绿、
+        # 无发现项、无根因: 负载下链路完全不通反而被判成最好。
+        loaded_loss = loaded_ping.get("loss_pct", 0)
+        try:
+            loaded_loss = float(loaded_loss or 0)
+        except (TypeError, ValueError):
+            loaded_loss = 0.0
+        # v1.26.6 (B5): 边界阈值取自 THRESHOLDS, 探针 / 报告层 / 根因规则
+        # 三处同源 (原先探针 >30 / >100, 报告层与根因 >=30 / >=100)。
+        th_bb = THRESHOLDS["bufferbloat"]["bloat_ms"]
+        bb_warn = th_bb["warn"]
+        bb_err = th_bb["err"]
         if load_warning:
             grade = "无法判定 (负载未建立, 测速源不可用)"
+        elif loaded_loss >= 50:
+            grade = "无法判定 (负载下链路不可用)"
         elif bloat < 5:
             grade = "A (优秀, 无 Bufferbloat)"
-        elif bloat < 30:
+        elif bloat < bb_warn:
             grade = "B (良好)"
         elif bloat < 60:
             grade = "C (一般)"
-        elif bloat < 100:
+        elif bloat < bb_err:
             grade = "D (较差)"
         else:
             grade = "F (很差)"
 
+        # v1.26.6 (B4): issues 改为 dict 带英文 severity —— 原先是裸字符串,
+        # determine_status 对字符串一律按「警告」处理, 于是探针自己写的
+        # 「严重 Bufferbloat」只扣 2 分、徽章橙「警告」, 而报告层出「异常」、
+        # 根因 CRITICAL, 三层严重度互相打架。
         issues = []
         if load_warning:
-            issues.append("测速源不可用, 未产生有效负载, 结果不可信")
-        elif bloat > 100:
-            issues.append(f"严重 Bufferbloat: 负载下延迟增加 {bloat:.0f}ms")
-        elif bloat > 30:
-            issues.append(f"存在 Bufferbloat: 负载下延迟增加 {bloat:.0f}ms")
+            issues.append({
+                "type": "load_not_established",
+                "severity": "warning",
+                "message": "测速源不可用, 未产生有效负载, 结果不可信",
+                "detail": "负载未建立, 延迟增量没有意义",
+            })
+        elif loaded_loss >= 50:
+            issues.append({
+                "type": "loaded_unreachable",
+                "severity": "critical",
+                "message": f"负载下链路不可用 (丢包 {loaded_loss:.0f}%)",
+                "detail": ("带宽跑满时链路几乎不通, 无法评估缓冲膨胀; 先查链路在满载"
+                           "下是否丢包 (网线/端口协商/中间设备过载)"),
+            })
+        elif bloat >= bb_err:
+            issues.append({
+                "type": "bufferbloat_severe",
+                "severity": "critical",
+                "message": f"严重 Bufferbloat: 负载下延迟增加 {bloat:.0f}ms",
+                "detail": "带宽跑满时其它设备延迟剧增 (视频会议/游戏会卡)",
+            })
+        elif bloat >= bb_warn:
+            issues.append({
+                "type": "bufferbloat_present",
+                "severity": "warning",
+                "message": f"存在 Bufferbloat: 负载下延迟增加 {bloat:.0f}ms",
+                "detail": "带宽跑满时其它设备延迟增加 (视频会议/游戏会卡)",
+            })
 
         # summary 措辞: bloat<0 (噪声) 时不要显示"增加 -Xms"
         if bloat >= 5:
@@ -10324,6 +10663,9 @@ class BufferbloatTester:
         if load_warning:
             summary = (f"Bufferbloat: 测速源不可用，负载未建立 "
                        f"(累计仅 {load_bytes // 1024}KB)，结果不可信")
+        elif loaded_loss >= 50:
+            summary = (f"Bufferbloat: 负载下丢包 {loaded_loss:.0f}%，链路在满载下"
+                       f"不通，无法评估缓冲膨胀")
         else:
             summary = (f"Bufferbloat: 空闲 {idle_rtt:.0f}ms → 负载 {loaded_rtt:.0f}ms "
                        f"({bloat_desc}, {grade})")
@@ -10334,6 +10676,9 @@ class BufferbloatTester:
             "idle_jitter_ms": idle_jitter,
             "loaded_rtt_ms": loaded_rtt,
             "loaded_jitter_ms": loaded_jitter,
+            # v1.26.6 (B3): 负载期丢包率随结果落盘, 供报告层区分
+            # 「负载下链路不可用」与「延迟未恶化」
+            "loaded_loss_pct": round(loaded_loss, 1),
             "bloat_ms": round(bloat, 1),
             "grade": grade,
             "load_bytes": load_bytes,
@@ -10354,25 +10699,25 @@ class BufferbloatTester:
 # 直连 IPv6 会报 WinError 10051。
 # 实测 2026-11-12: 唯一全局地址 2a01:7a7:... 挂在 ZeroTier 上, 报告却判成
 # "IPv6 配置异常" 并建议"联系运营商开通", 对使用者是误导。
-_VIRTUAL_IFACE_KEYWORDS = (
-    "zerotier", "tailscale", "wireguard", "wintun", "tun", "tap",
-    "vethernet", "hyper-v", "virtualbox", "vmware", "docker", "wsl",
-    "isatap", "teredo", "6in4", "tunnel", "隧道", "clash", "mihomo",
-    "sing-box", "v2ray", "openvpn", "pptp", "l2tp", "ikev2",
-)
+# v1.26.6 (X1): 旧名保留为别名, 指向全仓唯一来源 VIRTUAL_IFACE_KEYWORDS
+_VIRTUAL_IFACE_KEYWORDS = VIRTUAL_IFACE_KEYWORDS
 
 
-def _is_virtual_iface(name):
+def _is_virtual_iface(name, virtual_attr=None):
     """接口名/描述是否是虚拟网卡或隧道 (非物理网卡)。
 
-    与 _is_vpn_interface (只看 VPN 关键字) 的区别: 这里还覆盖虚拟化平台的
-    网卡 (Hyper-V / VirtualBox / WSL / Docker) 与常见加速器隧道 —— 它们
-    同样会带全球单播地址, 但不承载运营商下发的 IPv6。
+    virtual_attr: Windows 权威的 Get-NetAdapter.Virtual 属性 (True 即虚拟口),
+    为真时直接判定, 不再靠关键字猜; 关键字表只作兜底 (接口名/描述)。
+
+    覆盖虚拟化平台网卡 (Hyper-V / VirtualBox / WSL / Docker) 与常见加速器
+    隧道 —— 它们同样会带全球单播地址, 但不承载运营商下发的 IPv6。
     """
+    if virtual_attr:
+        return True
     if not name:
         return False
     n = str(name).lower()
-    return any(kw in n for kw in _VIRTUAL_IFACE_KEYWORDS)
+    return any(kw in n for kw in VIRTUAL_IFACE_KEYWORDS)
 
 
 def _is_ipv6_global_addr(addr):
@@ -10631,15 +10976,23 @@ class RouteTableAnalyzer:  # @deprecated v1.2.0 (B9): 已迁移到 probe_route_v
         default_routes = [r for r in routes if r["destination"] == "0.0.0.0"]
         # 排除"假网关" / VPN 虚拟接口占位 (ZeroTier 25.255.255.254 / Tailscale
         # 默认接口的 gateway 等, 不可达或走 VPN 隧道, 不算真"多默认路由")
+        # v1.26.6 (C-03): route print 的 Interface 列是接口 IP, 先映射成接口
+        # 别名再判虚拟口 —— 否则 VPN 占位路由永远识别不出来, 会被报成
+        # 「多条默认路由」让网管去查并不存在的路由配置错误。
+        alias_map = _iface_alias_by_ip()
+
+        def _is_vpn_route(r):
+            return _is_virtual_iface(alias_map.get(r.get("interface", ""), ""))
+
         real_default_routes = [
             r for r in default_routes
             if not _is_known_fake_gateway(r.get("gateway", ""))
-            and not _is_vpn_interface(r.get("interface", ""))
+            and not _is_vpn_route(r)
         ]
         fake_default_routes = [
             r for r in default_routes
             if _is_known_fake_gateway(r.get("gateway", ""))
-            or _is_vpn_interface(r.get("interface", ""))
+            or _is_vpn_route(r)
         ]
         if len(real_default_routes) > 1:
             msg = f"多条默认路由 ({len(real_default_routes)} 条)"
@@ -10745,7 +11098,8 @@ class RouteTableAnalyzer:  # @deprecated v1.2.0 (B9): 已迁移到 probe_route_v
             "issues": issues,
             "timestamp": datetime.now().isoformat(),
             "summary": f"路由表: {len(routes)} 条路由" +
-                       (f", {len(issues)} 个问题" if issues else "，正常"),
+                       (f", {_count_real_issues(issues)} 个问题"
+                        if _count_real_issues(issues) else "，正常"),
         }
         if callback:
             callback(self.results["summary"])
@@ -11551,15 +11905,35 @@ class LANDeviceScanner:
                 f"{_OUI_ONLINE_SENT['n']} 个未知厂商前缀经 {_oui_host} 在线补查 "
                 f"(只发该设备的 MAC 地址); 设 NP_NO_ONLINE_OUI=1 可关闭")
         if not devices:
-            issues.append("未发现任何局域网设备 (扫描可能受防火墙/权限限制)")
+            issues.append({
+                "type": "no_devices",
+                "severity": "warning",
+                "message": "未发现任何局域网设备 (扫描可能受防火墙/权限限制)",
+                "detail": "可能是权限不足、终端隔离或扫描窗口太短",
+            })
             assessment = "扫描无结果"
         else:
             unknown = sum(1 for d in devices if not d["vendor"] and d["mac"])
             if gateway and not any(d["ip"] == gateway for d in devices):
-                issues.append(f"网关 {gateway} 未出现在扫描结果中, 可能隔离或离线")
+                issues.append({
+                    "type": "gateway_absent",
+                    "severity": "warning",
+                    "message": f"网关 {gateway} 未出现在扫描结果中, 可能隔离或离线",
+                    "detail": ("ARP 表只记录近期通信过的地址, 网关若已老化也会缺项 —— "
+                               "判为离线前先确认网关本身可访问"),
+                })
             assessment = f"发现 {len(devices)} 台设备"
             if unknown > 0:
-                issues.append(f"{unknown} 台设备厂商未知 (可能是虚拟/物联网设备)")
+                # v1.26.6 (M6): 「厂商未知」是信息级事实, 不是问题 ——
+                # 原先是裸字符串 issue, determine_status 一律按「警告」处理,
+                # 每台贴牌设备都让模块变橙并扣 2 分, 而报告层又把它当信息级
+                # (三层判定互相打架)。改成 info 级 dict: 状态不变, 卡片里可见。
+                issues.append({
+                    "type": "vendor_unknown",
+                    "severity": "info",
+                    "message": f"{unknown} 台设备厂商未知 (可能是虚拟/物联网设备)",
+                    "detail": "多为小众/贴牌设备, 不影响在线判断",
+                })
 
         self.results = {
             "local_ip": local_ip,
@@ -12942,25 +13316,30 @@ class TCPConcurrencyTester:
 
         shown = f"≥{max_sustained}" if capped and max_sustained else str(max_sustained)
         issues = []
+        # v1.26.6 (X2): 并发能力档位阈值取自 THRESHOLDS —— 原先 512 / 1024
+        # 硬编码在这里, 表里的同名配置无人读取 (死配置)。
+        th_tcpcc = THRESHOLDS["tcpcc"]["max_sustained"]
+        tcpcc_err = th_tcpcc["err"]      # 512 —— 低于此判「差」(critical)
+        tcpcc_warn = th_tcpcc["warn"]    # 1024 —— 低于此判「偏低」(warning)
         # capped = 全级别通过 (没找到失败点): 容量"至少 N", 不能因 N 小就判差
         if capped:
             assessment = f"TCP 并发能力达标 (≥{max_sustained}, 达设定上限)"
         elif max_sustained == 0:
             assessment = "TCP 并发能力差(首个级别即失败)"
-        elif max_sustained < 512:
+        elif max_sustained < tcpcc_err:
             assessment = "TCP 并发能力差"
-        elif max_sustained < 1024:
+        elif max_sustained < tcpcc_warn:
             assessment = "TCP 并发能力偏低"
         elif max_sustained < 2048:
             assessment = "TCP 并发能力中等"
         else:
             assessment = "TCP 并发能力良好"
-        if not capped and max_sustained < 512:
+        if not capped and max_sustained < tcpcc_err:
             issues.append({"type": "low_concurrency", "severity": "critical",
                            "message": f"TCP 并发能力差 (仅 {shown})",
                            "detail": "NAT 表/中间盒并发会话限制或本机安全软件拦截, "
                                      "多资源网页/多线程下载/P2P 会明显受限"})
-        elif not capped and max_sustained < 1024:
+        elif not capped and max_sustained < tcpcc_warn:
             issues.append({"type": "low_concurrency", "severity": "warning",
                            "message": f"TCP 并发能力偏低 ({shown})",
                            "detail": "廉价光猫/路由器典型 NAT 表容量, 多设备家庭可能不够用"})
@@ -12978,20 +13357,25 @@ class TCPConcurrencyTester:
                                "detail": "可换 --tcpcc-target 自建服务器复测排除目标侧因素"})
         # 高并发 P95 异常: 即使并发级别通过, 延迟 P95 > 500ms 也说明高并发吃力
         # (典型: 800/1600 级 P95 经常 2000-4000ms, 用户打开多网页会感觉卡)
-        for lv in level_records:
-            if (lv.get("success_rate", 0) >= 90
-                    and isinstance(lv.get("p95_ms"), (int, float))
-                    and lv["p95_ms"] > 500):
-                issues.append({
-                    "type": "high_p95",
-                    "severity": "warning",
-                    "message": (f"高并发时新建连接明显变慢 "
-                 f"(并发 {lv['level']} 时, 95% 的连接需 {lv['p95_ms']:.0f}ms 才建立, "
-                 f"参考值 500ms 内)"),
-                    "detail": (f"虽然 {lv['level']} 并发能全部建立, 但 95% 的连接需要 {lv['p95_ms']:.0f}ms 才能完成, "
-                               f"浏览器多 tab / 多线程下载 / P2P 会感觉卡顿, 通常是 NAT 表小或中间盒转发慢导致"),
-                })
-                break  # 只报最高级那条
+        # v1.26.6 (B9): 同一问题只报一个并发级别 —— 原先升序遍历取到**最低**
+        # 达标级别就 break, 而结论 (_verdict_tcpcc) 取最高级: 同一份报告里
+        # 「并发 800 时 P95 900ms」与「并发 ≥1600 时 P95 2200ms」并存,
+        # 装维不知道该按哪个级别处理。现两侧都取最高级。
+        high_p95_levels = [lv for lv in level_records
+                           if (lv.get("success_rate", 0) >= 90
+                               and isinstance(lv.get("p95_ms"), (int, float))
+                               and lv["p95_ms"] > 500)]
+        if high_p95_levels:
+            lv = max(high_p95_levels, key=lambda x: x["level"])
+            issues.append({
+                "type": "high_p95",
+                "severity": "warning",
+                "message": (f"高并发时新建连接明显变慢 "
+                            f"(并发 {lv['level']} 时, 95% 的连接需 {lv['p95_ms']:.0f}ms 才建立, "
+                            f"参考值 500ms 内)"),
+                "detail": (f"虽然 {lv['level']} 并发能全部建立, 但 95% 的连接需要 {lv['p95_ms']:.0f}ms 才能完成, "
+                           f"浏览器多 tab / 多线程下载 / P2P 会感觉卡顿, 通常是 NAT 表小或中间盒转发慢导致"),
+            })
         if bottleneck == "本机":
             issues.append({"type": "local_bottleneck", "severity": "warning",
                            "message": f"本机回环对照在 {base_level} 并发同样受限 — "
@@ -17423,7 +17807,7 @@ THRESHOLDS = {
                            "lower_better": True},
         "avg_loss_pct":   {"warn": 1,   "err": 5,   "unit": "%",  "label": "平均丢包",
                            "lower_better": True},
-        "tcp_ok_count":   {"warn_total": True, "label": "TCP 可达数",
+        "tcp_ok_count":   {"warn_total": 1, "unit": "个", "label": "TCP 可达数",
                            "lower_better": False},
     },
     "dns": {
@@ -17437,17 +17821,28 @@ THRESHOLDS = {
     "speedtest": {
         "download_mbps":  {"warn": 10,  "err": 1,   "unit": "Mbps", "label": "下载速率",
                            "lower_better": False},
+        "upload_mbps":    {"warn": 1,   "err": 0.5, "unit": "Mbps", "label": "上传速率",
+                           "lower_better": False},
     },
     "bufferbloat": {
         "bloat_ms":       {"warn": 30,  "err": 100, "unit": "ms", "label": "延迟增加",
                            "lower_better": True},
     },
     "linkspeed": {
-        # 有线: < 100 = 警告; WiFi: < 54 = 警告 (按 is_wifi 分档)
+        # v1.26.6 (X2): 原是空段 (死配置)。档位阈值收进表里, 常量从表取,
+        # 报告层与探针读同一处。
+        "wired_mbps":    {"warn": 1000, "err": 100, "unit": "Mbps",
+                          "label": "有线协商速率", "lower_better": False},
+        "wifi_mbps":     {"warn": 150, "err": 54, "unit": "Mbps",
+                          "label": "WiFi 协商速率", "lower_better": False},
     },
     "tcpstats": {
         "retrans_rate_pct":{"warn": 1,  "err": 5,   "unit": "%", "label": "重传率",
                             "lower_better": True},
+    },
+    "iperf3": {
+        "throughput_mbps": {"warn": 10, "err": 1, "unit": "Mbps",
+                            "label": "到服务器吞吐", "lower_better": False},
     },
     "web": {
         "avg_ttfb_ms":  {"warn": 500,  "err": 2000, "unit": "ms", "label": "平均首字节",
@@ -17458,7 +17853,6 @@ THRESHOLDS = {
                           "lower_better": False},
     },
 }
-
 
 # 每个模块的"客户视图"配置: 一句话结论怎么拼、关键指标取哪几个、
 # 阈值提示怎么写。统一格式:
@@ -17558,6 +17952,10 @@ def _metrics_external(res):
     avg_loss = res.get("avg_loss_pct", 0)
     tcp_ok = res.get("tcp_ok", 0)
     tcp_total = res.get("tcp_total", 0)
+    # v1.26.6 (X2): 阈值取自 THRESHOLDS —— 原先 50/150 与 1/5 硬编码在本
+    # 函数里, 而 THRESHOLDS["external"] 的同名配置无人读取 (死配置), 改一处
+    # 不会跟。
+    th_ext = THRESHOLDS["external"]
 
     def _lvl(val, warn, err, lower=True):
         if lower:
@@ -17569,12 +17967,23 @@ def _metrics_external(res):
         return "ok"
 
     out.append(("平均延迟", f"{avg_rtt} ms",
-                _lvl(avg_rtt, 50, 150)))
+                _lvl(avg_rtt, th_ext["avg_rtt_ms"]["warn"],
+                     th_ext["avg_rtt_ms"]["err"])))
     out.append(("平均丢包", f"{avg_loss}%",
-                _lvl(avg_loss, 1, 5)))
-    out.append(("TCP 可达", f"{tcp_ok}/{tcp_total}",
-                "ok" if tcp_ok == tcp_total else
-                "warn" if tcp_ok > 0 else "err"))
+                _lvl(avg_loss, th_ext["avg_loss_pct"]["warn"],
+                     th_ext["avg_loss_pct"]["err"])))
+    # TCP 可达: 没有有效探测目标 (tcp_total<=0) 不得判「全部可达」——
+    # 0/0 判 ok 是边界态, 装维会据此认为目标服务全部正常。
+    tcp_min = th_ext["tcp_ok_count"]["warn_total"]
+    if tcp_total <= 0:
+        tcp_lvl = "err"
+    elif tcp_ok >= tcp_total:
+        tcp_lvl = "ok"
+    elif tcp_ok >= tcp_min:
+        tcp_lvl = "warn"
+    else:
+        tcp_lvl = "err"
+    out.append(("TCP 可达", f"{tcp_ok}/{tcp_total}", tcp_lvl))
     # TCP RTT 异常目标数 (TCP 握手 >500ms 说明 SYN 队列堆积或链路劣化)
     targets = res.get("targets") or []
     high_tcp_rtt_count = sum(1 for t in targets
@@ -17601,11 +18010,17 @@ def _verdict_dns(res):
         return f"DNS 疑似劫持 ({succ}/{tot} 成功)"
     # v1.20.0: 结论只讲**当前系统 DNS** 的实测值, 对比服务器的总数只作旁注
     sys_dns = res.get("system_dns") or []
+    # v1.26.6 (C-04): 没取到系统 DNS 时明说, 不写「当前 DNS (当前 DNS)」
+    if not sys_dns:
+        return f"未检测到系统 DNS · 对比测试 {succ}/{tot} 成功"
     cur_avg = res.get("current_avg_ms")
     if cur_avg is None:
-        cur_avg = res.get("avg_time_ms", 0)
+        cur_avg = res.get("avg_time_ms")
     cur_label = ", ".join(sys_dns) if sys_dns else "当前 DNS"
-    return (f"当前 DNS ({cur_label}) 平均 {cur_avg}ms · "
+    # v1.26.6 (C-05): 没测到就写「未测到」, 不写「0 ms」
+    avg_txt = (f"平均 {cur_avg}ms" if isinstance(cur_avg, (int, float))
+               else "未测到平均响应")
+    return (f"当前 DNS ({cur_label}) {avg_txt} · "
             f"对比测试 {succ}/{tot} 成功")
 
 
@@ -17621,13 +18036,22 @@ def _metrics_dns(res):
     cur_ok = res.get("current_success_count")
     cur_tot = res.get("current_total_count")
     if cur_avg is None:      # 老数据 (无当前 DNS 口径) → 回落旧字段
-        cur_avg = res.get("avg_time_ms", 0)
+        cur_avg = res.get("avg_time_ms")
     if cur_ok is None:
         cur_ok = res.get("success_count", 0)
     if cur_tot is None:
         cur_tot = res.get("total_count", 0)
     sys_dns = res.get("system_dns") or []
-    lvl = "err" if cur_avg >= 200 else "warn" if cur_avg >= 50 else "ok"
+    # v1.26.6 (C-05/C-07): 没测到 → 显示「—」并标红 (不是「0 ms」绿色);
+    # 阈值取自 THRESHOLDS, 与徽章判定同一处。
+    th_dns = THRESHOLDS["dns"]["avg_time_ms"]
+    if isinstance(cur_avg, (int, float)):
+        lvl = ("err" if cur_avg >= th_dns["err"]
+               else "warn" if cur_avg >= th_dns["warn"] else "ok")
+        avg_txt = f"{cur_avg} ms"
+    else:
+        lvl = "err"
+        avg_txt = "—"
     cur_set = set(sys_dns or [])
     # 当前 DNS 逐台表现 (一眼看出是哪一台拖后腿)
     cur_per = {s.get("dns_server"): s for s in (res.get("per_server") or [])
@@ -17642,19 +18066,26 @@ def _metrics_dns(res):
         hint += "（" + " / ".join(parts) + "）"
     if cur_tot:
         hint += f"· 实测 {cur_ok}/{cur_tot} 成功"
-    out.append(("当前 DNS 平均", f"{cur_avg} ms", lvl, hint))
+    out.append(("当前 DNS 平均", avg_txt, lvl, hint))
     rate_lvl = ("err" if cur_tot and cur_ok < cur_tot * 0.5
                 else "warn" if cur_tot and cur_ok < cur_tot else "ok")
     out.append(("当前 DNS 成功率", f"{cur_ok}/{cur_tot}", rate_lvl,
                 "只统计本机在用的 DNS 服务器"))
     per = res.get("per_server", [])
-    for s in sorted(per, key=lambda x: x.get("avg_ms", 9999))[:3]:
+
+    def _avg_key(s):
+        a = s.get("avg_ms")
+        return a if isinstance(a, (int, float)) else 9999
+
+    for s in sorted(per, key=_avg_key)[:3]:
         st = s.get("status", "正常")
         name = s.get("dns_name") or s.get("dns_server", "?")
         if s.get("dns_server") in cur_set:
             name = f"当前 {name}"
+        a = s.get("avg_ms")
+        a_txt = f"{a} ms" if isinstance(a, (int, float)) else "未测到"
         out.append((name,
-                    f"{s.get('avg_ms', '?')} ms ({s.get('ok', 0)}/{s.get('total', 0)})",
+                    f"{a_txt} ({s.get('ok', 0)}/{s.get('total', 0)})",
                     "err" if st in ("不可用", "部分失败") else "ok"))
     return out
 
@@ -17674,11 +18105,36 @@ def _issues_dns(res):
             "severity": "异常",
             "text": "系统 DNS 对公网域名返回私有/保留 IP, 疑似 DNS 劫持/透明代理",
             "impact": "可能被劫持到错误的服务器, 隐私泄露, 部分网站访问异常",
-            "action": "检查路由器 DNS 设置, 改用 AliDNS (223.5.5.5) / DNSPod (119.29.29.29)"
+            # v1.26.6 (C-08): 建议不得写死「改用 AliDNS」—— 透明代理场景下
+            # 换公共 DNS 同样会被劫持; 先分清是本地 hosts 还是上游透明代理。
+            "action": ("① 先查本机 hosts (C:\\Windows\\System32\\drivers\\etc\\hosts) "
+                       "是否有非本意的域名映射 "
+                       "② 在路由器后台确认 DNS 是否被下发为代理地址 "
+                       "③ 确认是透明代理则联系网络管理员, 不要直接换公共 DNS")
+        })
+    # v1.26.6 (C-04): 消费探针产出的 issues (未检测到系统 DNS / 解析不一致)
+    _DNS_ISSUE_ACTIONS = {
+        "no_system_dns": ("检查网卡 IPv4 DNS 设置 (ipconfig /all 可见); "
+                          "若只配了 IPv6 DNS, 确认路由器是否下发 IPv4 DNS"),
+        "dns_inconsistent": ("多为 CDN 按地域轮询属正常; 若某 DNS 长期返回固定异常 IP "
+                             "而其它 DNS 正常, 可怀疑该 DNS 被污染"),
+    }
+    for i in (res.get("issues") or []):
+        if not isinstance(i, dict):
+            continue
+        t = i.get("type", "")
+        if t == "dns_hijack":
+            continue          # 上面已用更完整的文案单独输出
+        out.append({
+            "severity": {"critical": "异常", "warning": "警告"}.get(
+                i.get("severity"), "信息"),
+            "text": i.get("message", ""),
+            "impact": i.get("detail", ""),
+            "action": _DNS_ISSUE_ACTIONS.get(t, ""),
         })
     cur_avg = res.get("current_avg_ms")
     if cur_avg is None:
-        cur_avg = res.get("avg_time_ms", 0)
+        cur_avg = res.get("avg_time_ms")
     cur_ok = res.get("current_success_count")
     if cur_ok is None:
         cur_ok = res.get("success_count", 0)
@@ -17692,6 +18148,8 @@ def _issues_dns(res):
     f_ip = fastest.get("dns_server") or ""
     f_avg = fastest.get("avg_ms", 0)
     cur_is_fastest = bool(f_ip) and f_ip in (sys_dns or [])
+    # v1.26.6 (C-07): 「慢」的阈值取自 THRESHOLDS (与指标卡、徽章同一处)
+    th_dns_warn = THRESHOLDS["dns"]["avg_time_ms"]["warn"]
     # 当前 DNS 里"拖后腿"的那几台 (比当前 DNS 里最快的那台慢一倍以上且 >50ms)。
     # 探测侧已算好 (current_best_server / current_slow_servers), 报告层直接读;
     # 老数据没这两个字段时才自己兜底算一遍。
@@ -17703,7 +18161,8 @@ def _issues_dns(res):
         cur_best = (min(cur_servers, key=lambda s: s.get("avg_ms", 9999))
                     if cur_servers else None)
         cur_slow = [s for s in cur_servers
-                    if cur_best and s.get("avg_ms", 0) >= max(50.0, cur_best.get("avg_ms", 0) * 2)]
+                    if cur_best and s.get("avg_ms", 0) >= max(
+                        float(th_dns_warn), cur_best.get("avg_ms", 0) * 2)]
     dns_iface = res.get("dns_interfaces") or {}
     failed = res.get("failed_items") or []
     # 1) 当前 DNS 失败率过高
@@ -17736,7 +18195,7 @@ def _issues_dns(res):
                        f"source=static address={cmd_ip} primary"),
         })
     # 3) 当前 DNS 整体慢
-    elif cur_tot and cur_avg > 100:
+    elif cur_tot and isinstance(cur_avg, (int, float)) and cur_avg >= th_dns_warn:
         cmd_ip3 = _safe_ip_literal(f_ip) or "<DNS服务器地址>"
         out.append({
             "severity": "警告",
@@ -17779,12 +18238,34 @@ def _issues_dns(res):
     return out
 
 
+def _wifi_recommended_channel(res):
+    """WiFi 推荐信道 —— 全仓唯一实现 (v1.26.6 / M7)。
+
+    必须与客户端当前所在频段一致, 且不能等于当前信道: 原先无条件取
+    best_2g_channel, 结论句里的「干扰等级」取自最差信道、「建议信道」取自
+    最优信道, 而建议往往就是客户端当前信道 (等于让装维「切到你已经在的
+    信道」), 两个数来自不同数据源、互相打架。
+    """
+    cur = res.get("current_channel")
+    if not cur:
+        best = res.get("best_2g_channel") or {}
+        return best.get("channel") if isinstance(best, dict) else None
+    key = "best_5g_channel" if is_5ghz_channel(cur) else "best_2g_channel"
+    best = res.get(key) or {}
+    if not isinstance(best, dict):
+        return None
+    ch = best.get("channel")
+    return None if ch in (None, cur) else ch
+
+
 def _verdict_wifi(res):
     n = res.get("network_count", 0)
     inter = res.get("overall_interference", "正常")
-    best = res.get("best_2g_channel") or {}
-    best_ch = best.get("channel") if isinstance(best, dict) else None
+    cur = res.get("current_channel")
+    best_ch = _wifi_recommended_channel(res)
     s = f"发现 {n} 个 WiFi 网络, 干扰等级: {inter}"
+    if cur:
+        s += f" (当前信道 {cur})"
     if best_ch:
         s += f", 建议信道: {best_ch}"
     return s
@@ -17794,16 +18275,18 @@ def _metrics_wifi(res):
     n = res.get("network_count", 0)
     inter = res.get("overall_interference", "正常")
     cur = res.get("current_channel")
-    best = res.get("best_2g_channel") or {}
-    best_ch = best.get("channel") if isinstance(best, dict) else None
+    best_ch = _wifi_recommended_channel(res)
     # 未连接 WiFi 时没有扫描数据, "邻居数 0"是误导 — 不出指标卡,
     # 由卡片里的提示行说明 "未连接属正常现象"
     if not cur and not n:
         return []
     out = [
         ("当前信道", f"{cur}" if cur else "未连接"),
+        # v1.26.6 (X2): 邻居数阈值取自 THRESHOLDS —— 原先 8/15 内联在本函数,
+        # 表里的同名配置无人读取, 改一处不会跟。
         ("邻居数", f"{n} 个",
-         "err" if n >= 15 else "warn" if n >= 8 else "ok"),
+         "err" if n >= THRESHOLDS["wifi"]["network_count"]["err"]
+         else "warn" if n >= THRESHOLDS["wifi"]["network_count"]["warn"] else "ok"),
         ("干扰等级", inter,
          "err" if "严重" in inter else "warn" if "高" in inter or "存在" in inter else "ok"),
     ]
@@ -18169,28 +18652,69 @@ def _metrics_bufferbloat(res):
     bloat = res.get("bloat_ms", 0)
     grade = res.get("grade", "")
     load_warning = res.get("load_warning", False)
+    # v1.26.6 (B3): 负载下链路不可用时延迟增量没有意义 —— 全丢包时 avg_ms=0,
+    # bloat 变负, 指标卡会显示「延迟增加 -10 ms」配绿色评级「A」, 与
+    # 「负载下链路不通」的事实相反。
+    loaded_loss = res.get("loaded_loss_pct", 0) or 0
+    unusable = bool(load_warning) or loaded_loss >= 50
     out = [
         ("空闲延迟", f"{idle} ms"),
         ("负载延迟", f"{loaded} ms",
-         "err" if load_warning else
+         "err" if unusable else
          "err" if bloat >= 100 else "warn" if bloat >= 30 else "ok"),
         ("延迟增加", f"+{bloat} ms" if bloat >= 0 else f"{bloat} ms",
-         "err" if load_warning else
+         "err" if unusable else
          "err" if bloat >= 100 else "warn" if bloat >= 30 else "ok"),
     ]
     if grade:
         out.append(("评级", grade.split(" ")[0] if " " in grade else grade,
-                    "err" if load_warning else
+                    "err" if unusable else
                     "err" if "F" in grade or "D" in grade else
                     "warn" if "C" in grade else "ok"))
-    if load_warning:
+    if loaded_loss >= 50:
+        out.append(("备注", f"负载下丢包 {loaded_loss:.0f}%，延迟未测到", "err"))
+    elif load_warning:
         out.append(("备注", "负载未建立，结果不可信", "err"))
     return out
 
 
 def _issues_bufferbloat(res):
+    """Bufferbloat 发现项 —— 与探针同一数据源 (v1.26.6 / B4、B5)。
+
+    原先报告层按 bloat_ms 自己判一遍 (>=30 警告 / >=100 异常), 探针却用
+    >30 / >100 且 issues 是裸字符串: 边界值上两层结论相反, 且严重度在
+    determine_status 里丢失 (探针写「严重」只按警告处理)。现统一消费探针
+    的 issues。
+    """
     if "error" in res:
         return []
+    actions = {
+        "load_not_established": ("检查外网连通性后重试；或手动打满带宽（如用 speedtest）"
+                                 "后观察网关延迟"),
+        "loaded_unreachable": ("查链路在满载下是否丢包: 换网线/端口、查中间设备过载与"
+                               "限速策略; 确认不是测速源自身的问题"),
+        "bufferbloat_severe": ("① 路由器开启 QoS / SQM (智能队列管理) "
+                                "② 限制单设备最大带宽 "
+                                "③ 考虑升级到支持 SQM 的路由器固件 (OpenWrt/iKuaiOS)"),
+        "bufferbloat_present": ("① 路由器开启 QoS / SQM (智能队列管理) "
+                                "② 限制单设备最大带宽"),
+    }
+    out = []
+    for i in (res.get("issues") or []):
+        if isinstance(i, dict):
+            sev = i.get("severity", "warning")
+            out.append({
+                "severity": ("异常" if sev == "critical"
+                             else "警告" if sev == "warning" else "信息"),
+                "text": i.get("message", ""),
+                "impact": i.get("detail", ""),
+                "action": actions.get(i.get("type", ""), ""),
+            })
+        elif isinstance(i, str):
+            out.append({"severity": "警告", "text": i, "impact": "", "action": ""})
+    if out:
+        return out
+    # 兼容旧结果 (无 issues 字段)
     if res.get("load_warning"):
         return [{
             "severity": "警告",
@@ -18221,18 +18745,14 @@ def _issues_bufferbloat(res):
 #   有线: ≥1000 正常 / ≥100 警告 / <100 异常
 #   WiFi: ≥150  正常 / ≥54  警告 / <54  异常
 #   虚拟: 恒为正常, 不参与扣分 (隧道速率不代表物理链路)
-LINKSPEED_WIRED_OK = 1000.0
-LINKSPEED_WIRED_WARN = 100.0
-LINKSPEED_WIFI_OK = 150.0
-LINKSPEED_WIFI_WARN = 54.0
+LINKSPEED_WIRED_OK = THRESHOLDS["linkspeed"]["wired_mbps"]["warn"]
+LINKSPEED_WIRED_WARN = THRESHOLDS["linkspeed"]["wired_mbps"]["err"]
+LINKSPEED_WIFI_OK = THRESHOLDS["linkspeed"]["wifi_mbps"]["warn"]
+LINKSPEED_WIFI_WARN = THRESHOLDS["linkspeed"]["wifi_mbps"]["err"]
 
-# VPN/隧道产品关键字: 取两份历史列表的并集 ("forticl" 能匹配 "forticlient",
-# 反之不能 —— 两边并存最稳, 避免某一处漏判)
-LINKSPEED_VIRTUAL_KEYWORDS = (
-    "zerotier", "tailscale", "wireguard", "tap-windows", "vpn-adapter",
-    "cisco anyconnect", "forticl", "forticlient", "globalprotect",
-    "openvpn", "nordvpn", "expressvpn", "hamachi",
-)
+# VPN/隧道产品关键字: v1.26.6 (X1) 改为指向全仓唯一来源
+# (VIRTUAL_IFACE_KEYWORDS, 见文件上方) —— 原先这里是第三份独立并集。
+LINKSPEED_VIRTUAL_KEYWORDS = VIRTUAL_IFACE_KEYWORDS
 
 
 def _linkspeed_tier(adapter):
@@ -18272,8 +18792,11 @@ def _linkspeed_tier(adapter):
     # 判档位一律用 num (数值); 返回的 speed 保留原始类型 —— 渲染逐字不变
     desc = (adapter.get("description") or "").lower()
     name_lower = (adapter.get("name") or "").lower()
+    # v1.26.6 (X1): VPN/隧道产品与软件虚拟化平台网卡的档位处理相反 ——
+    # 前者速率不代表物理链路 (恒 ok), 后者档位仍按有线阈值算。关键字表已
+    # 收敛为一份 (VIRTUAL_IFACE_KEYWORDS), 这里按语义取子集。
     is_vpn = any(kw in desc or kw in name_lower
-                 for kw in LINKSPEED_VIRTUAL_KEYWORDS)
+                 for kw in VPN_IFACE_KEYWORDS)
     # 软件桥接网卡 (VirtualBox/Hyper-V/WSL 等) —— Windows 权威的 Virtual 属性。
     # 档位(level)仍按有线阈值算, 与既有 linkspeed 模块口径一致 (不改扣分);
     # 但**类型与提示**不得再说「有线」或「检查网线/水晶头」—— 软件网卡根本没有
@@ -18573,11 +19096,18 @@ def _verdict_dhcp(res):
     inter = res.get("interference", False)
     if inter:
         return f"发现 {n} 个 DHCP 服务器 - 存在多服务器干扰!"
+    # v1.26.6 (M4): 三种 method 的完整度不同, 不能共用一句「正常」。
+    #   scapy          完整检测完成
+    #   scapy+fallback 完整检测已跑但没收到任何 Offer (可能被防火墙拦) → 结果不完整
+    #   ipconfig       scapy 不可用, 只看到当前 DHCP
     method = res.get("method", "")
-    suffix = ""
-    if "ipconfig" in method:
-        suffix = " (scapy 不可用降级, 仅看到当前 DHCP)"
-    return f"发现 {n} 个 DHCP 服务器 - 正常{suffix}"
+    if res.get("dhcp_conflict"):
+        return f"发现 {n} 个 DHCP 服务器 - 检测到 DHCP 抢答"
+    if method == "ipconfig":
+        return f"发现 {n} 个 DHCP 服务器 - 正常 (scapy 不可用降级, 仅看到当前 DHCP)"
+    if method == "scapy+fallback":
+        return f"发现 {n} 个 DHCP 服务器 - 结果不完整 (完整检测未收到任何 Offer)"
+    return f"发现 {n} 个 DHCP 服务器 - 正常"
 
 
 def _metrics_dhcp(res):
@@ -18602,10 +19132,26 @@ def _issues_dhcp(res):
             "action": "① 关闭未授权的 DHCP 服务器 (非法路由器/AP) "
                        "② 在路由器开启 DHCP 防护 (DHCP Snooping)"
         })
+    # v1.26.6 (M3): 消费探针产出的 issues (英文 severity → 报告层中文)。
+    # 抢答原先只写在 errors 里, 既升不了状态也不进待办清单。
+    for i in (res.get("issues") or []):
+        if isinstance(i, dict):
+            out.append({
+                "severity": "异常" if i.get("severity") == "critical" else "警告",
+                "text": i.get("message", ""),
+                "impact": i.get("detail", ""),
+                "action": ("① 找出误开 DHCP 的设备并关闭其 DHCP 服务 "
+                           "② 主路由开启 DHCP 防护 (DHCP Snooping) "
+                           "③ 换静态 IP 复测, 核对是否仍拿到非预期地址"),
+            })
+    # v1.26.6 (M5): 建议按实际场景给 —— 抢答正是靠 scapy 检出的,
+    # 这时再建议「安装 scapy」与事实矛盾。
     for e in res.get("errors", []):
         if isinstance(e, str):
+            action = ("安装 scapy + Npcap 启用完整检测"
+                      if "scapy 未安装" in e else "")
             out.append({"severity": "信息", "text": e,
-                        "impact": "", "action": "安装 scapy + Npcap 启用完整检测"})
+                        "impact": "", "action": action})
     return out
 
 
@@ -18693,7 +19239,27 @@ def _verdict_egress(res):
         or (isinstance(i, dict) and i.get("severity") in ("warning", "critical"))
     )
     if n_real:
-        return f"检测到多外网出口 ({n_real} 个问题)"
+        # v1.26.6 (M9): 结论句按**问题性质**说话 —— 原先对任何 warning/critical
+        # 一律输出「检测到多外网出口」, 于是「ICMP 被过滤」「出口网关故障」
+        # 也被说成多出口, 装维照着错的方向查。
+        kinds = []
+        for i in issues:
+            if not isinstance(i, dict):
+                continue
+            t = i.get("type", "")
+            if t in ("multiple_default_routes", "multiple_default",
+                     "multiple_first_hops"):
+                kinds.append("多外网出口")
+            elif t == "egress_failure":
+                kinds.append("出口网关故障")
+            elif t in ("all_first_hops_timed_out", "some_first_hops_timed_out"):
+                kinds.append("到目标的第一跳无响应")
+            elif t == "vpn_detected":
+                kinds.append("检测到 VPN 出口")
+        kinds = list(dict.fromkeys(kinds))
+        if kinds:
+            return "检测到" + "、".join(kinds) + f" ({n_real} 个问题)"
+        return f"检测到 {n_real} 个问题"
     return "单一真实外网出口, 正常"
 
 
@@ -18729,6 +19295,18 @@ def _issues_egress(res):
         "multiple_default": "检查路由表, 找出非预期的多默认路由, 必要时手动指定 metric 让一条为主",
         "fake_gateway_present": "",   # info 级, VPN/虚拟接口占位无需处理
         "vpn_adapter": "如非预期, 退出 VPN/加速器客户端后重测",
+        # v1.26.6 (M10): 8 个 issue type 全部要有对应建议 —— 原先只覆盖 3 个,
+        # 其余 5 个回落「联系网络管理员确认多出口配置」, 与问题性质不符
+        # (探针自己写的「检查物理连接」被覆盖掉)。
+        "vpn_detected": "确认是否有意使用 VPN/加速器; 如非预期, 退出客户端后重测",
+        "all_first_hops_timed_out": ("到目标的第一跳全部无响应 —— 可能是本地或上游防火墙"
+                                    "过滤 ICMP, 也可能是第一跳本身异常; 用 tracert 逐跳"
+                                    "确认, 不要直接判成多出口"),
+        "some_first_hops_timed_out": ("部分目标的第一跳无响应 —— 对照能通的目标判断是"
+                                      "单点异常还是普遍性 ICMP 过滤"),
+        "multiple_first_hops": "不同目标的第一跳不同 —— 多出口的典型特征, 核对路由表与出口设备",
+        "egress_failure": ("出口网关不可达或丢包 —— 先查网关本身 (物理连接/供电/端口),"
+                           "再查上游线路"),
     }
     for issue in res.get("issues", []):
         if isinstance(issue, dict):
@@ -18886,14 +19464,25 @@ def _metrics_arp(res):
 
 def _issues_arp(res):
     out = []
+    # v1.26.6 (C-10): 建议按 issue 类型给 —— 原先一律写「检查是否存在 ARP
+    # 欺骗或网关 MAC 变更」, 而「ARP 表里没有网关条目」的常见真因是**缓存
+    # 过期 / 尚未通信**, 照着去抓 ARP 欺骗是错的方向 (ARP 欺骗检测本项目
+    # 尚未实现, 见 arp 探针注释)。
+    actions = {
+        "gateway_arp_missing": ("先 ping 一下网关再复测 (ARP 缓存过期是常见原因); "
+                                "仍无条目再查网关供电与端口"),
+        "gateway_mac_shared": "多为路由器/交换机的多个接口共用一个 MAC, 一般正常",
+        "static_arp": "确认这些静态映射是本人或合规软件的配置; 不需要可删除",
+    }
     for issue in res.get("issues", []):
         if isinstance(issue, dict):
             sev = issue.get("severity", "")
+            is_info = (sev == "info")
             out.append({
                 "severity": "异常" if sev == "critical" else "警告" if sev == "warning" else "信息",
                 "text": issue.get("message", ""),
                 "impact": issue.get("detail", ""),
-                "action": "检查是否存在 ARP 欺骗或网关 MAC 变更"
+                "action": "" if is_info else actions.get(issue.get("type", ""), ""),
             })
     return out
 
@@ -19191,17 +19780,29 @@ def _issues_speedtest(res):
     out = []
     if "error" in res:
         return out
+    # v1.26.6 (B2): 「工具没测到」与「测到就是慢」必须分开 —— 测速源全失败时
+    # download 留 0.0, 原先判成「下载速率仅 0.0 Mbps, 接近不可用」, 把工具
+    # 失败说成了链路故障; 同卡 Ookla 成功时结论行还显示 300 Mbps, 两个数并存。
+    if res.get("measured") is False:
+        out.append({
+            "severity": "警告",
+            "text": "未取到有效测速结果 (测速源全部失败)",
+            "impact": "本次未获得任何有效速率样本, 无法据此判断宽带是否达标",
+            "action": "检查外网连通性后重试; 确认代理/VPN 未拦截测速流量",
+        })
+        return out
     down, up = res.get("download_mbps"), res.get("upload_mbps")
+    th_st = THRESHOLDS["speedtest"]
     if isinstance(down, (int, float)):
-        if down < 1:
+        if down < th_st["download_mbps"]["err"]:
             out.append({"severity": "异常", "text": f"下载速率仅 {down} Mbps, 接近不可用",
                         "impact": "基本无法正常上网",
                         "action": "查链路速率是否只协商到低档位; 重启光猫; 仍低则携本报告报障"})
-        elif down < 10:
+        elif down < th_st["download_mbps"]["warn"]:
             out.append({"severity": "警告", "text": f"下载速率仅 {down} Mbps, 远低于常见宽带档位",
                         "impact": "网页/视频会明显卡顿",
                         "action": "确认办理档位; 千兆环境查网线是否八芯、光猫口是否千兆口"})
-    if isinstance(up, (int, float)) and up < 1:
+    if isinstance(up, (int, float)) and up < th_st["upload_mbps"]["warn"]:
         out.append({"severity": "警告", "text": f"上传速率仅 {up} Mbps",
                     "impact": "视频通话上传卡、网盘备份慢",
                     "action": "部分套餐上传本身限速, 对照办理档位判断是否达标"})
@@ -19217,6 +19818,30 @@ def _issues_iperf3(res):
     out = []
     if "error" in res:
         return out
+    # v1.26.6 (B6/B7): 消费探针产出的 issues —— 探针已按 TCP/UDP 分门判定
+    # (UDP 固定 1 Mbps 发包率不参与吞吐判据), 报告层不再另判一套。
+    probe_issues = [i for i in (res.get("issues") or []) if isinstance(i, dict)]
+    if probe_issues:
+        actions = {
+            "direction_failed": ("确认服务器端已运行 iperf3 -s 且 5201 端口放行; "
+                                 "单方向失败多为服务器侧单向策略或中途防火墙"),
+            "throughput_low": ("对照 speedtest 宽带结果: 宽带正常而点对点低 → 瓶颈在"
+                               "中间链路或服务器侧, 保留数据带回分析"),
+            "udp_loss": ("检查中间设备/运营商是否对 UDP 限速; 结合 nattype (UDP 出网) "
+                         "与盯障模式复测"),
+            "udp_jitter": "排查链路拥塞 (bufferbloat 模块) 与中间设备缓存策略",
+        }
+        for i in probe_issues:
+            sev = i.get("severity", "warning")
+            out.append({
+                "severity": ("异常" if sev == "critical"
+                             else "警告" if sev == "warning" else "信息"),
+                "text": i.get("message", ""),
+                "impact": i.get("detail", ""),
+                "action": i.get("action") or actions.get(i.get("type", ""), ""),
+            })
+        return out
+    # 兼容旧结果 (无 issues 字段)
     dl_err, ul_err = res.get("download_error"), res.get("upload_error")
     if dl_err or ul_err:
         sides = "、".join(s for s, e in (("下载", dl_err), ("上传", ul_err)) if e)
@@ -19225,7 +19850,9 @@ def _issues_iperf3(res):
                     "impact": "无法测得该方向的链路吞吐",
                     "action": "确认服务器端已运行 iperf3 -s 且 5201 端口放行; 单方向失败多为服务器侧单向策略或中途防火墙"})
     dl = res.get("download_mbps")
-    if isinstance(dl, (int, float)) and 0 < dl < 10:
+    # v1.26.6 (B6): UDP 模式固定 1 Mbps 发包率 (测质量不测吞吐), 吞吐判据
+    # 在 UDP 下不得生效 —— 原先会报「到服务器的下载吞吐仅 1.0 Mbps」。
+    if not res.get("udp") and isinstance(dl, (int, float)) and 0 < dl < 10:
         out.append({"severity": "警告", "text": f"到服务器的下载吞吐仅 {dl} Mbps",
                     "impact": "点对点链路吞吐远低于常见水平",
                     "action": "对照 speedtest 宽带结果: 宽带正常而点对点低 → 瓶颈在中间链路或服务器侧, 保留数据带回分析"})
@@ -19260,13 +19887,34 @@ def _issues_lan(res):
             out.append({"severity": "信息", "text": str(d),
                         "impact": "", "action": ""})
     devs = res.get("devices") or []
+    # v1.26.6 (M6): 消费探针产出的 issues —— 原函数完全不读 res["issues"],
+    # 结果是探针报了问题、徽章升了警告, 卡片里却一条原因都没有, 待办清单
+    # 也没有它 (顶部「3 个模块需关注」与待办「2 项需要您关注」数字打架)。
+    for i in (res.get("issues") or []):
+        if isinstance(i, dict):
+            sev = i.get("severity", "warning")
+            out.append({
+                "severity": ("异常" if sev == "critical"
+                             else "警告" if sev == "warning" else "信息"),
+                "text": i.get("message", ""),
+                "impact": i.get("detail", ""),
+                "action": ("以管理员身份重试; 无线网络开了 AP 隔离时看不到邻居属正常现象"
+                           if i.get("type") == "no_devices" else
+                           "ping 网关确认可达; 若可达则多为 ARP 表老化, 属正常现象"
+                           if i.get("type") == "gateway_absent" else
+                           "无需处理; 需要时可用 MAC 地址在厂商库核对"
+                           if i.get("type") == "vendor_unknown" else ""),
+            })
+        elif isinstance(i, str):
+            out.append({"severity": "警告", "text": i, "impact": "", "action": ""})
     if res.get("device_count", 0) == 0 and not devs:
         out.append({"severity": "警告", "text": "未扫描到任何局域网设备",
                     "impact": "可能是权限不足、终端隔离或扫描窗口太短",
                     "action": "以管理员身份重试; 无线网络开了 AP 隔离时看不到邻居属正常现象"})
         return out
     unknown = [d for d in devs if d.get("mac") and not d.get("vendor")]
-    if unknown and len(unknown) >= max(2, len(devs) // 2):
+    if unknown and len(unknown) >= max(2, len(devs) // 2) \
+            and not any("厂商未知" in o.get("text", "") for o in out):
         out.append({"severity": "信息", "text": f"{len(unknown)}/{len(devs)} 台设备厂商无法识别",
                     "impact": "多为小众/贴牌设备 (智能家电常见), 不影响在线判断",
                     "action": "无需处理; 需要时可用 MAC 地址在厂商库核对"})
@@ -22016,15 +22664,15 @@ def _tech_appendix_section(report):
             err = cfg.get("err", "—")
             unit = cfg.get("unit", "")
             lower = cfg.get("lower_better", True)
-            direction = "越低越差 (≥ 触发)" if lower else "越低越好 (≤ 触发)"
+            # v1.26.6 (X2): 方向措辞原先写「越低越好 (≤ 触发)」—— 「越低越好」
+            # 与「≤ 触发」自相矛盾 (值越低越好, 却低于阈值才触发)。改为
+            # 「越高越好 (≤ 触发)」: 值越高越好, 低于阈值触发。
+            direction = "越低越差 (≥ 触发)" if lower else "越高越好 (≤ 触发)"
             standards_rows.append((mod_name, label, str(warn), str(err), unit, direction))
-    # 链路速率阈值在 LINKSPEED_* 常量 (v1.18.3 起单一来源), THRESHOLDS 里是空, 补进来
-    standards_rows.append(("链路速率", "有线协商速率",
-                            str(int(LINKSPEED_WIRED_WARN)), str(int(LINKSPEED_WIRED_OK)),
-                            "Mbps", "越低越差 (≥ 触发)"))
-    standards_rows.append(("链路速率", "WiFi 协商速率",
-                            str(int(LINKSPEED_WIFI_WARN)), str(int(LINKSPEED_WIFI_OK)),
-                            "Mbps", "越低越差 (≥ 触发)"))
+    # v1.26.6 (X2): 链路速率阈值原先在这里**硬编码**补两行, 且方向标反
+    # (协商速率是越高越好, 却写成 warn=100 / err=1000 且标「越低越差」)。
+    # 现已收进 THRESHOLDS["linkspeed"], 由上面的循环统一渲染 —— 附录展示的
+    # 就是代码真正在用的那一处。
 
     std_body = "".join(
         f"<tr><td>{_html_esc(m)}</td><td>{_html_esc(l)}</td>"
@@ -22040,7 +22688,7 @@ def _tech_appendix_section(report):
 <details class="collapse" data-auto-open="0"><summary>查看本次诊断的判定标准与评分口径 <span class='cnt'>{len(standards_rows)} 项指标</span></summary>
 <div class="body">
   <div class='subcap'>本节是工具内部的判定口径，<b>不影响</b>上方已列出的实测数据与结论。阈值只决定状态标签（正常 / 警告 / 异常），所有原始测量值仍完整保留在各模块的「技术细节」中。</div>
-  <div class='subcap' style='margin-top:10px'>判定规则: "越低越差"的指标 (延迟/丢包/重传/抖动), 超过<span class='kw warn'>警告阈值</span>标 ⚠️ 警告, 超过<span class='kw err'>异常阈值</span>标 ❌ 异常; "越高越好"的指标 (速率/TCP 可达数), 低于警告阈值标警告, 低于异常阈值标异常。所有阈值集中维护在 <code>THRESHOLDS</code>, 链路速率在 <code>LINKSPEED_*</code> 常量维护。</div>
+  <div class='subcap' style='margin-top:10px'>判定规则: "越低越差"的指标 (延迟/丢包/重传/抖动), 超过<span class='kw warn'>警告阈值</span>标 ⚠️ 警告, 超过<span class='kw err'>异常阈值</span>标 ❌ 异常; "越高越好"的指标 (速率/TCP 可达数), 低于警告阈值标警告, 低于异常阈值标异常。下列阈值集中维护在 <code>THRESHOLDS</code>, 与各模块的实际判定同源。</div>
   <table class='tbl std'>
     <thead><tr><th>模块</th><th>指标</th><th>警告阈值</th><th>异常阈值</th><th>单位</th><th>判定方向</th></tr></thead>
     <tbody>{std_body}</tbody>
