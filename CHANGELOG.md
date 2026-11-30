@@ -35,11 +35,20 @@
   「未压满」与「有瓶颈」之间翻转（同机几分钟内两个分支都出现过）。模块超时
   基数 30 → 45 秒。
 - `run_ps` 新增 `use_cache` 透传。
-- 测试: `tests/test_v1190_loopback.py` 更新 4 处固化旧文案的断言, 新增 29 例
-  （文案分家 / 状态与计分 / 归因 / 补测 / 计数读取 / 超时）; golden 基线只有
-  盯障导出的版本号一行随版本同步变化。
-- 已知未修（另行决策）: `linkspeed` 与盯障 `_nic_err_snapshot` 读取了不存在的
-  `SentPacketErrors` / `SentDiscardedPackets`, 发送侧计数恒为 0。
+- **`linkspeed` 与盯障读的是不存在的网卡属性名**（环回同类缺陷的收尾）:
+  `Get-NetAdapterStatistics` 没有 `SentPacketErrors` / `SentDiscardedPackets`
+  这两个属性, `Select-Object` 选了不存在的属性名 PowerShell 不报错、取值为空 ——
+  发送侧计数恒为 0, 于是「网卡错误暴增」（盯障）与「网卡收发错误」（linkspeed）
+  这两条链路层硬证据**永远判不出来**。改用真实属性名
+  `OutboundPacketErrors` / `OutboundDiscardedPackets`。这类缺陷的特征是
+  「数据恒为 0 = 判据永不触发」, 比崩溃更难发现。
+- 测试: `tests/test_v1190_loopback.py` 更新 4 处固化旧文案的断言, 新增 33 例
+  （文案分家 / 状态与计分 / 归因 / 补测 / 计数读取 / 脏值容错 / 超时）;
+  `tests/test_v1110_nic_burst.py` 桩数据改用真实属性名并新增属性名闸 2 例;
+  golden 基线只有盯障导出的版本号一行随版本同步变化。
+- 独立验证 (干净上下文) 结论「通过, 无必须修复项」; 其提出的 2 条建议与
+  2 条观察项一并处理（渲染路径脏值保护 / 达上限不补测 / 章节结论原因过转义 /
+  文档基线数字更正）。
 
 ## [1.26.4] - 2026-11-16
 

@@ -6384,8 +6384,8 @@ class LinkSpeedDetector:
         stats_by_name = {}
         code, stats_out, _ = run_ps(
             "Get-NetAdapterStatistics | Select-Object Name, "
-            "ReceivedPacketErrors, SentPacketErrors, "
-            "ReceivedDiscardedPackets, SentDiscardedPackets | ConvertTo-Json")
+            "ReceivedPacketErrors, OutboundPacketErrors, "
+            "ReceivedDiscardedPackets, OutboundDiscardedPackets | ConvertTo-Json")
         if stats_out and stats_out.strip():
             try:
                 sdata = json.loads(stats_out)
@@ -6395,9 +6395,9 @@ class LinkSpeedDetector:
                     if isinstance(item, dict) and item.get("Name"):
                         stats_by_name[item["Name"]] = {
                             "rx_errors": int(item.get("ReceivedPacketErrors") or 0),
-                            "tx_errors": int(item.get("SentPacketErrors") or 0),
+                            "tx_errors": int(item.get("OutboundPacketErrors") or 0),
                             "rx_discarded": int(item.get("ReceivedDiscardedPackets") or 0),
-                            "tx_discarded": int(item.get("SentDiscardedPackets") or 0),
+                            "tx_discarded": int(item.get("OutboundDiscardedPackets") or 0),
                         }
             except Exception:
                 pass                       # 无该 cmdlet / 解析失败 → 静默跳过, 不影响主功能
@@ -11656,8 +11656,8 @@ def _nic_err_snapshot():
     try:
         _code, out, _e = run_ps(
             "Get-NetAdapterStatistics | Select-Object Name, "
-            "ReceivedPacketErrors, SentPacketErrors, "
-            "ReceivedDiscardedPackets, SentDiscardedPackets | ConvertTo-Json",
+            "ReceivedPacketErrors, OutboundPacketErrors, "
+            "ReceivedDiscardedPackets, OutboundDiscardedPackets | ConvertTo-Json",
             timeout=15)
         if not (out and out.strip()):
             return None, None
@@ -11669,9 +11669,9 @@ def _nic_err_snapshot():
             if not isinstance(item, dict):
                 continue
             errs += (int(item.get("ReceivedPacketErrors") or 0)
-                     + int(item.get("SentPacketErrors") or 0))
+                     + int(item.get("OutboundPacketErrors") or 0))
             disc += (int(item.get("ReceivedDiscardedPackets") or 0)
-                     + int(item.get("SentDiscardedPackets") or 0))
+                     + int(item.get("OutboundDiscardedPackets") or 0))
         return errs, disc
     except Exception:
         return None, None

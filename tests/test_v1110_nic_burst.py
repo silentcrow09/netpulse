@@ -15,6 +15,7 @@ Set-NetAdapterAdvancedProperty 强制百兆的 (管理员) 命令)。
       无症状不出链路层结论
   N5  CSV 行去重回归: tcp_retrans 采样行不随 probe 大循环重复 (v1.11.0 修正)
 """
+import inspect
 import os
 import sys
 import unittest
@@ -64,13 +65,40 @@ class TestNicErrSnapshot(unittest.TestCase):
     """N1: Get-NetAdapterStatistics 聚合."""
 
     def test_aggregates_all_adapters(self):
-        out = ('[{"Name":"以太网","ReceivedPacketErrors":3,"SentPacketErrors":4,'
-               '"ReceivedDiscardedPackets":1,"SentDiscardedPackets":0},'
-               '{"Name":"WLAN","ReceivedPacketErrors":10,"SentPacketErrors":0,'
-               '"ReceivedDiscardedPackets":0,"SentDiscardedPackets":2}]')
+        # 属性名必须是真实存在的 Outbound* (2026-11-30 修): Get-NetAdapterStatistics
+        # 没有 SentPacketErrors / SentDiscardedPackets, Select-Object 选了不存在的
+        # 属性名不报错、取值为空 → 发送侧计数恒为 0, 暴增永远判不出来。
+        out = ('[{"Name":"以太网","ReceivedPacketErrors":3,"OutboundPacketErrors":4,'
+               '"ReceivedDiscardedPackets":1,"OutboundDiscardedPackets":0},'
+               '{"Name":"WLAN","ReceivedPacketErrors":10,"OutboundPacketErrors":0,'
+               '"ReceivedDiscardedPackets":0,"OutboundDiscardedPackets":2}]')
         with mock.patch.object(N, "run_ps", return_value=(0, out, "")):
             errs, disc = N._nic_err_snapshot()
         self.assertEqual((errs, disc), (17, 3))
+
+    def test_uses_real_property_names(self):
+        """属性名闸: 命令里不得出现 Get-NetAdapterStatistics 上不存在的属性。"""
+        with mock.patch.object(N, "run_ps", return_value=(0, "[]", "")) as ps:
+            N._nic_err_snapshot()
+        script = ps.call_args.args[0]
+        for prop in ("ReceivedPacketErrors", "OutboundPacketErrors",
+                     "ReceivedDiscardedPackets", "OutboundDiscardedPackets"):
+            self.assertIn(prop, script)
+        for bogus in ("SentPacketErrors", "SentDiscardedPackets"):
+            self.assertNotIn(bogus, script)
+
+    def test_linkspeed_uses_real_property_names(self):
+        """linkspeed 模块的网卡统计同样不能用不存在的属性名。"""
+        src = inspect.getsource(N.LinkspeedTester.detect) \
+            if hasattr(N, "LinkspeedTester") else ""
+        if not src:
+            src = inspect.getsource(N)
+        # 取 linkspeed 那段 (含 Get-NetAdapterStatistics 的 Select-Object)
+        idx = src.find("Get-NetAdapterStatistics | Select-Object Name")
+        self.assertGreater(idx, 0, "linkspeed 应仍读取网卡统计")
+        seg = src[idx:idx + 400]
+        self.assertIn("OutboundPacketErrors", seg)
+        self.assertNotIn("SentPacketErrors", seg)
 
     def test_failure_returns_none(self):
         with mock.patch.object(N, "run_ps", return_value=(1, "", "err")):
