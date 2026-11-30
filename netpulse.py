@@ -6009,11 +6009,17 @@ class LoopDetector:
         # 旧版分三次 ping (count=10 取 TTL 未用 + ping -n 1 取 TTL + count=15 丢包),
         # 浪费 3-5 秒且 wait_ms=1500 会误判丢包。现合并为一次 count=15, wait_ms=3000,
         # 从同一结果提取 TTL / 丢包 / 抖动。
+        # v1.26.6 (D-17): 记下本轮到底拿到了哪些证据 —— ARP 表读到了吗?
+        # 网关 ping 有 TTL / 丢包数据吗? 一条都没有时不能报「未发现环路」。
+        gw_evidence = False
         if gateway:
             if callback:
                 callback("TTL 与丢包模式分析...")
             ping_result = ping_host(gateway, count=15, timeout=30, wait_ms=3000)
             ttl = ping_result.get("ttl")
+            # ping 完全没通 (100% 丢包且无 TTL) 时不算证据
+            if ttl is not None or ping_result["loss_pct"] < 100:
+                gw_evidence = True
             # 正常内网网关 TTL 通常为 64 (Linux) 或 128 (Windows)
             # 如果 TTL 远低于预期，可能存在环路
             if ttl is not None:
@@ -6059,7 +6065,32 @@ class LoopDetector:
                     })
 
         loop_detected = any(i["severity"] == "critical" for i in issues)
+
+        # v1.26.6 (D-17): 两条证据都没拿到 → 不是「未发现环路」, 是「没测到」。
+        arp_evidence = (code == 0 and bool(arp_entries))
+        evidence = []
+        if arp_evidence:
+            evidence.append("ARP 表")
+        if gw_evidence:
+            evidence.append("网关 TTL/丢包")
+        if not evidence:
+            issues.append({
+                "type": "no_evidence",
+                "severity": "warning",
+                "message": "未取得环路检测证据 (ARP 表与网关 TTL/丢包均未取到)",
+                "detail": ("本轮既未读到 ARP 表, 也未拿到网关 ping 数据, "
+                           "不能据此判断有无环路; 请检查 arp / ping 命令是否可用、"
+                           "网关是否可达后复测"),
+            })
         warning_count = sum(1 for i in issues if i["severity"] == "warning")
+        if not evidence:
+            summary = "环路检测: 未取得检测数据 (无法判断有无环路)"
+        elif loop_detected:
+            summary = "环路检测: 发现疑似环路!"
+        elif warning_count:
+            summary = f"环路检测: {warning_count} 个警告 (依据: {'、'.join(evidence)})"
+        else:
+            summary = f"环路检测: 未发现环路 (依据: {'、'.join(evidence)})"
 
         self.results = {
             "gateway": gateway,
@@ -6068,8 +6099,9 @@ class LoopDetector:
             "issues": issues,
             "loop_detected": loop_detected,
             "warning_count": warning_count,
+            "evidence": evidence,
             "timestamp": datetime.now().isoformat(),
-            "summary": f"环路检测: {'发现疑似环路!' if loop_detected else f'{warning_count} 个警告' if warning_count else '未发现环路'}",
+            "summary": summary,
         }
         if callback:
             callback(self.results["summary"])
@@ -9517,6 +9549,11 @@ class TCPConnectionAnalyzer:
         by_state = Counter(c["state"] for c in connections)
         by_pid = Counter(c["pid"] for c in connections)
 
+        # v1.26.6 (D-9): netstat 采集失败 / 输出无法解析时, 不能按「0 个连接,
+        # 状态正常」上报 —— 那是把「没测到」写成「正常」, 会把装维引向
+        # 「连接耗尽」以外的方向, 同时把真正的问题排除掉。
+        collect_failed = (code != 0) or not connections
+
         # 获取 TOP 进程
         top_processes = []
         for pid, count in by_pid.most_common(10):
@@ -9525,22 +9562,32 @@ class TCPConnectionAnalyzer:
 
         # 检查异常
         warnings = []
-        if total > TCP_LIMIT_CRITICAL:
-            warnings.append(f"TCP 连接数 {total} 超过临界值 {TCP_LIMIT_CRITICAL}，可能导致丢包/延迟")
-        elif total > TCP_LIMIT_WARN:
-            warnings.append(f"TCP 连接数 {total} 超过警告值 {TCP_LIMIT_WARN}")
+        issues = []
+        if collect_failed:
+            issues.append({
+                "type": "collect_failed", "severity": "warning",
+                "message": ("未取到 TCP 连接数据 (netstat 执行失败或输出无法解析)"
+                            if code != 0 else "未取到 TCP 连接数据 (netstat 输出中无 TCP 记录)"),
+                "detail": ("本轮未取得连接清单, 不能据此判断连接数是否正常; "
+                           "请以管理员身份重试, 或检查 TCP/IPv4 组件是否正常"),
+            })
+        else:
+            if total > TCP_LIMIT_CRITICAL:
+                warnings.append(f"TCP 连接数 {total} 超过临界值 {TCP_LIMIT_CRITICAL}，可能导致丢包/延迟")
+            elif total > TCP_LIMIT_WARN:
+                warnings.append(f"TCP 连接数 {total} 超过警告值 {TCP_LIMIT_WARN}")
 
-        time_wait = by_state.get("TIME_WAIT", 0)
-        if time_wait > total * 0.5 and total > 100:
-            warnings.append(f"TIME_WAIT 连接 {time_wait} 占比过高 ({time_wait/total*100:.0f}%)，可能导致端口耗尽")
+            time_wait = by_state.get("TIME_WAIT", 0)
+            if time_wait > total * 0.5 and total > 100:
+                warnings.append(f"TIME_WAIT 连接 {time_wait} 占比过高 ({time_wait/total*100:.0f}%)，可能导致端口耗尽")
 
-        close_wait = by_state.get("CLOSE_WAIT", 0)
-        if close_wait > 50:
-            warnings.append(f"CLOSE_WAIT 连接 {close_wait} 个，可能存在应用程序未正确关闭连接")
+            close_wait = by_state.get("CLOSE_WAIT", 0)
+            if close_wait > 50:
+                warnings.append(f"CLOSE_WAIT 连接 {close_wait} 个，可能存在应用程序未正确关闭连接")
 
-        established = by_state.get("ESTABLISHED", 0)
-        if established > 1000:
-            warnings.append(f"ESTABLISHED 连接 {established} 个，连接数偏高")
+            established = by_state.get("ESTABLISHED", 0)
+            if established > 1000:
+                warnings.append(f"ESTABLISHED 连接 {established} 个，连接数偏高")
 
         # 检查系统端口范围限制
         code, port_range_out, _ = run_cmd("netsh int ipv4 show dynamicport tcp")
@@ -9560,7 +9607,9 @@ class TCPConnectionAnalyzer:
             port_range = f"{start_port}-{start_port + num_ports - 1} ({num_ports} 个)"
 
         assessment = "正常"
-        if warnings:
+        if collect_failed:
+            assessment = "未取到 TCP 连接数据"
+        elif warnings:
             assessment = "异常" if total > TCP_LIMIT_CRITICAL else "需关注"
 
         self.results = {
@@ -9568,11 +9617,15 @@ class TCPConnectionAnalyzer:
             "by_state": dict(by_state),
             "top_processes": top_processes,
             "warnings": warnings,
+            "issues": issues,
+            "collect_failed": collect_failed,
             "port_range": port_range,
             "assessment": assessment,
             "timestamp": datetime.now().isoformat(),
-            "summary": f"TCP 连接总数: {total}, 状态: {assessment}" +
-                       (f" ({len(warnings)} 个警告)" if warnings else ""),
+            "summary": (f"TCP 连接检测: 未取到 netstat 数据 (命令失败或输出无法解析)"
+                        if collect_failed else
+                        f"TCP 连接总数: {total}, 状态: {assessment}" +
+                        (f" ({len(warnings)} 个警告)" if warnings else "")),
         }
         if callback:
             callback(self.results["summary"])
@@ -10049,6 +10102,11 @@ class DNSTester:  # @deprecated v1.2.0 (B8): 已迁移到 probe_dns_v2 (SECTION 
                        if s.get("dns_server") in cur_set and s.get("ok")]
         cur_best = (min(cur_servers, key=lambda s: s.get("avg_ms", 9999))
                     if cur_servers else None)
+        # v1.26.6 (C-07): 「慢」的阈值取自 THRESHOLDS —— 原先这里硬编码 100ms、
+        # 指标卡用 50/200、表里的 50/200 无人读取, 三套并存; 现统一读表,
+        # 徽章与指标卡的判定一致。
+        th_dns_warn = THRESHOLDS["dns"]["avg_time_ms"]["warn"]
+        th_dns_err = THRESHOLDS["dns"]["avg_time_ms"]["err"]
         cur_slow = [s for s in cur_servers
                     if cur_best and s.get("avg_ms", 0) >= max(
                         float(th_dns_warn), cur_best.get("avg_ms", 0) * 2)]
@@ -10059,11 +10117,6 @@ class DNSTester:  # @deprecated v1.2.0 (B8): 已迁移到 probe_dns_v2 (SECTION 
 
         # 判定只看当前 DNS: 成功率与平均响应
         assessment = "正常"
-        # v1.26.6 (C-07): 「慢」的阈值取自 THRESHOLDS —— 原先这里硬编码 100ms、
-        # 指标卡用 50/200、表里的 50/200 无人读取, 三套并存; 现统一读表,
-        # 徽章与指标卡的判定一致。
-        th_dns_warn = THRESHOLDS["dns"]["avg_time_ms"]["warn"]
-        th_dns_err = THRESHOLDS["dns"]["avg_time_ms"]["err"]
         # v1.26.6 (C-04): 系统 DNS 为空 (没取到) 时不得判「正常」——
         # 原先 cur_total==0 时 assessment 仍是「正常」, 徽章绿着, 装维据此
         # 把 DNS 这条排查线排除掉。
@@ -10308,14 +10361,29 @@ class MTUDetector:
         iface_mtu = (eg_item or {}).get("mtu") if eg_item else None
         iface_name = (eg_item or {}).get("interface", "") if eg_item else ""
         if not iface_mtu:
-            clean = _clean_local_mtus(local_mtus)
-            if clean:
-                iface_mtu = max(lm["mtu"] for lm in clean)
-                iface_name = next((lm.get("interface", "") or "" for lm in clean
-                                   if lm["mtu"] == iface_mtu), "")
+            # v1.26.6 (C-02): 取不到默认路由出口接口时**不猜** —— 原先回退取
+            # 「全部已连接接口 MTU 的最大值」, 那可能是 9000 的 jumbo 隧道, 而
+            # 真正承载流量的以太网是 1500: 装维执行 netsh 成功, 改的却是另一块
+            # 网卡, 故障没修好还可能弄坏别的隧道。宁可不给命令。
+            iface_mtu = None
+            iface_name = ""
         for r in results:
             if r.get("error"):
-                issues.append(f"到 {r['target']} 的 MTU 测量失败: {r['error']}")
+                # v1.26.6 (C-01): 测量失败**不是分片风险** —— 原先这是裸字符串
+                # issue, 报告层给它套上「路径 MTU 小于标准 1500, 大包会被拆分」
+                # 的影响文案与「改 MTU 配置」的建议, 于是装维去改 MTU
+                # (ICMP 被过滤时改 MTU 无效, 还可能把本来正常的链路改坏)。
+                issues.append({
+                    "type": "mtu_measure_failed",
+                    "severity": "warning",
+                    "message": f"到 {r['target']} 的 MTU 测量失败: {r['error']}",
+                    "detail": ("本次未能测得路径 MTU, 不能据此判断是否存在分片风险; "
+                               "常见原因是 ICMP 被防火墙/网关过滤"),
+                    "target": r["target"],
+                    "action": ("① 先 ping 通该目标再复测 "
+                               "② 若目标可达但仍测不到, 检查中间设备是否过滤 ICMP "
+                               "(先别改 MTU —— 测量失败不等于 MTU 有问题)"),
+                })
                 continue
             path_mtu = r.get("path_mtu") or 0
             diff = _MTU_STANDARD - path_mtu
@@ -10358,13 +10426,25 @@ class MTUDetector:
         _n_real = sum(1 for i in issues
                       if isinstance(i, str)
                       or (isinstance(i, dict) and i.get("severity") != "info"))
+        # v1.26.6 (C-01): 测量失败与「存在分片风险」是两件事 —— 测不到 MTU
+        # 不等于有分片风险。分开措辞, 别让装维照着去改 MTU。
+        _n_measure_fail = sum(1 for i in issues
+                               if isinstance(i, dict)
+                               and i.get("type") == "mtu_measure_failed")
+        _n_frags = _n_real - _n_measure_fail
+        if _n_frags > 0:
+            _mtu_head = "存在分片风险"
+        elif _n_measure_fail > 0:
+            _mtu_head = "未能测得路径 MTU"
+        else:
+            _mtu_head = "正常"
         self.results = {
             "path_mtus": results,
             "local_mtus": local_mtus,
             "egress_interface": iface_name,
             "issues": issues,
             "timestamp": datetime.now().isoformat(),
-            "summary": f"MTU 检测: {'存在分片风险' if _n_real else '正常'}" +
+            "summary": f"MTU 检测: {_mtu_head}" +
                        (f" ({_n_real} 个问题)" if _n_real else ""),
         }
         if callback:
@@ -11563,6 +11643,7 @@ class PortProbeTester:
             return self.results
         # 先把所有 spec 解析成 (host, port) 列表, 不实际探测
         expanded = []  # [(spec, host, port), ...]
+        invalid_specs = []   # 格式无法解析的 spec (与「超总时长被跳过」分开记)
         # 记开始时间, 用于 max_total_time 兜底
         self._start_time = time.monotonic()
         for spec in self.targets:
@@ -11573,6 +11654,7 @@ class PortProbeTester:
             parsed = _parse_target(spec)
             if not parsed:
                 skipped.append(spec)
+                invalid_specs.append(spec)
                 continue
             for h, p in parsed:
                 expanded.append((spec, h, p))
@@ -11669,7 +11751,21 @@ class PortProbeTester:
         total = len(targets)
         open_n = sum(1 for t in targets if t["status"] == "开放")
         if total == 0:
-            assessment = "未提供有效目标"
+            # v1.26.6 (D-13): 给了目标却一个都没探测成, 是「没测」不是「全关闭」。
+            # 原先 issues 为空 + 「0/0 开放」= 绿灯, 装维会以为目标服务全关。
+            if invalid_specs:
+                msg = (f"{len(invalid_specs)} 个目标格式无法解析, 本轮未发出任何探测请求")
+                detail = ("目标格式应为 host:port (例: 192.168.1.1:80); 无法解析: "
+                          + ", ".join(invalid_specs[:10])
+                          + ("…" if len(invalid_specs) > 10 else ""))
+            else:
+                msg = "本轮未发出任何探测请求 (目标全部因超时被跳过)"
+                detail = ("如需探测全部目标, 加 --port-timeout 300 (秒) 重试。")
+            issues.append({"type": "port_no_valid_target",
+                           "severity": "warning",
+                           "message": msg,
+                           "detail": detail})
+            assessment = "未提供有效目标 (本轮未执行探测)"
         elif open_n == total:
             assessment = "全部端口开放"
         else:
@@ -11683,7 +11779,8 @@ class PortProbeTester:
             "issues": issues,
             "assessment": assessment,
             "timestamp": datetime.now().isoformat(),
-            "summary": f"端口探测({proto_lbl}): {open_n}/{total} 开放",
+            "summary": (f"端口探测({proto_lbl}): 未执行探测 (0 个有效目标)" if total == 0
+                        else f"端口探测({proto_lbl}): {open_n}/{total} 开放"),
         }
         if skipped:
             self.results["skipped"] = skipped
@@ -11992,9 +12089,10 @@ def _tcp_stats_snapshot():
         if out:
             parsed = TCPStatsTester._parse_netstat_s(out)
             if parsed:
-                # 用 netstat 结果补齐/覆盖
+                # 用 netstat 结果补齐/覆盖。零值也要写入 —— 键缺失会被下游
+                # 读成「没取到」, 0 才是「测得 0」。
                 for k, v in parsed.items():
-                    if v:
+                    if v or k not in stats:
                         stats[k] = v
 
     # 当前连接数修正: Get-NetTCPStatistics 在多数 Windows 上不存在该 cmdlet
@@ -12093,29 +12191,72 @@ class TCPStatsTester:
         retrans = stats.get("retransmitted", 0)
         retrans_rate = round(retrans / sent * 100, 2) if sent else 0.0
         stats["retrans_rate_pct"] = retrans_rate
+        # v1.26.6 (D1): 采集失败与「重传率 0%」是两件事 —— 两条采集路径
+        # (Get-NetTCPStatistics / netstat -s) 全失败时, 原先得到
+        # retrans_rate=0.0 → 判定「TCP 传输质量正常」+ 徽章绿, 装维据此
+        # 把「链路丢包/重传劣化」整条排查线排除掉。
+        collected = bool(sent) or bool(stats.get("segments_received"))
 
         # 评估
         issues = []
-        if retrans_rate > 5:
-            issues.append(
-                f"TCP 重传率 {retrans_rate}% 偏高, 可能存在网络拥塞或链路质量问题")
+        # v1.26.6 (D4): 重传率阈值取自 THRESHOLDS, 探针与报告层同一处 ——
+        # 原先探针用 >5 / >1, 报告层用 >=5 / >=1, 边界值上两层结论相反。
+        th_ts = THRESHOLDS["tcpstats"]["retrans_rate_pct"]
+        if not collected:
+            assessment = "未取到 TCP 传输统计"
+            issues.append({
+                "type": "no_tcp_stats",
+                "severity": "warning",
+                "message": "未取到 TCP 传输统计 (两条采集路径均失败)",
+                "detail": ("本次未获得任何 TCP 统计样本, 无法评估重传率与传输质量; "
+                           "常见原因是 netstat 不可用或权限不足"),
+            })
+        elif retrans_rate >= th_ts["err"]:
+            issues.append({
+                "type": "retrans_high",
+                "severity": "warning",
+                "message": f"TCP 重传率 {retrans_rate}% 偏高, 可能存在网络拥塞或链路质量问题",
+                "detail": "",
+            })
             assessment = "TCP 传输质量异常"
-        elif retrans_rate > 1:
-            issues.append(f"TCP 重传率 {retrans_rate}% 略高, 建议关注")
+        elif retrans_rate >= th_ts["warn"]:
+            issues.append({
+                "type": "retrans_elevated",
+                "severity": "warning",
+                "message": f"TCP 重传率 {retrans_rate}% 略高, 建议关注",
+                "detail": "",
+            })
             assessment = "TCP 传输质量一般"
         else:
             assessment = "TCP 传输质量正常"
-        if stats.get("error_segments", 0) > 0:
-            issues.append(f"TCP 错误段 {stats['error_segments']} 个")
         if stats.get("conn_failures", 0) > 0:
-            issues.append(f"TCP 失败连接 {stats['conn_failures']} 次")
+            issues.append({
+                "type": "conn_failures",
+                "severity": "warning",
+                "message": f"TCP 失败连接 {stats['conn_failures']} 次",
+                "detail": ("连接建立失败会直接表现为网页打不开/应用超时; 注意这是"
+                           "自开机累计值, 不代表当前正在发生"),
+            })
+        # v1.26.6 (D3): IP 层的接收头部错误不再冒充「TCP 错误段」——
+        # TCP 层没有「错误段」这个计数器, 混用会让装维把 IP 层异常当成
+        # TCP/防火墙问题去查。降为信息级单列。
+        if stats.get("ip_header_errors", 0) > 0:
+            issues.append({
+                "type": "ip_header_errors",
+                "severity": "info",
+                "message": f"IP 层接收头部错误 {stats['ip_header_errors']} 个",
+                "detail": ("这是 IP 层计数 (非 TCP 层), 多为链路层误码或中间设备"
+                           "改写报文所致; 需要时结合网卡错误计数一起看"),
+            })
 
         self.results = {
             **stats,
+            "collected": collected,
             "issues": issues,
             "assessment": assessment,
             "timestamp": datetime.now().isoformat(),
-            "summary": f"TCP 重传率 {retrans_rate}% (重传 {retrans}/发送 {sent})",
+            "summary": (f"TCP 重传率 {retrans_rate}% (重传 {retrans}/发送 {sent})"
+                        if collected else "TCP 传输统计未取到"),
         }
         if callback:
             callback(self.results["summary"])
@@ -12123,21 +12264,52 @@ class TCPStatsTester:
 
     @staticmethod
     def _parse_netstat_s(out):
-        """从 netstat -s 输出解析 TCP 统计 (中英文兼容)。"""
+        """从 netstat -s 输出解析 TCP 统计 (中英文兼容)。
+
+        v1.26.6 (D3): 原先的正则在整个输出里搜索 —— "Errors" 会命中 **IPv4 段**的
+        "Packets Received Errors" (IP 层计数), "Failures" 会命中 IPv4 段的
+        "Reassembly Failures"。于是「TCP 错误段 / TCP 失败连接」这两个指标装的
+        是 IP 层数据: 装维照着去查防火墙/杀软 (方向错), 而 TCP 段真正的
+        "Connections Failed" 被忽略 (恒为 0)。现按段切分: TCP 计数只在
+        "TCP Statistics for IPv4" 段里取, IP 层计数单列且不冒充 TCP 指标。
+        """
         stats = {k: 0 for k in
                  ("segments_sent", "segments_received", "retransmitted",
                   "error_segments", "conn_failures")}
+        # 只在 TCP 统计段内取 TCP 计数。
+        # 段头: 英文 "TCP Statistics for IPv4" / 中文 "TCP 统计信息";
+        # 段尾: 下一个统计段标题 (TCP IPv6 / UDP / IP / ICMP …)。
+        _SEC_END = (r"(?:^|\n)[ \t]*(?:TCP Statistics for IPv6|TCP IPv6 统计信息|"
+                    r"UDP Statistics|UDP 统计信息|ICMP Statistics|ICMP 统计信息|"
+                    r"IP Statistics|IP 统计信息|IPv6 Statistics|IPv6 统计信息|"
+                    r"IPv4 Statistics|IPv4 统计信息)")
+        m_sec = re.search(r"(?:TCP Statistics for IPv4|TCP 统计信息)"
+                          r"(.*?)(?=" + _SEC_END + r"|\Z)", out, re.S)
+        if m_sec:
+            tcp_sec = m_sec.group(1)
+        else:
+            # 找不到 TCP 段 (老版本/裁剪过的输出) → 退回全文, 但只匹配
+            # TCP 专有标签, 避免命中 IP 层的 "Errors" / "Reassembly Failures"
+            tcp_sec = out
         patterns = {
             "segments_sent": r"(Segments Sent|发送的分段)\D+(\d+)",
             "segments_received": r"(Segments Received|接收的分段)\D+(\d+)",
             "retransmitted": r"(Segments Retransmitted|重新传输的分段)\D+(\d+)",
-            "error_segments": r"(Errors|错误的分段)\D+(\d+)",
-            "conn_failures": r"(Connections Failed|Failures|失败)\D+(\d+)",
+            # TCP 段自有标签: 英文 "Segments Received with Errors" / 中文「错误的分段」
+            "error_segments": (r"(Segments Received with Errors|"
+                               r"Segments Received Errors|错误的分段)\D+(\d+)"),
+            # TCP 段自有标签: 英文 "Failed Connection Attempts" / 中文「失败」
+            "conn_failures": (r"(Failed Connection Attempts|Connections Failed|"
+                              r"Failed Connections|失败)\D+(\d+)"),
         }
         for key, pat in patterns.items():
-            m = re.search(pat, out)
+            m = re.search(pat, tcp_sec)
             if m:
                 stats[key] = int(m.group(2))
+        # IP 层的接收头部错误单列 —— 它不是 TCP 指标, 不得混进 TCP 结论
+        m_ip = re.search(r"(Received Header Errors|接收标头错误)\D+(\d+)", out)
+        if m_ip:
+            stats["ip_header_errors"] = int(m_ip.group(2))
         return stats if any(stats.values()) else {}
 
 
@@ -12237,7 +12409,10 @@ class ProxyDetector:
             if str(a.get("status", "")).lower() not in ("up", ""):
                 continue
             name, desc = a.get("name", ""), a.get("description", "")
-            if _is_vpn_interface(name) or _is_vpn_interface(desc):
+            # v1.26.6 (C-13): 用权威的 Get-NetAdapter.Virtual 属性 —— 原先只按
+            # 关键字表判, 实机 3 块虚拟网卡只认出 2 块 (漏了 VirtualBox
+            # Host-Only), 装维按「2 块」去退客户端可能退错那块。
+            if a.get("virtual") or _is_virtual_iface(name) or _is_virtual_iface(desc):
                 vpns.append({"name": name, "description": desc,
                              "status": a.get("status", "")})
         return vpns
@@ -12276,15 +12451,22 @@ class ProxyDetector:
             ip, hosts = parts[0], [h.lower().rstrip(".") for h in parts[1:]]
             out["total_entries"] += 1
             for h in hosts:
-                if h not in self.KNOWN_DOMAINS:
-                    continue
+                known = h in self.KNOWN_DOMAINS
                 try:
                     addr = ipaddress.ip_address(ip)
                     bad = addr.is_private or addr.is_loopback
                 except ValueError:
                     bad = True                # 不是合法 IP 的映射更可疑
                 entry = {"domain": h, "ip": ip}
-                (out["hijacked"] if bad else out["suspicious"]).append(entry)
+                # v1.26.6 (C-12): KNOWN_DOMAINS 只用来区分「已知软件映射」与
+                # 「名单外域名」, 不能用来**跳过**检查 —— 原先名单外的域名直接
+                # continue, 于是劫持任意业务域名 (api.xxx.com / mail.163.com)
+                # 都查不出来, 卡片照旧报绿色「干净」, 装维据此把真正的根因排除。
+                if bad:
+                    out["hijacked"].append(entry)
+                elif not known:
+                    # 名单外的公网映射: 多半是用户自建, 但值得看一眼
+                    out["suspicious"].append(entry)
         return out
 
     # ── 代理可用性探测: TCP 可达 + 经代理转发 + 直连对照 ──
@@ -12325,6 +12507,11 @@ class ProxyDetector:
             res["direct_status"] = None
             res["direct_error"] = str(e)[:80]
         res["direct_ok"] = res.get("direct_status") in (200, 301, 302, 303, 307, 308)
+        # v1.26.6 (C-14): 补一个 443 端口的可达性对照 —— 原先只打 80 端口,
+        # 企业网/校园网封 80 时会被判成「上游链路问题」, 装维照着去查 ISP,
+        # 而实际只是 80 被封、443 正常。
+        res["direct_443_ok"] = _tcping_ms(f"{self.PROBE_HOST}:443",
+                                          timeout=3.0) is not None
         return res
 
     def _probe_pac(self, url):
@@ -12377,7 +12564,10 @@ class ProxyDetector:
             elif probe["via_proxy_ok"]:
                 verdict = "only_proxy"       # 只能经代理上网
             else:
-                verdict = "both_fail"        # 双败 = 上游链路问题, 非代理本身
+                # v1.26.6 (C-14): 双败不等于「上游链路问题」—— 443 通而 80 不通
+                # 说明只是 80 端口被封 (企业网/校园网常见), 出网本身是好的。
+                verdict = ("both_fail_443_ok" if probe.get("direct_443_ok")
+                           else "both_fail")
         elif pac_url:
             verdict = "pac"
         else:
@@ -12404,7 +12594,16 @@ class ProxyDetector:
             assessment = "代理与直连均失败"
             issues.append({"type": "upstream_down", "severity": "warning",
                            "message": "经代理与直连均失败",
-                           "detail": "上游链路问题, 非代理本身"})
+                           "detail": "本次探测目标的 80 端口不通 (443 也不通); "
+                                     "可能是出网受限或目标站点不可达, 需结合网关/"
+                                     "外网检测交叉判断"})
+        elif verdict == "both_fail_443_ok":
+            # v1.26.6 (C-14): 443 通 = 出网正常, 只是 80 端口不通
+            assessment = "80 端口不通 (443 正常)"
+            issues.append({"type": "port80_blocked", "severity": "warning",
+                           "message": "探测目标的 80 端口不通, 但 443 正常",
+                           "detail": "出网本身正常, 疑似 80 端口被封 (企业网/校园网"
+                                     "常见); 部分只用 HTTP 的服务会不可用"})
         elif verdict in ("ok_both", "pac"):
             assessment = "代理可用" if verdict == "ok_both" else "PAC 自动配置模式"
         else:
@@ -12451,8 +12650,12 @@ class ProxyDetector:
             summary = f"系统代理开启但无法转发请求 ({endpoint}) — 疑似断网根因"
         elif verdict == "only_proxy":
             summary = "仅能经代理上网 (直连失败), 关闭代理会断网"
+        elif verdict == "both_fail_443_ok":
+            # v1.26.6 (C-14): 443 通 = 出网正常, 只是 80 端口不通
+            summary = "经代理与直连的 80 端口均不通, 但 443 正常 — 出网正常, 80 端口疑似被封"
         else:
-            summary = "经代理与直连均失败 — 上游链路问题, 非代理本身"
+            summary = ("经代理与直连均失败 — 目标端口不通; 是否出网故障需结合"
+                       "网关/外网检测判断")
 
         self.results = {
             "method": "winreg + netsh + 环境变量 + hosts + 转发探测",
@@ -12573,6 +12776,11 @@ class NATTypeTester:
             candidates = list(self.CANDIDATE_SERVERS)
 
         records, alive = [], []            # alive: [(addr, mapped, changed)]
+        # v1.26.6 C-16: 区分「STUN 服务器域名解析失败」与「UDP 出网受阻」。
+        # 两者都表现为"没拿到映射地址", 但前者是 DNS 问题, 后者才是 UDP 被拦;
+        # 不区分就会把 STUN 自身故障写成 UDP 受阻, 装维去改路由器 UDP 出口。
+        dns_fail_count = 0                  # 域名解析失败的服务器数
+        queried = 0                        # 实际发出过 Binding Request 的服务器数
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.settimeout(self.TIMEOUT_S)
         try:
@@ -12594,6 +12802,7 @@ class NATTypeTester:
                     addr = socket.getaddrinfo(host, port, socket.AF_INET,
                                               socket.SOCK_DGRAM)[0][4]
                 except Exception as e:
+                    dns_fail_count += 1
                     records.append({"server": label, "ok": False, "mapped_addr": "",
                                     "rtt_ms": None,
                                     "error": f"解析失败: {str(e)[:40]}",
@@ -12606,6 +12815,7 @@ class NATTypeTester:
                     continue
                 if callback:
                     callback(f"查询 STUN {label} ...")
+                queried += 1
                 mapped, changed, rtt, err = self._query(s, addr)
                 records.append({
                     "server": label, "ok": mapped is not None,
@@ -12615,9 +12825,12 @@ class NATTypeTester:
                 if mapped:
                     alive.append((addr, mapped, changed))
 
-            udp_blocked = len(alive) == 0
+            # v1.26.6 C-16: 只有「至少发出过一次 Binding 且全部无响应」才算 UDP 受阻证据。
+            # 服务器域名解析失败 (DNS 问题) 不再被算成 UDP 出网受阻。
+            udp_blocked = (queried >= 1 and len(alive) == 0)
+            stun_dns_failed = (dns_fail_count >= len(candidates) and len(candidates) > 0)
             mapped_ip = mapped_port = None
-            nat_behavior, cone_type = "未知(UDP受阻)", "—"
+            nat_behavior, cone_type = "未判定", "—"
             if len(alive) >= 2:
                 m1, m2 = alive[0][1], alive[1][1]
                 mapped_ip, mapped_port = m1
@@ -12630,7 +12843,7 @@ class NATTypeTester:
                     nat_behavior = "对称型"
             elif len(alive) == 1:
                 mapped_ip, mapped_port = alive[0][1]
-                nat_behavior = "未知(单服务器)"
+                nat_behavior = "未判定(单服务器)"
         finally:
             s.close()
         pub_t.join(6)
@@ -12638,17 +12851,28 @@ class NATTypeTester:
         ip_match = None if (not mapped_ip or not public_ip) else (mapped_ip == public_ip)
 
         issues = []
-        if udp_blocked:
-            assessment = "UDP 出网异常"
-            # 只测过 1 台时无法区分 "UDP 受阻" 和 "该服务器恰好不可用", 措辞留余地
+        if stun_dns_failed:
+            # STUN 服务器域名解析不出来 —— 是 DNS 解析链路的问题, 不是 UDP 被拦
+            assessment = "无法判定 NAT 类型 (STUN 服务器域名解析失败)"
+            issues.append({"type": "stun_dns_fail", "severity": "warning",
+                           "message": (f"{dns_fail_count} 台 STUN 服务器域名均解析失败 — "
+                                       "未发出任何 STUN 查询, 无法判定 NAT 类型与 UDP 出网"),
+                           "detail": ("本条不表示 UDP 受阻; 请先运行 dns 模块确认域名解析是否正常, "
+                                      "或换用可解析的 STUN 服务器 (--nattype-server)")})
+        elif udp_blocked:
+            # 发出过 Binding 但一台都没回 —— UDP 出网疑似受阻, 但仍排除 STUN 服务不可用
+            assessment = "UDP 出网疑似受阻"
             if len(candidates) == 1:
                 msg = (f"指定的 STUN 服务器 ({candidates[0][0]}) 无响应 — "
-                       "UDP 出网受阻或仅该服务器不可用")
+                       "UDP 出网疑似受阻, 也可能仅该服务器不可用")
             else:
-                msg = (f"{len(candidates)} 台 STUN 服务器均无响应 — UDP 出网疑似受阻")
-            issues.append({"type": "udp_blocked", "severity": "critical",
+                msg = (f"{queried} 台 STUN 服务器均无响应 — UDP 出网疑似受阻 "
+                       "(也可能是 STUN 服务本身不可用)")
+            issues.append({"type": "udp_blocked", "severity": "warning",
                            "message": msg,
-                           "detail": "UDP 无法出网是游戏联机/语音通话不通的常见根因 (防火墙/路由器 UDP 过滤)"})
+                           "detail": ("UDP 无法出网是游戏联机/语音通话不通的常见根因 "
+                                      "(防火墙/路由器 UDP 过滤); 若同网段其它设备可正常通信, "
+                                      "则更可能是 STUN 服务不可用")})
         elif nat_behavior == "对称型":
             assessment = "NAT 为对称型"
             issues.append({"type": "symmetric", "severity": "warning",
@@ -12660,23 +12884,26 @@ class NATTypeTester:
             issues.append({"type": "eim", "severity": "info",
                            "message": "NAT 为锥形 (EIM) — 对 P2P 友好", "detail": ""})
         else:
-            assessment = "无法判定 NAT 类型"
-            issues.append({"type": "single_server", "severity": "info",
+            assessment = "无法判定 NAT 类型 (仅一台 STUN 服务器可达)"
+            issues.append({"type": "single_server", "severity": "warning",
                            "message": "仅一台 STUN 服务器可达, 无法判定锥形/对称 (需两台不同服务器对比)",
-                           "detail": ""})
+                           "detail": "本轮未取得足以判定 NAT 类型的对照数据, 不能据此认为 NAT 无问题"})
         if ip_match is False:
             issues.append({"type": "egress_mismatch", "severity": "warning",
                            "message": f"UDP 映射 IP ({mapped_ip}) 与 HTTP 出口 ({public_ip}) 不一致",
                            "detail": "多出口链路或 UDP 走了代理/加速器"})
 
-        if udp_blocked:
+        if stun_dns_failed:
+            summary = (f"STUN 服务器域名解析失败 ({dns_fail_count} 台) — "
+                       "未判定 NAT 类型, 也未判定 UDP 出网")
+        elif udp_blocked:
             summary = (f"指定的 STUN 服务器无响应 ({candidates[0][0]})"
                        if len(candidates) == 1
-                       else f"UDP 出网受阻: {len(candidates)} 台 STUN 服务器均无响应")
+                       else f"UDP 出网疑似受阻: {queried} 台 STUN 服务器均无响应")
         elif nat_behavior in ("EIM(锥形)", "对称型"):
             tail = f", UDP 出口 {mapped_ip} ≠ HTTP 出口 {public_ip}" if ip_match is False else ""
             summary = f"NAT 类型: {nat_behavior} — 映射 {mapped_ip}:{mapped_port}{tail}"
-        elif nat_behavior == "未知(单服务器)":
+        elif nat_behavior == "未判定(单服务器)":
             summary = f"无法判定锥形/对称 (仅一台服务器可达) — 映射 {mapped_ip}:{mapped_port}"
         else:
             summary = "NAT 类型检测未完成"
@@ -12687,6 +12914,9 @@ class NATTypeTester:
             "nat_behavior": nat_behavior,
             "cone_type": cone_type,
             "udp_blocked": udp_blocked,
+            "stun_dns_failed": stun_dns_failed,
+            "stun_queried": queried,
+            "stun_dns_failed_count": dns_fail_count,
             "mapped_ip": mapped_ip,
             "mapped_port": mapped_port,
             "mapped_addr": f"{mapped_ip}:{mapped_port}" if mapped_ip else "",
@@ -12858,6 +13088,10 @@ class WebPageTester:
                       "cert_not_after", "status_code"):
                 if seg.get(k) is not None and record.get(k) is None:
                     record[k] = seg[k]
+            # v1.26.6 (D-22): record["status_code"] 存的是**首跳**状态码
+            # (重定向链上第一个 301), 判 4xx/5xx 要看最后一跳, 单独记一份。
+            if seg.get("status_code") is not None:
+                record["final_status"] = seg["status_code"]
             if seg.get("fail_stage"):
                 record["fail_stage"] = seg["fail_stage"]
                 record["error"] = seg.get("error", "")
@@ -12904,7 +13138,18 @@ class WebPageTester:
                 records.append(rec)
         records.sort(key=lambda r: targets.index(r["url"]) if r.get("url") in targets else 99)
 
-        ok_records = [r for r in records if not r.get("fail_stage")]
+        # v1.26.6 (D-22): 4xx/5xx 不算「正常」—— 站点回了错误页, 照样是访问失败。
+        # 原先只按 fail_stage 判成功, 三个目标全 404 也报「3/3 正常」。
+        bad_status = []
+        for r in records:
+            code = r.get("final_status")
+            if isinstance(code, int) and code >= 400:
+                r["http_status_error"] = True
+                r["http_status_class"] = ("客户端错误" if code < 500 else "服务端错误")
+                bad_status.append((r.get("url", ""), code))
+
+        ok_records = [r for r in records
+                      if not r.get("fail_stage") and not r.get("http_status_error")]
         ok_count = len(ok_records)
 
         def _avg(key):
@@ -12924,7 +13169,9 @@ class WebPageTester:
         issues = []
         total = len(records)
         if total and ok_count == 0:
-            assessment = "网页访问异常"
+            # 全都拿到 HTTP 响应但状态码是 4xx/5xx → 是站点返回错误页, 不是连不上
+            assessment = ("网页返回错误状态码" if bad_status and not fail_stages
+                          else "网页访问异常")
         elif ok_count < total:
             assessment = "网页访问一般"
         elif avg["ttfb_ms"] is not None and avg["ttfb_ms"] >= self.TTFB_ERR_MS:
@@ -12964,7 +13211,17 @@ class WebPageTester:
         for r in records:
             url, stage = r.get("url", ""), r.get("fail_stage")
             err = r.get("error", "")
-            if stage == "dns":
+            if r.get("http_status_error"):
+                code = r.get("final_status")
+                issues.append({
+                    "type": "http_status_error",
+                    "severity": "critical" if ok_count == 0 else "warning",
+                    "message": (f"HTTP 状态码异常 ({url}): {code} "
+                                f"{r.get('http_status_class', '')}"),
+                    "detail": ("目标可达但返回了错误状态码, 不能算「访问正常」; "
+                               "核对目标站点/业务是否正常, 或改用该业务的实际入口"),
+                })
+            elif stage == "dns":
                 issues.append({"type": "dns_fail", "severity":
                                "critical" if ok_count == 0 else "warning",
                                "message": f"DNS 解析失败 ({url}): {err}", "detail": ""})
@@ -12995,12 +13252,38 @@ class WebPageTester:
                                    "message": f"证书即将到期 ({url}, 剩 {d} 天)", "detail": ""})
 
         slow = f", 平均首字节 {avg['ttfb_ms']:.0f}ms" if avg["ttfb_ms"] is not None else ""
+        # v1.26.6 (D-21): 结论句必须与徽章一致 —— 徽章是警告/异常时,
+        # 结论句不能还写「N/N 正常」(实测: TLS 握手慢 534ms, 徽章橙色,
+        # 结论句却写「3/3 正常」, 装维一眼就跳过唯一那条发现项)。
+        # 结论句按发现项分类拼装, 与 issues 同源。
+        _SLOW_TYPES = {"web_slow", "ttfb_slow", "dns_slow", "tcp_slow", "tls_slow",
+                       "cert_soon"}
+        _FAIL_TYPES = {"dns_fail", "tcp_fail", "tls_fail", "tls_cert_fail",
+                       "http_fail", "http_status_error", "cert_expire"}
+        n_slow_issue = sum(1 for i in issues if i.get("type") in _SLOW_TYPES)
+        n_fail_issue = sum(1 for i in issues if i.get("type") in _FAIL_TYPES)
+        _parts = []
+        if n_fail_issue:
+            _parts.append(f"{n_fail_issue} 个目标异常")
+        if n_slow_issue:
+            _parts.append(f"{n_slow_issue} 项指标偏慢")
+        # 只有慢项时写「可达」而不是「正常」—— 目标都连上了, 但某一段慢,
+        # 说「正常」会与徽章(警告)打架 (D-21)。
+        if n_fail_issue or not n_slow_issue:
+            _reach = f"{ok_count}/{total} 正常"
+        else:
+            _reach = f"{ok_count}/{total} 可达"
+        summary = f"网页体检: {_reach}{slow}"
+        if _parts:
+            summary += " — " + "、".join(_parts)
+
         self.results = {
             "method": "http.client + ssl 分段计时",
             "targets": records,
             "redirect_chain": chains,
             "ok_count": ok_count,
             "total_count": total,
+            "bad_status_count": len(bad_status),
             "avg_dns_ms": avg["dns_ms"],
             "avg_tcp_ms": avg["tcp_ms"],
             "avg_tls_ms": avg["tls_ms"],
@@ -13010,7 +13293,7 @@ class WebPageTester:
             "issues": issues,
             "assessment": assessment,
             "timestamp": datetime.now().isoformat(),
-            "summary": f"网页体检: {ok_count}/{total} 正常{slow}",
+            "summary": summary,
         }
         if callback:
             callback(self.results["summary"])
@@ -16950,12 +17233,18 @@ def _cli_print_result(res, verbose=False, as_json=False, key=None):
     # 3. 问题列表 (最重要的可操作信息)
     issues = res.get("issues")
     if isinstance(issues, list) and issues:
+        # v1.26.6 (C-18): 终端里原来直接印探针的英文 severity ("[info]" /
+        # "[critical]"), 且 info 也用黄色 —— 黄色在终端里会被读成「警告」,
+        # 把「设计行为, 无害」的信息项误当成问题。改中文 + info 用灰色。
+        _SEV_CN = {"critical": "异常", "warning": "警告", "info": "信息"}
         for it in issues:
             if isinstance(it, dict):
                 sev = it.get("severity", "")
+                sev_cn = _SEV_CN.get(sev, sev or "信息")
                 msg = it.get("message") or it.get("desc") or str(it)
-                scode = C_RED if sev == "critical" else C_YELLOW
-                print(_c(f"  ! [{sev}] {msg}", scode))
+                scode = (C_RED if sev == "critical"
+                         else C_YELLOW if sev == "warning" else C_GRAY)
+                print(_c(f"  ! [{sev_cn}] {msg}", scode))
             else:
                 print(_c(f"  ! {it}", C_YELLOW))
     # 4. 其余原始字段: 仅 --verbose 打印 (装维人员不需要, 细节进报告)
@@ -19063,6 +19352,11 @@ def _verdict_loop(res):
     n_warn = res.get("warning_count", 0)
     if res.get("loop_detected"):
         return "发现疑似网络环路!"
+    # v1.26.6 (D-17): 没取到证据时不能说「未发现环路」——
+    # 绿灯会被读成「环路已排除」, 装维就不再查网线回插/交换机自环。
+    ev = res.get("evidence")
+    if ev is not None and not ev:
+        return "未取得检测数据 — 无法判断有无环路"
     return f"未发现环路 ({n_warn} 个警告)" if n_warn else "未发现网络环路"
 
 
@@ -19072,10 +19366,19 @@ def _metrics_loop(res):
     out = []
     if res.get("loop_detected"):
         out.append(("环路状态", "发现疑似环路", "err"))
+    elif res.get("evidence") is not None and not res.get("evidence"):
+        out.append(("环路状态", "未取得检测数据", "warn"))
     return out
 
 
 def _issues_loop(res):
+    actions = {
+        "no_evidence": "检查 arp / ping 命令是否可用、网关是否可达, 然后复测本模块",
+        "arp_duplicate_mac": "联系网络管理员排查物理连接 (网线回插/交换机自环)",
+        "gateway_mac_shared": "确认该 MAC 是否为网关多接口或代理 ARP, 属常见配置",
+        "low_ttl": "联系网络管理员排查物理连接 (网线回插/交换机自环)",
+        "intermittent_loss": "联系网络管理员排查物理连接; 若为 WiFi 链路先排除无线干扰",
+    }
     out = []
     for issue in res.get("issues", []):
         if isinstance(issue, dict):
@@ -19084,7 +19387,8 @@ def _issues_loop(res):
                 "severity": "异常" if sev == "critical" else "警告" if sev == "warning" else "信息",
                 "text": issue.get("message", ""),
                 "impact": issue.get("detail", ""),
-                "action": "联系网络管理员排查物理连接"
+                "action": issue.get("action") or actions.get(issue.get("type", ""),
+                                                             "联系网络管理员排查物理连接")
             })
     return out
 
@@ -19164,8 +19468,17 @@ def _verdict_tcp(res):
 def _metrics_tcp(res):
     out = []
     total = res.get("total", 0)
+    if res.get("collect_failed"):
+        # v1.26.6 (D-9): 没测到就别显示 0 —— 显示「—」并标黄,
+        # 免得被读成「连接数 0 个, 一切正常」。
+        out.append(("当前连接", "—", "warn"))
+        out.append(("采集", "netstat 未取到数据", "warn"))
+        return out
+    # v1.26.6 (D-8): 卡片阈值原先硬编码 500/800, 与模块阈值 5000/10000
+    # 差 10 倍 —— 徽章绿 + 指标红的割裂。统一取模块常量 (唯一来源)。
     out.append(("当前连接", f"{total} 个",
-                "err" if total > 800 else "warn" if total > 500 else "ok"))
+                "err" if total > TCP_LIMIT_CRITICAL
+                else "warn" if total > TCP_LIMIT_WARN else "ok"))
     by_state = res.get("by_state", {})
     for st, label in (("ESTABLISHED", "已建立"), ("TIME_WAIT", "等待关闭")):
         if st in by_state:
@@ -19175,6 +19488,23 @@ def _metrics_tcp(res):
 
 def _issues_tcp(res):
     out = []
+    # v1.26.6 (D-9): 探针产出的 issues 优先 (结构化), 旧结果再走 warnings 文本
+    actions = {
+        "collect_failed": ("以管理员身份重试; 检查 TCP/IPv4 组件与 netstat 是否可用"),
+    }
+    for i in (res.get("issues") or []):
+        if not isinstance(i, dict):
+            continue
+        sev = i.get("severity", "warning")
+        out.append({
+            "severity": ("异常" if sev == "critical"
+                         else "警告" if sev == "warning" else "信息"),
+            "text": i.get("message", ""),
+            "impact": i.get("detail", ""),
+            "action": i.get("action") or actions.get(i.get("type", ""), "查看技术细节"),
+        })
+    if out:
+        return out
     for w in res.get("warnings", []):
         if isinstance(w, str):
             sev = "异常" if "临界" in w else "警告"
@@ -19209,11 +19539,22 @@ def _metrics_port(res):
         # 探测未执行 (例如限流拦住, 提示用户原因)
         if res.get("expanded_count"):
             out.append(("原始目标数", f"{res['expanded_count']} (被限流拦住)"))
+        # v1.26.6 (D-13): 一个包都没发出去时要说清楚, 不能只留一个「协议 TCP」
+        # 让人以为探测跑过了、结果是 0 个开放。
+        if any(isinstance(i, dict) and i.get("type") == "port_no_valid_target"
+               for i in (res.get("issues") or [])):
+            out.append(("探测", "未执行 (0 个有效目标)", "warn"))
         out.append(("协议", res.get("proto", "?")))
     return out
 
 
 def _issues_port(res):
+    actions = {
+        "port_no_targets": "用 --port-target host:port 指定目标 (可多次或逗号分隔)",
+        "port_no_valid_target": "核对目标格式是否为 host:port (例: 192.168.1.1:80)",
+        "too_many_targets": "减少目标数, 或确认无误后加 --port-force 强制执行",
+        "port_total_timeout": "加 --port-timeout 300 (秒) 重试, 或分批探测",
+    }
     out = []
     for issue in res.get("issues", []):
         if isinstance(issue, dict):
@@ -19222,7 +19563,8 @@ def _issues_port(res):
                 "severity": "异常" if sev == "critical" else "警告",
                 "text": issue.get("message", ""),
                 "impact": issue.get("detail", ""),
-                "action": "检查目标主机/防火墙配置"
+                "action": issue.get("action") or actions.get(issue.get("type", ""),
+                                                             "检查目标主机/防火墙配置")
             })
     return out
 
@@ -19333,8 +19675,15 @@ def _verdict_mtu(res):
     n_real = sum(1 for i in issues
                  if isinstance(i, str)
                  or (isinstance(i, dict) and i.get("severity") != "info"))
-    if n_real:
-        return f"MTU 检测: {n_real} 个问题"
+    # v1.26.6 (C-01): 测不到 MTU 与「有分片风险」分开说
+    n_measure_fail = sum(1 for i in issues
+                          if isinstance(i, dict)
+                          and i.get("type") == "mtu_measure_failed")
+    n_frags = n_real - n_measure_fail
+    if n_frags:
+        return f"MTU 检测: {n_frags} 个问题"
+    if n_measure_fail:
+        return f"MTU 检测: 未能测得路径 MTU ({n_measure_fail} 个目标)"
     return "MTU 路径正常"
 
 
@@ -19419,8 +19768,11 @@ def _issues_mtu(res):
             # v1.20.0: 结构化问题 (探测侧已带实测值与目标) → 渲染可执行命令
             sev = issue.get("severity") or "警告"
             is_info = (sev == "info")
+            # v1.26.6 (C-01): 测量失败不是分片风险, 不得套用「路径 MTU 小于
+            # 标准」的影响文案, 也不得给改 MTU 的命令。
+            is_measure_fail = issue.get("type") == "mtu_measure_failed"
             action = issue.get("action") or ""
-            if not is_info and not action:
+            if not is_info and not action and not is_measure_fail:
                 action = _mtu_fix_actions(issue.get("target"),
                                           issue.get("path_mtu"),
                                           issue.get("iface"))
@@ -19428,7 +19780,8 @@ def _issues_mtu(res):
                 "severity": "信息" if is_info else "警告",
                 "text": issue.get("message") or "",
                 "impact": (issue.get("detail")
-                           or "路径 MTU 小于标准 1500, 大包会被拆分, 降低传输效率"),
+                           or ("" if is_measure_fail else
+                               "路径 MTU 小于标准 1500, 大包会被拆分, 降低传输效率")),
                 "action": action,
             })
     return out
@@ -19617,11 +19970,23 @@ def _verdict_tcpstats(res):
 def _metrics_tcpstats(res):
     cur = res.get("current_connections")
     cur_str = "—" if cur is None else f"{cur}"
+    # v1.26.6 (D1/D4): 阈值取自 THRESHOLDS; 采集失败时不显示「重传率 0%」
+    th_ts = THRESHOLDS["tcpstats"]["retrans_rate_pct"]
+    rate = res.get("retrans_rate_pct", 0)
+    collected = res.get("collected")
+    if collected is False:
+        out = [
+            ("重传率", "—", "err",
+             "本次未取到 TCP 统计样本, 无法评估重传率 (不是 0%)"),
+            ("当前连接", cur_str, "ok",
+             "本机当前的 TCP 连接总数 (实时快照, 与 TCP 连接模块采样时刻略有差异属正常)"),
+        ]
+        return out
     out = [
-        ("重传率", f"{res.get('retrans_rate_pct', 0)}%",
-         "err" if res.get("retrans_rate_pct", 0) >= 5 else
-         "warn" if res.get("retrans_rate_pct", 0) >= 1 else "ok",
-         "丢包后重发的比例; 大于 1% 链路质量偏差, 大于 5% 明显影响网速"),
+        ("重传率", f"{rate}%",
+         "err" if rate >= th_ts["err"] else
+         "warn" if rate >= th_ts["warn"] else "ok",
+         _tcpstats_retrans_hint()),
         ("当前连接", cur_str, "ok",
          "本机当前的 TCP 连接总数 (实时快照, 与 TCP 连接模块采样时刻略有差异属正常)"),
     ]
@@ -19629,11 +19994,40 @@ def _metrics_tcpstats(res):
 
 
 def _issues_tcpstats(res):
+    """TCP 传输质量发现项 —— 消费探针产出的 issues (v1.26.6 / D2、D4)。
+
+    原先报告层只看重传率, 完全不读探针的 issues —— 探针报出「TCP 失败连接
+    12 次」这类发现项, 徽章升了警告, 卡片里却一条原因都没有, 待办清单也是
+    空的 (D27: 扣了分却告诉装维没东西要办)。
+    """
     out = []
+    actions = {
+        "no_tcp_stats": ("检查 netstat 是否可用 (Windows 需启用 TCP/IPv4 组件); "
+                          "以管理员身份重试"),
+        "retrans_high": "检查网络设备负载、网线质量, 排除 WiFi 干扰",
+        "retrans_elevated": "检查网络设备负载、网线质量, 排除 WiFi 干扰",
+        "conn_failures": ("排查目标端口是否可达 (防火墙/安全软件拦截); "
+                          "这是自开机累计值, 需结合发生时间判断"),
+        "ip_header_errors": "结合网卡错误计数一起看: 多为链路层误码或中间设备改写报文",
+    }
+    probe_issues = [i for i in (res.get("issues") or []) if isinstance(i, dict)]
+    if probe_issues:
+        for i in probe_issues:
+            sev = i.get("severity", "warning")
+            out.append({
+                "severity": ("异常" if sev == "critical"
+                             else "警告" if sev == "warning" else "信息"),
+                "text": i.get("message", ""),
+                "impact": i.get("detail", ""),
+                "action": i.get("action") or actions.get(i.get("type", ""), ""),
+            })
+        return out
+    # 兼容旧结果 (无 issues 字段)
     rate = res.get("retrans_rate_pct", 0)
-    if rate >= 1:
+    th_ts = THRESHOLDS["tcpstats"]["retrans_rate_pct"]
+    if rate >= th_ts["warn"]:
         out.append({
-            "severity": "警告" if rate < 5 else "异常",
+            "severity": "警告" if rate < th_ts["err"] else "异常",
             "text": f"TCP 重传率 {rate}% 偏高",
             "impact": "网络存在拥塞或链路质量问题, 影响下载/视频流畅度",
             "action": "检查网络设备负载、网线质量, 排除 WiFi 干扰"
@@ -19647,6 +20041,11 @@ def _verdict_proxy(res):
     s = res.get("summary", "代理检测")
     # 状态码行话转人话: "经代理 200 / 直连 200" → "经代理正常 / 直连正常"
     s = s.replace("经代理 200", "经代理正常").replace("直连 200", "直连正常")
+    # v1.26.6 (C-15): 301/302 (重定向) 也是**通** —— 原先只替换 "200",
+    # 于是「经代理 301 / 直连 301」原样进客户结论, 装维会把它读成错误码。
+    for code in ("301", "302", "307", "308"):
+        s = s.replace(f"经代理 {code}", "经代理正常(重定向)")
+        s = s.replace(f"直连 {code}", "直连正常(重定向)")
     return s
 
 
@@ -19664,7 +20063,9 @@ def _metrics_proxy(res):
     verdict = res.get("verdict")
     avail = {"unreachable": ("不可达", "err"), "no_forward": ("拒绝转发", "err"),
              "ok_both": ("可用", "ok"), "only_proxy": ("可用(唯一通道)", "warn"),
-             "both_fail": ("不可用", "warn"), "pac": ("PAC 模式", "warn"),
+             "both_fail": ("不可用", "warn"),
+             "both_fail_443_ok": ("80 不通(443 通)", "warn"),
+             "pac": ("PAC 模式", "warn"),
              "none": ("未配置", "ok")}.get(verdict, ("—", "ok"))
     if probe:
         direct = ("通" if probe.get("direct_ok") else "不通") if "direct_status" in probe else "未测"
@@ -19709,6 +20110,12 @@ def _issues_proxy(res):
             action = "确认非本人/合规软件所需后删除对应行"
         elif issue.get("type") == "hosts_bulk":
             action = "检查是哪个工具写入 (常见: 加速器/去广告/破解补丁), 按需清理"
+        elif issue.get("type") == "port80_blocked":
+            action = ("出网正常, 无需改链路; 若业务只用 HTTP 端口, 需联系网络管理员"
+                      "放行 80 或改用 443")
+        elif issue.get("type") == "upstream_down":
+            action = ("先看网关检测与外网检测: 网关正常则查本机防火墙/安全软件; "
+                      "不要直接判成运营商侧故障")
         out.append({"severity": sev, "text": issue.get("message", ""),
                     "impact": issue.get("detail", ""), "action": action})
     return out
@@ -19951,10 +20358,13 @@ def _verdict_nattype(res):
 def _metrics_nattype(res):
     beh = res.get("nat_behavior", "—")
     blocked = bool(res.get("udp_blocked"))
+    dns_failed = bool(res.get("stun_dns_failed"))
     ipm = res.get("ip_match")
-    if blocked:
-        beh_lvl = "err"
-    elif beh == "对称型":
+    # v1.26.6 C-17: 判不出 NAT 类型时不许涂绿 —— 「未判定」是黄色,
+    # 绿色会被读成「NAT 没问题」, 直接把这一条排查方向划掉。
+    if blocked or dns_failed or beh == "对称型":
+        beh_lvl = "warn"
+    elif str(beh).startswith("未判定") or beh == "—":
         beh_lvl = "warn"
     else:
         beh_lvl = "ok"
@@ -19964,9 +20374,15 @@ def _metrics_nattype(res):
         match_val, match_lvl = "一致", "ok"
     else:
         match_val, match_lvl = "—", "ok"
+    if dns_failed:
+        udp_val, udp_lvl = "未判定", "warn"
+    elif blocked:
+        udp_val, udp_lvl = "疑似受阻", "warn"
+    else:
+        udp_val, udp_lvl = "正常", "ok"
     out = [
         ("映射行为", beh, beh_lvl),
-        ("UDP 出网", "受阻" if blocked else "正常", "err" if blocked else "ok"),
+        ("UDP 出网", udp_val, udp_lvl),
         ("出口一致性", match_val, match_lvl),
         ("本机内网IP", res.get("local_lan_ip") or "—", "ok"),
     ]
@@ -19983,7 +20399,12 @@ def _issues_nattype(res):
             continue
         sev = {"critical": "异常", "warning": "警告"}.get(issue.get("severity"), "信息")
         action = {
-            "udp_blocked": "检查路由器 UDP 出站限制与本机防火墙; 对比 dns 模块 (TCP 53) 是否正常",
+            "udp_blocked": ("检查路由器 UDP 出站限制与本机防火墙; 对比 dns 模块 (TCP 53) 是否正常; "
+                            "若同网段其它设备能正常通信, 更可能是 STUN 服务不可用"),
+            "stun_dns_fail": ("先运行 dns 模块确认域名解析是否正常; "
+                              "或用 --nattype-server 指定可解析的 STUN 服务器复测"),
+            "single_server": ("本轮未取得两台服务器的对照数据, 无法判定 NAT 是否受限; "
+                              "可用 --nattype-server 指定两台可解析的 STUN 服务器复测"),
             "symmetric": "对称型下 P2P 直连难属预期; 游戏/语音改用中继模式或联系运营商",
             "egress_mismatch": "结合多出口 (egress) 与代理检测 (proxy) 判断哪个出口在分流量",
         }.get(issue.get("type"), "查看技术细节")
@@ -20002,11 +20423,12 @@ def _metrics_web(res):
     ok, total = res.get("ok_count", 0), res.get("total_count", 0)
     ttfb, dns, tls = res.get("avg_ttfb_ms"), res.get("avg_dns_ms"), res.get("avg_tls_ms")
     cert = res.get("min_cert_days")
+    bad_status = res.get("bad_status_count") or 0
 
     def lvl(v, warn, err):
         return ("err" if v >= err else "warn" if v >= warn else "ok") if v is not None else "ok"
 
-    return [
+    out = [
         ("目标可达", f"{ok}/{total}", "err" if ok == 0 else "warn" if ok < total else "ok"),
         ("平均首字节", f"{ttfb} ms" if ttfb is not None else "—", lvl(ttfb, 500, 2000)),
         ("平均 DNS", f"{dns} ms" if dns is not None else "—", lvl(dns, 200, 10**9)),
@@ -20015,6 +20437,10 @@ def _metrics_web(res):
          "err" if cert is not None and cert < 7 else
          "warn" if cert is not None and cert < 30 else "ok"),
     ]
+    # v1.26.6 (D-22): 返回错误状态码的目标单列一行, 别被「目标可达 2/3」盖住
+    if bad_status:
+        out.insert(1, ("错误状态码", f"{bad_status} 个", "err"))
+    return out
 
 
 def _issues_web(res):
@@ -20025,6 +20451,7 @@ def _issues_web(res):
         "tls_cert_fail": "核对系统时间; 检查是否存在 HTTPS 中间盒/企业解密",
         "tls_fail": "检查中间盒拦截或 TLS 版本兼容性",
         "http_fail": "结合外网检测 (external) 判断链路, 或目标站点本身故障",
+        "http_status_error": "核对目标站点/业务入口是否正常; 属站点侧返回错误, 不是本机链路问题",
         "ttfb_slow": "DNS/TCP/TLS 均正常时为服务端或链路慢, 结合测速与 route 判断",
         "web_slow": "结合测速 (带宽) 与 route (绕路) 判断慢因, 对比 external 延迟/丢包",
         "dns_slow": "运行 dns 模块对比各 DNS 响应耗时, 必要时更换系统 DNS",
@@ -20277,6 +20704,18 @@ MODULE_EXPLAINS = {
 
 # 指标术语解释: {模块: {指标名: 通俗解释}}。present 层按 (key, label) 注入,
 # 模块自带 hint (如 ARP) 优先, 都没有才回落"超过阈值"。
+def _tcpstats_retrans_hint():
+    """重传率提示语 —— 阈值取自 THRESHOLDS (唯一来源)。
+
+    v1.26.6 (D4): 原先这句话在两处各写死一遍 ("大于 1%…大于 5%"), 而判定
+    实际用 `>=`; 改成 `>=` 语义后两处文案会互相矛盾。现只留这一处,
+    指标卡内联 hint 与 METRIC_HINTS 共用。
+    """
+    th = THRESHOLDS["tcpstats"]["retrans_rate_pct"]
+    return ("丢包后重发的比例; 超过 %.0f%% 链路质量偏差, 超过 %.0f%% 明显影响网速"
+            % (th["warn"], th["err"]))
+
+
 METRIC_HINTS = {
     "gateway": {
         "平均延迟": "本机到网关的往返时间, 反映内网段质量",
@@ -20329,7 +20768,7 @@ METRIC_HINTS = {
         "VPN/虚拟网卡": "ZeroTier/加速器等虚拟网卡; 存在时各模块测的是隧道链路而非物理宽带",
     },
     "tcpstats": {
-        "重传率": "丢包后重发的比例; 大于 1% 链路质量偏差, 大于 5% 明显影响网速",
+        "重传率": _tcpstats_retrans_hint(),
         "当前连接": "本机当前的 TCP 连接总数",
     },
     "iperf3": {

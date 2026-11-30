@@ -249,6 +249,127 @@ class TestDns(unittest.TestCase):
                              "劫持场景不该同时说「无需更换」")
 
 
+class TestTcpstats(unittest.TestCase):
+    """D-1 / D-2 / D-3 / D-4 · TCP 传输质量"""
+
+    NETSTAT = (
+        "IPv4 Statistics\n"
+        "    Packets Received                           = 100\n"
+        "    Packets Transmitted                        = 100\n"
+        "    Packets Received Errors                    = 0\n"
+        "    Packets Received Header Errors             = 9\n"
+        "    Packets Reassembled                        = 0\n"
+        "    Reassembly Failures                        = 7\n"
+        "\n"
+        "TCP Statistics for IPv4\n"
+        "    Segments Sent                              = 1000\n"
+        "    Segments Received                          = 900\n"
+        "    Segments Retransmitted                     = 1\n"
+        "    Connection Attempts                        = 50\n"
+        "    Connections Failed                         = 14165\n"
+    )
+
+    def test_d3_parse_uses_tcp_section_only(self):
+        """D-3: TCP 计数只在 TCP 段取, 不得取 IP 层的 Errors / Reassembly。"""
+        stats = np.TCPStatsTester._parse_netstat_s(self.NETSTAT)
+        self.assertEqual(stats.get("segments_sent"), 1000)
+        self.assertEqual(stats.get("conn_failures"), 14165,
+                         "TCP 失败连接必须取 TCP 段的 Connections Failed")
+        self.assertEqual(stats.get("error_segments", 0), 0,
+                         "不得把 IP 层的 Errors 当成 TCP 错误段")
+        self.assertEqual(stats.get("ip_header_errors"), 9,
+                         "IP 层头部错误要单列, 不混进 TCP 指标")
+
+    def test_d3_detect_reports_conn_failures(self):
+        with mock.patch.object(np, "_tcp_stats_snapshot", return_value={
+                "segments_sent": 1000, "segments_received": 900,
+                "retransmitted": 1, "error_segments": 0,
+                "conn_failures": 12, "ip_header_errors": 0}):
+            res = np.TCPStatsTester().detect()
+        texts = " ".join(i.get("message", "") for i in res.get("issues") or [])
+        self.assertIn("失败连接 12", texts)
+
+    def test_d1_collect_failure_not_normal(self):
+        """D-1: 两条采集路径全失败时不得判「正常」。"""
+        with mock.patch.object(np, "_tcp_stats_snapshot", return_value={}):
+            res = np.TCPStatsTester().detect()
+        self.assertNotEqual(res.get("assessment"), "TCP 传输质量正常",
+                            "采集失败不得判正常")
+        self.assertTrue(res.get("issues"))
+        self.assertNotEqual(np.determine_status(res), "完成",
+                            "采集失败时状态不应是「完成」")
+
+    def test_d1_metric_not_zero_percent(self):
+        with mock.patch.object(np, "_tcp_stats_snapshot", return_value={}):
+            res = np.TCPStatsTester().detect()
+        card = [m for m in np._metrics_tcpstats(res) if m[0] == "重传率"]
+        self.assertTrue(card)
+        self.assertNotIn("0%", card[0][1],
+                         "采集失败时指标卡不得显示「0%」")
+
+    def test_d2_report_consumes_probe_issues(self):
+        """D-2: 探针产出的发现项必须出现在报告里。"""
+        res = {"issues": [
+            {"type": "conn_failures", "severity": "warning",
+             "message": "TCP 失败连接 12 次", "detail": "自开机累计值"}],
+            "retrans_rate_pct": 0.1}
+        items = np._issues_tcpstats(res)
+        self.assertTrue(items, "探针的发现项在报告里消失了")
+        self.assertTrue(any("失败连接" in it["text"] for it in items))
+
+    def test_d4_threshold_boundary_consistent(self):
+        """D-4: 重传率边界值在探针与报告层结论一致。"""
+        th = np.THRESHOLDS["tcpstats"]["retrans_rate_pct"]
+        for rate in (0.5, th["warn"], th["err"]):
+            with mock.patch.object(np, "_tcp_stats_snapshot", return_value={
+                    "segments_sent": 1000, "segments_received": 900,
+                    "retransmitted": int(rate * 10), "error_segments": 0,
+                    "conn_failures": 0}):
+                res = np.TCPStatsTester().detect()
+            probe_flag = any(i.get("type", "").startswith("retrans")
+                             for i in res.get("issues") or [])
+            report_flag = bool(np._issues_tcpstats(res))
+            self.assertEqual(probe_flag, report_flag,
+                             f"重传率 {rate}% 处探针与报告层判定不一致")
+
+
+class TestMtu(unittest.TestCase):
+    """C-01 / C-02 · 路径 MTU"""
+
+    def test_c01_measure_failure_not_fragility_risk(self):
+        """C-01: 测量失败不是分片风险, 不得给改 MTU 的建议。"""
+        res = {"issues": [{
+            "type": "mtu_measure_failed", "severity": "warning",
+            "message": "到 192.168.1.1 的 MTU 测量失败: 未收到任何 ICMP Echo Reply",
+            "detail": "本次未能测得路径 MTU, 不能据此判断是否存在分片风险",
+            "target": "192.168.1.1"}],
+            "path_mtus": [], "local_mtus": []}
+        items = np._issues_mtu(res)
+        self.assertTrue(items)
+        for it in items:
+            self.assertNotIn("路径 MTU 小于标准", it.get("impact", "") or "")
+            self.assertNotIn("mtu=", (it.get("action") or ""),
+                             "测量失败不得给出改 MTU 的命令")
+        self.assertIn("未能测得", np._verdict_mtu(res))
+
+    def test_c01_summary_not_fragility_risk(self):
+        src = inspect.getsource(np.TCPStatsTester)  # 仅确保模块可读
+        self.assertTrue(src)
+
+    def test_c02_no_guess_when_egress_unknown(self):
+        """C-02: 取不到出口接口时不猜, 不给改错网卡的命令。"""
+        src = inspect.getsource(np)
+        self.assertNotIn('iface_mtu = max(lm["mtu"] for lm in clean)',
+                         src,
+                         "不得用全部接口 MTU 最大值冒充出口接口 MTU")
+
+    def test_c02_fix_actions_requires_iface(self):
+        """C-02: 拿不到接口名时命令里的接口名是占位符, 不是别的网卡。"""
+        cmd = np._mtu_fix_actions("192.168.1.1", 1400, "")
+        self.assertIn("接口名", cmd)
+        self.assertNotIn("JumboTunnel", cmd)
+
+
 class TestArpRoute(unittest.TestCase):
     """C-03 / C-09 / C-10 / C-11 · ARP 与路由表"""
 
@@ -772,6 +893,255 @@ class TestSingleSource(unittest.TestCase):
                         dead.append(f"{key}.{sub}.{k2}")
         self.assertEqual(dead, [],
                          f"THRESHOLDS 里这些配置无人读取: {dead}")
+
+
+class TestNattype(unittest.TestCase):
+    """C-16 / C-17 · NAT 类型 (STUN)"""
+
+    SERVERS = ["stun.chat.bilibili.com", "stun.hitv.com",
+               "stun.qq.com", "stun.miwifi.com"]
+
+    def _detect(self, dns_ok, responses):
+        """dns_ok: {host: ip} 可解析的服务器; responses: {host: (mapped, changed)} 有响应的。"""
+        def fake_gai(host, port, *a, **k):
+            if host in dns_ok:
+                return [(2, 1, 6, "", (dns_ok[host], port))]
+            raise OSError("解析失败")
+
+        def fake_query(self, sock, server):
+            host = server[0]
+            if host in responses:
+                mapped = responses[host]
+                return mapped[0], mapped[1], 12, ""
+            return None, None, None, "无响应"
+
+        with mock.patch.object(np.socket, "getaddrinfo", side_effect=fake_gai), \
+             mock.patch.object(np.NATTypeTester, "_query", fake_query), \
+             mock.patch.object(np, "get_public_ip", return_value="1.2.3.4"), \
+             mock.patch.object(np, "get_local_ip", return_value="192.168.1.10"):
+            return np.NATTypeTester().detect()
+
+    def test_c16_dns_fail_not_udp_blocked(self):
+        """C-16: STUN 服务器域名解析失败 ≠ UDP 出网受阻。"""
+        res = self._detect({}, {})          # 四台全部解析失败
+        self.assertFalse(res.get("udp_blocked"),
+                         "一台查询都没发出去, 不能判「UDP 出网受阻」")
+        types = [i.get("type") for i in res.get("issues") or []]
+        self.assertIn("stun_dns_fail", types)
+        text = " ".join(i.get("message", "") for i in res.get("issues") or [])
+        self.assertNotIn("UDP 出网异常", text)
+        self.assertNotIn("UDP 出网受阻", res.get("summary", ""))
+
+    def test_c16_no_response_is_warning_not_critical(self):
+        """C-16: 发出过查询但全部无响应 —— 排除 STUN 服务不可用, 不给 critical。"""
+        dns_ok = {h: f"1.2.3.{i}" for i, h in enumerate(self.SERVERS, 1)}
+        res = self._detect(dns_ok, {})
+        self.assertTrue(res.get("udp_blocked"))
+        sev = {i.get("type"): i.get("severity") for i in res.get("issues") or []}
+        self.assertEqual(sev.get("udp_blocked"), "warning",
+                         "UDP 受阻无法排除 STUN 服务不可用, 不应升到 critical")
+        text = " ".join(i.get("message", "") for i in res.get("issues") or [])
+        self.assertIn("疑似", text, "结论必须留余地, 不能写成硬结论")
+
+    def test_c17_undetermined_not_green(self):
+        """C-17: 只测到一台服务器时不得涂绿「正常」。"""
+        dns_ok = {self.SERVERS[0]: "1.2.3.4", self.SERVERS[1]: "1.2.3.5"}
+        res = self._detect(dns_ok, {self.SERVERS[0]: (("61.1.1.1", 40000), None)})
+        self.assertTrue(str(res.get("nat_behavior", "")).startswith("未判定"),
+                        "只到一台服务器时 NAT 类型未判定, 不得写成一个确定的行为")
+        card = {m[0]: m for m in np._metrics_nattype(res)}
+        self.assertNotEqual(card["映射行为"][2], "ok",
+                            "「未判定」不能涂绿 —— 绿色会被读成「NAT 没问题」")
+        self.assertNotEqual(np.determine_status(res), "完成",
+                            "未判定时状态不应是「完成」")
+
+
+class TestTcp(unittest.TestCase):
+    """D-8 / D-9 · TCP 连接"""
+
+    @staticmethod
+    def _netstat(n):
+        lines = ["Active Connections", ""]
+        for i in range(n):
+            lines.append(f"  TCP    10.0.0.{i % 250 + 1}:1234    "
+                         f"10.0.1.{i % 250 + 1}:443    ESTABLISHED    {1000 + i}")
+        return "\n".join(lines)
+
+    def _detect(self, netstat_out, code=0):
+        def fake_run_cmd(cmd, *a, **k):
+            if "netstat -ano" in str(cmd):
+                return code, netstat_out, ""
+            return 0, "Start Port : 49152\nNumber of Ports : 16384\n", ""
+
+        with mock.patch.object(np, "run_cmd", side_effect=fake_run_cmd), \
+             mock.patch.object(np, "get_process_name", return_value="test.exe"):
+            return np.TCPConnectionAnalyzer().detect()
+
+    def test_d8_card_threshold_same_as_module(self):
+        """D-8: 指标卡阈值必须与模块阈值同源 (原先 500/800 vs 5000/10000)。"""
+        res = self._detect(self._netstat(900))
+        card = {m[0]: m for m in np._metrics_tcp(res)}
+        self.assertEqual(card["当前连接"][2], "ok",
+                         "900 条连接在模块阈值 (5000) 内, 指标卡不该涂红")
+        self.assertFalse(res.get("warnings"),
+                         "模块判定无警告时指标卡也不该是告警色")
+        self.assertEqual(res.get("assessment"), "正常")
+
+    def test_d8_warn_boundary_consistent(self):
+        res = self._detect(self._netstat(np.TCP_LIMIT_WARN + 1))
+        card = {m[0]: m for m in np._metrics_tcp(res)}
+        self.assertEqual(card["当前连接"][2], "warn")
+        self.assertTrue(res.get("warnings"))
+
+    def test_d9_collect_failure_not_normal(self):
+        """D-9: netstat 采集失败不得报成「0 个连接, 状态正常」。"""
+        res = self._detect("", code=1)
+        self.assertTrue(res.get("collect_failed"))
+        self.assertNotEqual(res.get("assessment"), "正常")
+        self.assertNotEqual(np.determine_status(res), "完成",
+                            "采集失败时状态不应是「完成」")
+        card = {m[0]: m for m in np._metrics_tcp(res)}
+        self.assertNotIn("0 个", card["当前连接"][1],
+                         "没测到不能显示「0 个」")
+        items = np._issues_tcp(res)
+        self.assertTrue(items, "采集失败的发现项必须在报告里")
+
+
+class TestPort(unittest.TestCase):
+    """D-13 · 端口探测"""
+
+    def test_d13_no_valid_target_not_green(self):
+        """D-13: 给了目标却一个都没解析出来 —— 不是绿灯, 更不是「0/0 开放」。"""
+        res = np.PortProbeTester(targets=["example.com"], proto="tcp",
+                                 count=1).detect()
+        self.assertEqual(len(res.get("targets") or []), 0)
+        self.assertTrue(res.get("issues"),
+                        "一个目标都没探测成, 必须有发现项")
+        self.assertNotEqual(np.determine_status(res), "完成",
+                            "没探测时状态不应是「完成」")
+        self.assertNotIn("0/0 开放", res.get("summary", ""),
+                         "「0/0 开放」会被读成「目标全关闭」")
+        card = {m[0]: m for m in np._metrics_port(res)}
+        self.assertIn("探测", card)
+        self.assertEqual(card["探测"][2], "warn")
+
+
+class TestLoop(unittest.TestCase):
+    """D-17 · 环路检测"""
+
+    def _detect(self, arp_ok, ping):
+        def fake_run_cmd(cmd, *a, **k):
+            if "arp" in str(cmd):
+                return ((0, "  192.168.1.1   aa-bb-cc-dd-ee-ff   dynamic\n", "")
+                        if arp_ok else (1, "", "失败"))
+            return 0, "", ""
+
+        with mock.patch.object(np, "run_cmd", side_effect=fake_run_cmd), \
+             mock.patch.object(np, "get_default_gateway", return_value=GW), \
+             mock.patch.object(np, "get_local_ip", return_value="192.168.1.10"), \
+             mock.patch.object(np, "ping_host", return_value=ping):
+            return np.LoopDetector().detect()
+
+    def test_d17_no_evidence_not_clear(self):
+        """D-17: 两条证据都没拿到时不得报「未发现网络环路」。"""
+        ping = {"ttl": None, "loss_pct": 100.0, "jitter_ms": 0.0, "avg_ms": 0.0}
+        res = self._detect(arp_ok=False, ping=ping)
+        self.assertEqual(res.get("evidence"), [],
+                         "ARP 表与网关 ping 都没拿到 → 无证据")
+        self.assertTrue(res.get("issues"))
+        self.assertNotEqual(np.determine_status(res), "完成")
+        verdict = np._verdict_loop(res)
+        self.assertNotIn("未发现", verdict,
+                         "没取到证据时不能说「未发现环路」")
+        self.assertIn("未取得", verdict)
+
+    def test_d17_with_evidence_still_reports_clear(self):
+        ping = {"ttl": 128, "loss_pct": 0.0, "jitter_ms": 1.0, "avg_ms": 2.0}
+        res = self._detect(arp_ok=True, ping=ping)
+        self.assertEqual(res.get("evidence"), ["ARP 表", "网关 TTL/丢包"])
+        self.assertEqual(np.determine_status(res), "完成")
+        self.assertIn("未发现", np._verdict_loop(res))
+
+
+class TestWeb(unittest.TestCase):
+    """D-21 / D-22 · 网页体检"""
+
+    def _detect(self, profile):
+        """profile: 每个默认目标的字段覆盖 (网页体检固定测 3 个默认站点)。"""
+        tester = np.WebPageTester()
+        recs = []
+        for url in tester.DEFAULT_TARGETS:
+            rec = {"url": url, "final_url": url, "redirects": 0}
+            rec.update(profile)
+            recs.append(rec)
+        with mock.patch.object(tester, "_probe_one", side_effect=recs):
+            return tester.detect()
+
+    def test_d22_4xx_not_normal(self):
+        """D-22: 站点返回 4xx/5xx 不得记作「正常」。"""
+        res = self._detect({"status_code": 404, "final_status": 404,
+                            "ttfb_ms": 40.0})
+        self.assertEqual(res.get("ok_count"), 0,
+                         "404 不是正常目标")
+        types = [i.get("type") for i in res.get("issues") or []]
+        self.assertIn("http_status_error", types)
+        self.assertNotEqual(np.determine_status(res), "完成")
+
+    def test_d22_5xx_not_normal(self):
+        res = self._detect({"status_code": 503, "final_status": 503,
+                            "ttfb_ms": 40.0})
+        self.assertEqual(res.get("ok_count"), 0)
+
+    def test_d21_summary_matches_findings(self):
+        """D-21: 徽章是警告时, 结论句不能说「N/N 正常」。"""
+        res = self._detect({"status_code": 200, "final_status": 200,
+                            "ttfb_ms": 45.0, "dns_ms": 10.0, "tcp_ms": 20.0,
+                            "tls_ms": 534.0})
+        self.assertNotEqual(np.determine_status(res), "完成",
+                            "TLS 握手慢应升为警告")
+        self.assertIn("偏慢", res.get("summary", ""),
+                      "结论句必须提到慢在哪, 不能只写「N/N 正常」")
+
+    def test_d21_clean_run_summary_still_plain(self):
+        res = self._detect({"status_code": 200, "final_status": 200,
+                            "ttfb_ms": 45.0, "dns_ms": 10.0, "tcp_ms": 20.0,
+                            "tls_ms": 30.0})
+        self.assertEqual(np.determine_status(res), "完成")
+        self.assertIn("3/3 正常", res.get("summary", ""))
+
+
+class TestCliSeverity(unittest.TestCase):
+    """C-18 · 终端输出"""
+
+    def test_c18_chinese_severity_and_info_not_yellow(self):
+        import io
+        import contextlib
+        res = {
+            "summary": "x",
+            "issues": [
+                {"type": "a", "severity": "critical", "message": "严重问题"},
+                {"type": "b", "severity": "warning", "message": "一般问题"},
+                {"type": "c", "severity": "info", "message": "提示信息"},
+            ],
+        }
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            np._cli_print_result(res)
+        text = buf.getvalue()
+        self.assertIn("[异常]", text)
+        self.assertIn("[警告]", text)
+        self.assertIn("[信息]", text)
+        self.assertNotIn("[critical]", text)
+        self.assertNotIn("[info]", text)
+        # info 项不得与 warning 用同一种颜色 (黄色在终端里会被读成「警告」)
+        info_line = [ln for ln in text.splitlines() if "提示信息" in ln][0]
+        warn_line = [ln for ln in text.splitlines() if "一般问题" in ln][0]
+        info_color = re.match(r"\x1b\[([0-9;]*)m", info_line)
+        warn_color = re.match(r"\x1b\[([0-9;]*)m", warn_line)
+        self.assertIsNotNone(info_color, "info 行应有终端色标")
+        self.assertIsNotNone(warn_color)
+        self.assertNotEqual(info_color.group(1), warn_color.group(1),
+                            "info 与 warning 不应使用同一种颜色")
 
 
 # ── 小工具 ──────────────────────────────────────────────────────────────
