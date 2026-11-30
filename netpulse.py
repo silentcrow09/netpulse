@@ -5793,7 +5793,6 @@ class DHCPDetector:
         else:
             servers = self.detect_fallback()
             method = "ipconfig"
-            errors.append("scapy 未安装，仅能检测当前 DHCP 服务器 (需要 Npcap 进行完整检测)")
 
         # 分析结果
         interference = len(servers) > 1
@@ -5810,6 +5809,17 @@ class DHCPDetector:
                             f"{current_dhcp} 不一致"),
                 "detail": ("可能存在误开 DHCP 的设备 (家用路由/旁路由), 会导致"
                            "终端拿到错误 IP, 表现为间歇性断网与 DNS 异常"),
+            })
+        # v1.26.6 (复验 R-1): ipconfig 降级与 scapy+fallback 同口径 —— 降级即产
+        # warning 级 issue, 徽章升「警告」, 与结论句「已降级检测」一致。原先只写
+        # errors, 徽章仍是绿的「完成」。
+        if method == "ipconfig":
+            issues.append({
+                "type": "dhcp_degraded",
+                "severity": "warning",
+                "message": "scapy 未安装, 仅能检测当前 DHCP 服务器 (已降级)",
+                "detail": ("scapy/Npcap 未安装, 完整检测 (发现多服务器/抢答) "
+                           "不可用; 本轮只能看到系统当前使用的 DHCP 服务器"),
             })
         # v1.26.6 (M4): 完整检测 (scapy 可用) 却没收到任何 Offer 时, 结果不可信
         # —— 原先与「ipconfig 降级」共用一句「正常」。
@@ -12562,6 +12572,7 @@ class ProxyDetector:
             out["total_entries"] += 1
             for h in hosts:
                 known = self._is_known_domain(h)
+                known_exact = h in self.KNOWN_DOMAINS
                 try:
                     addr = ipaddress.ip_address(ip)
                     bad = addr.is_private or addr.is_loopback
@@ -12586,10 +12597,16 @@ class ProxyDetector:
                     # (计数留痕: 指标卡要说明「另有 N 条软件自建未列出」)
                     out["suppressed"] += 1
                     continue
-                if known:
-                    out["hijacked"].append(entry)          # 已知公网站名 → 私网/回环
+                if known_exact:
+                    out["hijacked"].append(entry)          # 白名单站名 → 私网/回环
                 elif loopback:
                     out["software_maps"].append(entry)     # 指回本机: 多为软件自写
+                elif known:
+                    # v1.26.6 (复验 R-3): 知名域名的**子域** (如 intranet.163.com)
+                    # 指到内网, 可能是企业自建的内网映射 —— 判「可疑」(warning)
+                    # 而非「劫持」(critical + 删除建议), 误判面小一档。
+                    entry["note"] = "知名域名的子域, 可能为内网自建映射"
+                    out["suspicious"].append(entry)
                 else:
                     out["suspicious"].append(entry)        # 指到内网另一台机器
         return out
@@ -18850,6 +18867,10 @@ def _metrics_speedtest(res):
             # v1.26.6 (复验应修 4): 「测速方式」不能还写绿色的「国内HTTP+上行」——
             # 与同卡结论「测速 (失败): 未取到有效测速结果」自相矛盾。
             out.append(("测速方式", "未测到 (测速源失败)", "warn"))
+            # v1.26.6 (复验 R 轮观察): 网关延迟来自 ping, 与测速源无关, 失败时仍有效。
+            if idle is not None:
+                out.append(("延迟(网关)", f"{idle:.0f} ms",
+                            "ok" if idle < 30 else "warn"))
         else:
             if down:
                 out.append(("下载", f"{down} Mbps", "ok" if down >= 10 else "warn"))
@@ -19630,12 +19651,14 @@ def _issues_dhcp(res):
     # 抢答原先只写在 errors 里, 既升不了状态也不进待办清单。
     for i in (res.get("issues") or []):
         if isinstance(i, dict):
-            # v1.26.6 (审查建议 8): 建议按 issue 类型给 —— 「结果不完整」的
-            # 处理办法与「抢答」完全不同, 不能共用一套。
+            # v1.26.6 (复验 R-1): 建议按 issue 类型给 —— 「结果不完整」「scapy
+            # 未安装」「抢答」三者的处理办法完全不同, 不能共用一套。
             if i.get("type") == "dhcp_incomplete":
                 action = ("① 确认防火墙/安全软件是否拦了 DHCP 广播 "
                           "② 装 scapy + Npcap 后复测 "
                           "③ 核对本机是否使用静态 IP (静态 IP 环境本就没有 DHCP Offer)")
+            elif i.get("type") == "dhcp_degraded":
+                action = "安装 scapy + Npcap 启用完整检测 (可发现多服务器干扰与抢答)"
             else:
                 action = ("① 找出误开 DHCP 的设备并关闭其 DHCP 服务 "
                           "② 主路由开启 DHCP 防护 (DHCP Snooping) "
@@ -24854,7 +24877,7 @@ def render_report_html_brief_v2(report):
       <div class="delta">{gw_lat_delta}</div></div>
     <div><div class="label">出口重传率</div>
       <div class="value num">{_fmt_pct(retrans_rate) or "—"}<small>%</small></div>
-      <div class="delta">{'偏高(&lt;2% 优)' if (retrans_rate and retrans_rate > 2) else '正常'}</div></div>
+      <div class="delta">{('偏高(&lt;2% 优)' if retrans_rate > 2 else '正常') if retrans_rate is not None else '未测到'}</div></div>
   </div>
   {portline_html}
   {loopline_html}

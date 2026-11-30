@@ -1264,13 +1264,20 @@ class TestProxyHostsJudgement(unittest.TestCase):
         self.assertEqual(sev.get("hosts_suspicious"), "warning")
         self.assertEqual(sev.get("hosts_software_map"), "info")
 
-    def test_c12_subdomain_of_known_domain_is_hijack(self):
-        """复验建议 7: 白名单域名要覆盖子域 —— imap.qq.com 也是知名域名。"""
-        hosts = "127.0.0.1 imap.qq.com\n"
+    def test_c12_subdomain_of_known_domain_not_skipped(self):
+        """知名域名的子域不得被跳过; 但也不直接判劫持 (复验 R-3: 可能是内网自建)。"""
+        hosts = "127.0.0.1 imap.qq.com\n" \
+                "10.0.0.8 intranet.163.com\n"
         with mock.patch("builtins.open", mock.mock_open(read_data=hosts)):
             res = np.ProxyDetector()._read_hosts()
-        self.assertIn("imap.qq.com", [e["domain"] for e in res["hijacked"]],
-                      "知名域名的子域被劫持, 不得只判「可疑」")
+        self.assertIn("imap.qq.com",
+                      [e["domain"] for e in res["software_maps"]],
+                      "知名子域指回本机 → 信息级, 不能当没看见")
+        self.assertIn("intranet.163.com",
+                      [e["domain"] for e in res["suspicious"]],
+                      "知名子域指到内网 → 可疑 (warning), 不能当没看见")
+        self.assertEqual([e["domain"] for e in res["hijacked"]], [],
+                         "子域映射可能是企业自建, 不得给「劫持 + 删除对应行」")
 
     def test_c12_lookalike_domain_not_known(self):
         """反向: evil-baidu.com 不是 baidu.com 的子域, 不得误判成知名域名。"""
@@ -1411,6 +1418,21 @@ class TestReviewFixes(unittest.TestCase):
         self.assertEqual([e for e in res.get("errors") or []
                           if "未收到任何 DHCP Offer" in str(e)], [],
                          "降级事实已由 issue 承载, errors 里不要再重复一遍")
+
+    def test_dhcp_ipconfig_degraded_is_warning(self):
+        """复验 R-1: ipconfig 降级与 scapy+fallback 同口径 —— 徽章升「警告」。"""
+        det = np.DHCPDetector()
+        with mock.patch.object(np, "SCAPY_AVAILABLE", False), \
+             mock.patch.object(det, "detect_fallback", return_value=[]):
+            res = det.detect()
+        self.assertEqual(res.get("method"), "ipconfig")
+        self.assertEqual([i.get("type") for i in res.get("issues") or []],
+                         ["dhcp_degraded"])
+        self.assertEqual(np.determine_status(res), "警告",
+                         "结论句写「已降级检测」时徽章不能还是绿的「完成」")
+        items = np._issues_dhcp(res)
+        self.assertTrue(any("scapy" in (it.get("action") or "") for it in items),
+                        "确实没装 scapy 时应给安装建议")
 
     def test_egress_verdict_no_double_wei(self):
         """返修: egress 结论句不得出现「检测到到……」双「到」。"""
