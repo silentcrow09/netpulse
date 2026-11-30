@@ -20284,7 +20284,7 @@ def _issues_proxy(res):
                       "删除对应行; 删完杀毒扫描复核")
         elif issue.get("type") == "hosts_suspicious":
             action = ("先确认这条映射是哪个软件写的 (授权校验/内网自建); "
-                      "非本人或合规软件所需时再删除对应行")
+                      "若既非本人配置, 也不属合规软件所需, 再删除对应行")
         elif issue.get("type") == "hosts_software_map":
             action = "一般无需处理; 若某网站打不开, 再确认这条映射是谁写的"
         elif issue.get("type") == "hosts_bulk":
