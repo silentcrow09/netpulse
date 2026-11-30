@@ -814,25 +814,29 @@ class TestGateway(unittest.TestCase):
     """B8 · 网关探测"""
 
     def test_b8_jitter_text_matches_threshold(self):
-        """B8: 抖动告警文案里的阈值必须等于实际触发阈值。"""
+        """B8: 抖动告警文案里的阈值必须等于实际触发阈值。
+
+        v1.26.6 (X2) 后阈值收进 THRESHOLDS, 触发条件与文案读同一个 key,
+        结构上就不可能再对不上 —— 这里断言「取的是同一个 key」。
+        """
         import re
+        pattern = (r"if jitter >= (\w+)\[['\"]([a-z]+)['\"]\]:"
+                   r".*?超过阈值 \{\1\[['\"]([a-z]+)['\"]\]\}ms")
         src = inspect.getsource(np.probe_gateway_v2)
-        # 断言: 每个抖动分支的触发阈值与文案阈值一致
-        branches = re.findall(
-            r"if jitter >= (\d+):.*?title=f\"网关抖动 \{jitter\}ms 超过阈值 (\d+)ms\"",
-            src, re.S)
-        self.assertTrue(branches, "未找到抖动判定分支")
-        for trigger, shown in branches:
+        pairs = re.findall(pattern, src, re.S)
+        self.assertTrue(pairs, "未找到抖动判定分支")
+        for var, trigger, shown in pairs:
             self.assertEqual(trigger, shown,
-                             f"抖动触发阈值 {trigger}ms 与文案阈值 {shown}ms 不一致")
+                             f"抖动触发阈值 ({trigger}) 与文案阈值 ({shown}) "
+                             f"取了不同的 key")
         # 废弃实现 (GatewayTester) 同样要一致
         src2 = inspect.getsource(np.GatewayTester.detect)
-        branches2 = re.findall(
-            r"if jitter >= (\d+):.*?网关抖动 \{jitter\}ms 超过阈值 (\d+)ms",
-            src2, re.S)
-        for trigger, shown in branches2:
+        pairs2 = re.findall(pattern, src2, re.S)
+        self.assertTrue(pairs2, "废弃实现里未找到抖动判定分支")
+        for var, trigger, shown in pairs2:
             self.assertEqual(trigger, shown,
-                             f"废弃实现里触发阈值 {trigger}ms 与文案阈值 {shown}ms 不一致")
+                             f"废弃实现里触发阈值 ({trigger}) 与文案阈值 "
+                             f"({shown}) 取了不同的 key")
 
 
 class TestTcpcc(unittest.TestCase):
@@ -1110,8 +1114,231 @@ class TestWeb(unittest.TestCase):
         self.assertIn("3/3 正常", res.get("summary", ""))
 
 
+# ── 独立验证返修 · 补齐的回归用例 (C-12 / C-13 / C-14 / C-15) ────────────
+# 独立验证发现: 这 4 条需求**零回归用例** —— 正是 C-12 在实机上把 Docker/K8s
+# 误报成「异常级 hosts 劫持」能溜过去的原因。现补齐, 并顺带为本轮返修
+# (X2 阈值收敛 / dhcp 降级状态 / egress 文案 / speedtest assessment) 加防回归断言。
+
+_PROXY_HOSTS = (
+    "127.0.0.1 www.baidu.com\n"                # 名单内 → 劫持 (critical)
+    "192.168.31.10 api.corp.example.net\n"     # 名单外 → 私网非回环 → 可疑 (warning)
+    "127.0.0.1 www.xmind.app\n"                # 名单外 → 回环 → 软件自建 (info)
+    "192.168.131.131 host.docker.internal\n"  # 软件自建特征 → 不报
+    "127.0.0.1 kubernetes.docker.internal\n"   # 软件自建特征 → 不报
+)
+
+
+class TestProxyHostsJudgement(unittest.TestCase):
+    """C-12 · proxy hosts 条目三级判定"""
+
+    def _read_hosts(self):
+        with mock.patch("builtins.open", mock.mock_open(read_data=_PROXY_HOSTS)):
+            return np.ProxyDetector()._read_hosts()
+
+    def test_c12_known_domain_to_loopback_is_hijack(self):
+        res = self._read_hosts()
+        self.assertIn("www.baidu.com",
+                      [e["domain"] for e in res["hijacked"]])
+
+    def test_c12_unknown_domain_to_private_is_suspicious(self):
+        res = self._read_hosts()
+        self.assertIn("api.corp.example.net",
+                      [e["domain"] for e in res["suspicious"]])
+
+    def test_c12_unknown_domain_to_loopback_is_software_map(self):
+        """名单外域名指回本机 → 信息级, 不是劫持 (实机 xmind/navicat 就这类)。"""
+        res = self._read_hosts()
+        self.assertIn("www.xmind.app",
+                      [e["domain"] for e in res["software_maps"]])
+        self.assertNotIn("www.xmind.app",
+                         [e["domain"] for e in res["hijacked"]])
+
+    def test_c12_docker_k8s_domains_not_reported(self):
+        """docker/k8s/localhost 家族是软件自建映射, 根本不报。"""
+        res = self._read_hosts()
+        reported = set()
+        for key in ("hijacked", "suspicious", "software_maps"):
+            reported |= {e["domain"] for e in res[key]}
+        self.assertNotIn("host.docker.internal", reported)
+        self.assertNotIn("kubernetes.docker.internal", reported)
+
+    def test_c12_severity_mapping_in_detect(self):
+        """三级判定要落到 issue 严重度上: critical / warning / info。"""
+        det = np.ProxyDetector()
+        with mock.patch("builtins.open", mock.mock_open(read_data=_PROXY_HOSTS)), \
+             mock.patch.object(det, "_read_wininet",
+                               return_value={"proxy_enable": False,
+                                             "proxy_endpoint": None,
+                                             "auto_config_url": None}), \
+             mock.patch.object(det, "_read_winhttp", return_value={}), \
+             mock.patch.object(det, "_read_env", return_value={}), \
+             mock.patch.object(det, "_read_vpn_adapters", return_value=[]):
+            res = det.detect()
+        sev = {i.get("type"): i.get("severity") for i in res.get("issues") or []}
+        self.assertEqual(sev.get("hosts_hijack"), "critical")
+        self.assertEqual(sev.get("hosts_suspicious"), "warning")
+        self.assertEqual(sev.get("hosts_software_map"), "info")
+
+
+class TestProxyVirtualAdapters(unittest.TestCase):
+    """C-13 · proxy 用权威的 Get-NetAdapter.Virtual 属性"""
+
+    def test_c13_virtual_attribute_recognized(self):
+        """名称/描述都看不出是虚拟口时, Virtual=True 仍要认出来。"""
+        adapters = [
+            {"name": "以太网",
+             "description": "Realtek PCIe GbE Family Controller",
+             "status": "Up", "virtual": False},
+            {"name": "适配器 7", "description": "厂商虚拟网卡",
+             "status": "Up", "virtual": True},
+        ]
+        with mock.patch.object(np, "get_network_adapters", return_value=adapters):
+            vpns = np.ProxyDetector()._read_vpn_adapters()
+        names = [v["name"] for v in vpns]
+        self.assertIn("适配器 7", names,
+                      "Virtual=True 是 Windows 的权威属性, 关键字表猜不出时靠它")
+        self.assertNotIn("以太网", names)
+
+
+class TestProxyPort443(unittest.TestCase):
+    """C-14 · proxy 补 443 对照, 双败不再一律怪上游链路"""
+
+    def _detect(self, probe):
+        det = np.ProxyDetector()
+        with mock.patch.object(det, "_read_wininet",
+                               return_value={"proxy_enable": True,
+                                             "proxy_endpoint": "127.0.0.1:8080",
+                                             "auto_config_url": None}), \
+             mock.patch.object(det, "_read_winhttp", return_value={}), \
+             mock.patch.object(det, "_read_env", return_value={}), \
+             mock.patch.object(det, "_read_vpn_adapters", return_value=[]), \
+             mock.patch.object(det, "_read_hosts",
+                               return_value={"total_entries": 0,
+                                             "hijacked": [], "suspicious": [],
+                                             "software_maps": []}), \
+             mock.patch.object(det, "_probe", return_value=probe):
+            return det.detect()
+
+    def test_c14_443_ok_not_blamed_on_upstream(self):
+        res = self._detect({"tcp_ok": True, "via_proxy_ok": False,
+                            "direct_ok": False, "direct_443_ok": True,
+                            "via_proxy_status": None, "direct_status": None})
+        types = [i.get("type") for i in res.get("issues") or []]
+        self.assertIn("port80_blocked", types)
+        self.assertNotIn("upstream_down", types,
+                         "443 通说明出网正常, 不能说「上游链路问题」")
+
+    def test_c14_both_ports_fail_still_upstream_issue(self):
+        res = self._detect({"tcp_ok": True, "via_proxy_ok": False,
+                            "direct_ok": False, "direct_443_ok": False,
+                            "via_proxy_status": None, "direct_status": None})
+        types = [i.get("type") for i in res.get("issues") or []]
+        self.assertIn("upstream_down", types)
+
+
+class TestProxyRedirect(unittest.TestCase):
+    """C-15 · 3xx 重定向算「正常(重定向)」"""
+
+    def test_c15_3xx_reads_as_normal(self):
+        res = {"summary": ("系统代理开启且可用 (127.0.0.1:8080: "
+                           "经代理 301 / 直连 302)")}
+        v = np._verdict_proxy(res)
+        self.assertIn("经代理正常(重定向)", v)
+        self.assertIn("直连正常(重定向)", v)
+        self.assertNotIn("301", v)
+        self.assertNotIn("302", v)
+
+
+class TestReviewFixes(unittest.TestCase):
+    """独立验证返修 · 防回归断言"""
+
+    def test_x2_web_threshold_single_source(self):
+        """X2: 首字节阈值只有一处定义 (阈值表 → 常量 → 使用方)。"""
+        self.assertEqual(np.WEB_TTFB_WARN_MS,
+                         np.THRESHOLDS["web"]["avg_ttfb_ms"]["warn"])
+        self.assertEqual(np.WEB_TTFB_ERR_MS,
+                         np.THRESHOLDS["web"]["avg_ttfb_ms"]["err"])
+        src = inspect.getsource(np.WebPageTester)
+        self.assertNotIn("TTFB_WARN_MS = 500", src,
+                         "首字节阈值又写回类属性了")
+        self.assertNotIn("TTFB_ERR_MS = 2000", src)
+
+    def test_x2_gateway_jitter_matches_table(self):
+        """X2: 附录展示的网关抖动阈值 = 实际触发阈值 (原先 5/20 vs 20/50)。"""
+        gw = np.THRESHOLDS["gateway"]["ping.jitter_ms"]
+        self.assertEqual((gw["warn"], gw["err"]), (20, 50))
+        self.assertIn("THRESHOLDS", inspect.getsource(np.probe_gateway_v2))
+
+    def test_dhcp_scapy_fallback_is_warning(self):
+        """返修: 完整检测没收到 Offer 时不得是绿色「完成」。"""
+        det = np.DHCPDetector()
+        with mock.patch.object(np, "SCAPY_AVAILABLE", True), \
+             mock.patch.object(det, "detect_scapy", return_value=([], None)), \
+             mock.patch.object(det, "detect_fallback", return_value=[]):
+            res = det.detect()
+        self.assertEqual(res.get("method"), "scapy+fallback")
+        self.assertEqual(np.determine_status(res), "警告")
+        self.assertNotIn("正常", res.get("summary", ""))
+
+    def test_dhcp_ipconfig_verdict_not_normal(self):
+        """返修: scapy 未安装时结论句不得写「正常」。"""
+        det = np.DHCPDetector()
+        with mock.patch.object(np, "SCAPY_AVAILABLE", False), \
+             mock.patch.object(det, "detect_fallback", return_value=[]):
+            res = det.detect()
+        self.assertNotIn("正常", res.get("summary", ""))
+        self.assertNotIn("正常", np._verdict_dhcp(res))
+
+    def test_egress_verdict_no_double_wei(self):
+        """返修: egress 结论句不得出现「检测到到……」双「到」。"""
+        res = {"default_routes": [], "issues": [
+            {"type": "some_first_hops_timed_out", "severity": "warning",
+             "message": "第一跳无响应"}]}
+        v = np._verdict_egress(res)
+        self.assertNotIn("检测到到", v)
+        self.assertIn("第一跳无响应", v)
+
+    def test_egress_vpn_verdict_no_duplicate_detected(self):
+        res = {"default_routes": [], "issues": [
+            {"type": "vpn_detected", "severity": "warning",
+             "message": "检测到 VPN 出口"}]}
+        self.assertNotIn("检测到检测到", np._verdict_egress(res))
+
+    def test_speedtest_assessment_matches_issues(self):
+        """返修: assessment 不得与 issues 矛盾 (原先恒写「测速正常」)。"""
+        st = np.SpeedTester()
+        with mock.patch.object(np, "get_default_gateway", return_value=GW), \
+             mock.patch.object(np, "LatencyMonitor", TestSpeedtest._Monitor), \
+             mock.patch.object(st, "test_http",
+                               return_value={"download_mbps": 0.5}), \
+             mock.patch.object(st, "test_upload_domestic",
+                               return_value={"error": "未测"}), \
+             mock.patch.object(st, "test_ookla", return_value=None):
+            res = st.detect(live_ui=False)
+        self.assertNotEqual(res.get("assessment"), "测速正常",
+                            "0.5 Mbps 已被判 critical, assessment 不该还写正常")
+        self.assertIn("严重", res.get("assessment", ""))
+
+    def test_external_tcp_count_has_err_threshold(self):
+        """返修: 附录「TCP 可达数」行的异常阈值列不再是「—」。"""
+        cfg = np.THRESHOLDS["external"]["tcp_ok_count"]
+        self.assertEqual(cfg.get("warn_total"), 1)
+        self.assertEqual(cfg.get("err_total"), 0)
+
+
 class TestCliSeverity(unittest.TestCase):
     """C-18 · 终端输出"""
+
+    def setUp(self):
+        # 全量套件里先于本文件的测试可能触发 _cli_enable_vt() 的自动降色,
+        # 把模块级 _C_NOCOLOR 置 True 且无人还原 (产品行为正确, 测试环境需
+        # 隔离)。这里不只保存, 还要归零基线 —— 用例自己控制起始状态, 与
+        # 执行顺序无关 (单独跑与全量跑结果必须一致)。
+        self._saved = np._C_NOCOLOR
+        np._C_NOCOLOR = False
+
+    def tearDown(self):
+        np._C_NOCOLOR = self._saved
 
     def test_c18_chinese_severity_and_info_not_yellow(self):
         import io
