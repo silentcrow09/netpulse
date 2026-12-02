@@ -391,7 +391,91 @@
       "description": "技术视图 (raw_results / module_keys / thresholds), 仅 JSON 报告含, HTML 报告不含",
       "properties": {
         "raw_results": {
-          "type": "object"
+          "type": "object",
+          "description": "各模块原始结果。v1.27.0 起 lan / loopback 模块的对端识别字段有明确契约 (见 properties); 其余模块的 raw 仍为自由结构。",
+          "properties": {
+            "lan": {
+              "type": "object",
+              "description": "v1.27.0 LAN 设备扫描 + 对端识别结果。",
+              "properties": {
+                "neighbors": {
+                  "type": "array",
+                  "description": "接入侧设备 (P1): 二层通告/广播嗅探到的直连邻居, 按 MAC 去重。",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {"type": "string", "description": "发现方式: lldp/cdp/arp/dhcp"},
+                      "mac": {"type": "string"},
+                      "vendor": {"type": "string"},
+                      "ip": {"type": "string"},
+                      "device_type": {"type": "string", "description": "switch/router/gateway/ap/olt/bras/unknown"},
+                      "model": {"type": "string", "description": "设备自报型号 (LLDP 系统描述 / CDP Platform)"},
+                      "system_name": {"type": "string"},
+                      "port_id": {"type": "string"},
+                      "port_description": {"type": "string", "description": "LLDP Port Description (TLV 4)"},
+                      "mgmt_ip": {"type": "string"},
+                      "mgmt_same_subnet": {"type": ["boolean", "null"]},
+                      "software_version": {"type": "string", "description": "CDP Software Version (TLV 0x0005)"},
+                      "capabilities": {"type": "string", "description": "设备自报能力 (LLDP TLV 7 / CDP TLV 0x0004)"},
+                      "evidence": {"type": "string", "description": "识别依据 (结论必须带来源; 只写来源类型, 不嵌自报文本)"}
+                    }
+                  }
+                },
+                "peer": {
+                  "type": "object",
+                  "description": "对端 (P2): 默认网关身份 (MAC / 厂商 / 厂商倾向 / 自报型号)。",
+                  "properties": {
+                    "ip": {"type": "string"},
+                    "mac": {"type": "string"},
+                    "vendor": {"type": "string"},
+                    "vendor_role": {"type": "string", "description": "consumer/enterprise/unknown (厂商倾向, 非结论)"},
+                    "model": {"type": "string"},
+                    "device_type": {"type": "string"},
+                    "system_name": {"type": "string"},
+                    "port_id": {"type": "string"},
+                    "mgmt_ip": {"type": "string"},
+                    "mgmt_same_subnet": {"type": ["boolean", "null"]},
+                    "evidence": {"type": "string"},
+                    "label": {"type": "string", "description": "对端标签 (唯一来源 _loopback_peer_label)"}
+                  }
+                },
+                "l2": {
+                  "type": "object",
+                  "description": "二层通告嗅探状态 (窗口/捕获帧数/降级原因)。",
+                  "properties": {
+                    "l2_enabled": {"type": "boolean"},
+                    "l2_ok": {"type": "boolean"},
+                    "l2_window_s": {"type": "integer"},
+                    "l2_frames": {"type": "integer"},
+                    "l2_neighbors": {"type": "integer"},
+                    "l2_models": {"type": "integer"},
+                    "l2_reason": {"type": "string"}
+                  }
+                },
+                "peer_geo": {
+                  "type": "object",
+                  "description": "层 3 公网归属结果 (默认关闭; 仅公网 IP)。",
+                  "additionalProperties": {"type": "string"}
+                }
+              }
+            },
+            "loopback": {
+              "type": "object",
+              "description": "v1.27.0 环回测速的对端身份字段。scope 与达标判定口径不变。",
+              "properties": {
+                "scope_label": {"type": "string", "description": "对端标签 (唯一来源 _loopback_peer_label)"},
+                "peer": {
+                  "type": "object",
+                  "description": "对端 (P2) 身份明细。"
+                },
+                "disclosures": {
+                  "type": "array",
+                  "items": {"type": "string"},
+                  "description": "信息级披露 (如网关厂商在线补查), 不进待办清单。"
+                }
+              }
+            }
+          }
         },
         "module_keys": {
           "type": "array",

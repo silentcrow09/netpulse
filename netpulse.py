@@ -3178,7 +3178,9 @@ def _redact_value(key, value):
     if "ssid" in key_l:
         return "***"
     # hostname (DESKTOP-XXXX 或)
-    if "hostname" in key_l or "host_name" in key_l:
+    # v1.27.0: `system_name` (LLDP/CDP 自报的设备系统名) 与电脑主机名同属内部
+    # 标识, 按同一规则打码 —— 调试包里的交换机名不该带出客户现场命名。
+    if "hostname" in key_l or "host_name" in key_l or "system_name" in key_l:
         return "host-REDACTED"
     # STUN 映射地址 (mapped_ip/mapped_addr/public_ip_tcp): 用户出口身份,
     # 值形如 "1.2.3.4" 或 "1.2.3.4:50000" (内网映射不会被 STUN 返回, 全打码)
@@ -3803,7 +3805,7 @@ def ensure_scapy(auto_yes=False, mirror=None):
 # ============================================================
 
 APP_NAME = "NetPulse"
-APP_VERSION = "1.26.6"
+APP_VERSION = "1.27.0"
 # JSON 结果 Schema 版本 (对应 schema/netpulse-result-v{主.次}.json 文件)。
 # 唯一来源 — build_report / --json-schema / debug-bundle 三处统一消费。
 SCHEMA_VERSION = "1.2.0"
@@ -5151,6 +5153,11 @@ def get_dns_servers():
 
 # 本机 IP -> 真实子网的缓存 (PowerShell Get-NetIPAddress 查询较慢, 一次会话内复用)
 _LOCAL_SUBNET_CACHE = {}
+
+# 本机全部 IPv4 网段缓存 (v1.27.0: 子网过滤按全部网段, 不只看主 IP)
+# 带 TTL: GUI/盯障是长驻进程, 网段变了不能一直用陈旧值。
+_LOCAL_NETWORKS_CACHE = {"at": 0.0, "nets": None}
+_LOCAL_NETWORKS_TTL = 300
 
 
 def _get_local_subnet(local_ip):
@@ -8206,6 +8213,9 @@ def _loopback_scope_auto():
     判据: 本机处于 PPPoE/宽带拨号会话, 且默认路由走该适配器 —— 此时
     默认网关即 BRAS/BNG。家用路由器 / 专线静态路由无法自动区分, 一律
     unknown (只报数, 不拿局域网段速率去比签约带宽)。
+
+    注: 结果**不做缓存** —— 缓存会让「同一进程内先跑 lan 后跑 loopback」
+    两处判定拿到不同步的值, 且测试里 mock 过的结果会污染后续用例。
     """
     code, out, _ = run_ps(
         "$pp = Get-NetAdapter -ErrorAction SilentlyContinue | "
@@ -8495,6 +8505,37 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
     if scope == "unknown":
         scope = _loopback_scope_auto()
 
+    # ── 对端 (P2 · 默认网关) 身份 ──
+    # 层 1: 网关 MAC → OUI 厂商 → 厂商角色倾向 (免权限)。
+    # 层 2: 同批次 LAN 模块采到的二层通告里若该设备自报了型号/类型, 用自报
+    #       覆盖 (自报比 OUI 硬)。读不到就降级到厂商倾向档, 不猜。
+    # spec M1.5: 新证据**不改写 scope** —— scope 仍只由 PPPoE 拨号会话决定。
+    _oui_before = _OUI_ONLINE_SENT["n"]
+    peer = _build_peer_info(gw_ip, gw_mac,
+                            _l2_cached_neighbors(dev_name))
+    loopback_disclosures = []
+    peer_note = ""
+    # 披露只在**本模块真的发出了补查请求**时写 (前缀命中进程内缓存时本轮不发
+    # 请求 —— 那次请求由先跑的模块负责披露, 这里不重复写)。
+    if _OUI_ONLINE_SENT["n"] > _oui_before:
+        _oui_host = urlsplit(
+            OUI_ONLINE_SERVICE.replace("{mac}", "0")).netloc
+        loopback_disclosures.append(
+            "网关厂商经 %s 在线补查 (只发网关 MAC 地址); "
+            "设 NP_NO_ONLINE_OUI=1 可关闭" % _oui_host)
+    elif not peer.get("vendor") and not peer.get("model"):
+        # 厂商没查到 → 如实说明**为什么**没查到, 不让「厂商未知」看起来像结论。
+        # 注意: 不能写「未启用在线补查」—— 前缀命中进程内缓存时本轮本就不发
+        # 请求, 实为「查过但未收录」; 只有开关真关着才写「已关闭」
+        # (独立审查应修项 3)。
+        if not _OUI_ONLINE_ENABLED:
+            peer_note = ("网关厂商未识别 (本地 OUI 表未收录, 在线补查已关闭: "
+                         "NP_NO_ONLINE_OUI=1); 设备型号需二层通告 (LLDP/CDP) 才有")
+        else:
+            peer_note = ("网关厂商未识别 (本地 OUI 表未收录, 在线补查也未返回"
+                         "厂商); 设备型号需二层通告 (LLDP/CDP) 才有")
+    scope_label = _loopback_peer_label(scope, peer)
+
     # 无线接入的注入能力不稳 (实测只能施加 ~28 Mbps), 环回数字不可用于判定
     is_wireless = bool(re.search(r"wireless|wi-?fi|802\.11", desc or "",
                                  re.IGNORECASE))
@@ -8563,6 +8604,16 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
                       and ratio >= LOOPBACK_MIN_RATIO_PCT)
 
     issues = []
+    # 对端身份只到「厂商未知」这一层时如实说明 (信息级, 不改状态、不进待办)。
+    if peer_note:
+        issues.append(Issue(
+            id="loopback.peer_unknown",
+            severity=Severity.INFO,
+            title=peer_note,
+            description="对端身份目前只有「厂商未知」这一层证据; 设备型号要靠二层"
+                        "通告 (LLDP/CDP) —— 以管理员身份执行 LAN 设备扫描模块可采集。",
+            recommendations=["以管理员身份运行并执行 LAN 设备扫描模块 (需安装 Npcap)",
+                             "或设 NP_NO_ONLINE_OUI=0 允许在线补查网关厂商"]))
     # 出发现项的四个条件必须同时成立 (spec 2.1):
     #   ① 实测/协商 < 80%  ② 路径被打满  ③ 有线接入  ④ 施加负载够 (≥400 Mbps)
     # 另外撞到工具上限 (at_ceiling) 也不报: 那时的实测值是**下限**, 真实能力
@@ -8598,14 +8649,18 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
             metric="negotiated_mbps", value=negotiated, unit="Mbps",
             confidence=0.85, timestamp=started_at))
 
-    scope_label = ("运营商接入侧" if scope == "access"
-                   else "默认网关 (类型未知, 可能是家用路由器)")
+    # v1.27.0: scope_label 由 `_loopback_peer_label(scope, peer)` 唯一产生
+    # (见本函数上文)。**这里不要再写一份旧表达式** —— 初版就是在这里把新
+    # 标签覆盖回旧文案, 导致四档里只有第 ④ 档在产品路径上生效。
     metrics = {
         "gateway": gw_ip,
         "gateway_mac": gw_mac,
         "interface": route["alias"] or desc,
         "scope": scope,
         "scope_label": scope_label,
+        # v1.27.0: 对端身份明细 (来源、厂商、角色倾向、自报型号)。
+        "peer": peer,
+        "disclosures": loopback_disclosures,
         "mbps": mbps,
         "negotiated_mbps": negotiated,
         "ratio_pct": ratio,
@@ -11889,12 +11944,20 @@ _OUI_VENDORS = {
 }
 
 
+def _mac_prefix(mac):
+    """MAC 的 OUI 前缀 (前 3 字节, 大写无分隔)。
+
+    v1.27.0 起作为 OUI 口径的唯一来源 —— 网关厂商、设备厂商、邻居厂商
+    都从这里取前缀, 不各写一份 replace。
+    """
+    return (mac or "").replace("-", "").replace(":", "").upper()[:6]
+
+
 def _oui_vendor(mac):
     """根据 MAC 地址前 3 字节识别厂商, 未匹配返回空串。"""
     if not mac:
         return ""
-    prefix = mac.replace("-", "").replace(":", "").upper()[:6]
-    return _OUI_VENDORS.get(prefix, "")
+    return _OUI_VENDORS.get(_mac_prefix(mac), "")
 
 
 # ============================================================
@@ -11931,7 +11994,7 @@ def _oui_vendor_online(mac):
         return ""
     if not _OUI_ONLINE_ENABLED:
         return ""
-    prefix = mac.replace("-", "").replace(":", "").upper()[:6]
+    prefix = _mac_prefix(mac)
     if prefix in _OUI_ONLINE_CACHE:
         return _OUI_ONLINE_CACHE[prefix]
     vendor = ""
@@ -11965,6 +12028,834 @@ def _oui_vendor_online(mac):
     return vendor
 
 
+# ============================================================
+# v1.27.0 · 对端识别 (无 IP / 异网段)
+#
+# 分三层采集 (需求见 docs/spec.md M1–M3):
+#   层 1  免权限       网关 MAC → OUI 厂商 → 厂商角色倾向
+#   层 2  管理员+Npcap 被动嗅探 LLDP/CDP (设备自报型号与管理地址)
+#   层 3  可选默认关闭  公网 IP 归属查询 (启用时按既有机制披露)
+#
+# 三张单一来源表 (探针与报告层共用, 不各写一份):
+#   _VENDOR_ROLE          厂商 → 角色倾向
+#   _DEVICE_TYPE_KEYWORDS 自报文本 → 设备类型
+#   _L2_SNIFF_WINDOW_*    二层通告采样窗口
+# ============================================================
+
+# ── 单一来源表 1: 厂商 → 角色倾向 ─────────────────────────
+# 值域 consumer / enterprise / unknown。这是**倾向**不是结论: 文案必须带
+# 「厂商倾向」字样, 不得单独推出「对端是家用路由器」(spec M1.3)。
+# 键为厂商名的小写子串; 长键优先 (「小米科技」先于「小米」)。
+_VENDOR_ROLE = {
+    # 消费级: 家用路由器 / 智能家居常见厂商
+    "tp-link": "consumer", "tenda": "consumer", "xiaomi": "consumer",
+    "d-link": "consumer", "apple": "consumer", "realtek": "consumer",
+    "tuya": "consumer", "espressif": "consumer",
+    "普联": "consumer", "小米科技": "consumer", "小米": "consumer",
+    # 企业级: 运营商接入设备 / 交换机 / 商用路由常见厂商
+    "huawei": "enterprise", "华为": "enterprise",
+    "zte": "enterprise", "中兴": "enterprise",
+    "fiberhome": "enterprise", "烽火": "enterprise",
+    "cisco": "enterprise", "ruijie": "enterprise", "锐捷": "enterprise",
+    "h3c": "enterprise", "新华三": "enterprise",
+    "aruba": "enterprise", "ubiquiti": "enterprise", "netgear": "enterprise",
+    "fortinet": "enterprise", "juniper": "enterprise", "zyxel": "enterprise",
+    "mikrotik": "enterprise", "intel": "enterprise",
+}
+
+# ── 单一来源表 2: 自报文本 → 设备类型 ─────────────────────
+# 值域 switch / router / gateway / ap / olt / bras / unknown。
+# 只作用于**自报文本** (LLDP/CDP 里的系统名/型号/端口名), 不与 OUI 混用
+# (spec M2.6)。字典顺序即匹配优先级: 强特征 (设备自称交换机/路由器) 在前,
+# 弱特征 (只说明有无线能力) 在后 —— 否则「无线路由器」会被判成 AP。
+_DEVICE_TYPE_KEYWORDS = {
+    "access point": "ap", "accesspoint": "ap",
+    "switch": "switch", "交换机": "switch",
+    "router": "router", "路由器": "router",
+    "gateway": "gateway", "网关": "gateway",
+    "olt": "olt", "bras": "bras", "bng": "bras",
+    "wireless": "ap", "wifi": "ap", "wlan": "ap",
+}
+
+# 设备类型 → 中文标签 (报告用)
+_DEVICE_TYPE_LABEL = {
+    "switch": "交换机", "router": "路由器", "gateway": "网关",
+    "ap": "AP", "olt": "OLT", "bras": "BRAS",
+}
+
+# ── 单一来源表 3: 二层通告采样窗口 ────────────────────────
+# LLDP 周期通常 30 秒, 窗口**必须大于**周期才保证覆盖 —— 窗口正好等于周期
+# 时, 相位不利 (刚好错过一帧) 就可能一帧未捕获 (独立审查建议 13)。
+_L2_SNIFF_WINDOW_DEFAULT = 35
+_L2_SNIFF_WINDOW_MAX = 300
+_L2_SNIFF_BPF = ("ether proto 0x88cc or ether proto 0x9093 or arp or "
+                 "(udp and (port 67 or port 68))")
+_L2_SNIFF_CACHE_TTL = 300          # 进程内缓存有效期 (秒)
+
+# 邻居条目的统一字段 (spec M2.5)。所有记录字段集必须一致 —— 报告层按表格
+# 渲染, 字段集不齐会被判成异构列表退回裸 JSON。
+_NEIGHBOR_FIELDS = ("kind", "mac", "vendor", "ip", "device_type", "model",
+                    "system_name", "port_id", "port_description", "mgmt_ip",
+                    "mgmt_same_subnet", "software_version", "capabilities",
+                    "evidence")
+
+# 进程内二层通告缓存: dev_name -> {"at": ts, "result": {...}}。
+# 这是**同一次运行内**的中间结果, 不落盘、不跨进程, 不是 LAST_RUN 那种
+# 跨轮次全局依赖; 环回模块只读它补「对端自报型号」, 读不到就降级。
+_L2_SNIFF_CACHE = {}
+
+
+def _is_cjk(text):
+    """字符串里是否含中日韩汉字。"""
+    return any("一" <= ch <= "鿿" for ch in str(text or ""))
+
+
+def _vendor_role(vendor):
+    """厂商名 → 角色倾向 (consumer / enterprise / unknown)。
+
+    单一来源: _VENDOR_ROLE。长键优先 (「小米科技」先于「小米」)。
+    """
+    v = str(vendor or "").strip().lower()
+    if not v:
+        return "unknown"
+    for kw in sorted(_VENDOR_ROLE, key=len, reverse=True):
+        if kw in v:
+            return _VENDOR_ROLE[kw]
+    return "unknown"
+
+
+def _vendor_short(vendor):
+    """厂商名的可读短形: 去掉尾部的括注 (如「HUAWEI …（华为）」→「HUAWEI …」)。
+
+    只用于**显示** (对端标签 / 证据串), 不影响 `_vendor_role()` 的查表 ——
+    查表用原始厂商名, 短形只防「括号套括号」把标签弄得难读
+    (独立审查建议项 6)。
+    """
+    v = str(vendor or "").strip()
+    for l, r in (("（", "）"), ("(", ")")):
+        if v.endswith(r):
+            i = v.rfind(l)
+            if i > 0:
+                head = v[:i].strip()
+                if head:
+                    v = head
+            break
+    return v
+
+
+def _device_type_from_text(*texts):
+    """从**自报文本**判定设备类型。单一来源: _DEVICE_TYPE_KEYWORDS。
+
+    ASCII 关键字按词边界匹配 (避免 "olt" 命中 "voltage"), 中文关键字按子串。
+    表里没有的写法落 unknown —— 不猜 (spec M2.6)。
+    """
+    blob = " ".join(str(t) for t in texts if t).lower()
+    if not blob.strip():
+        return "unknown"
+    for kw, dtype in _DEVICE_TYPE_KEYWORDS.items():
+        if _is_cjk(kw):
+            if kw in blob:
+                return dtype
+        elif re.search(r"(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(kw), blob):
+            return dtype
+    return "unknown"
+
+
+def _norm_mac(mac):
+    """MAC 统一成小写冒号格式 (aa:bb:cc:dd:ee:ff); 非法返回 ""。"""
+    try:
+        return _mac_text(_mac_bytes(mac))
+    except Exception:
+        return ""
+
+
+def _local_ipv4_networks():
+    """本机全部 IPv4 网段 (每块网卡一条, 含真实 prefix 与接口名)。
+
+    v1.27.0 (spec M1.6): 子网过滤不再只看主 IP 的网段 —— 原先
+    `LANDeviceScanner` 用 `get_local_ip()` 的网段一刀切, 第二块网卡的
+    邻居被整条丢弃。返回 [{"ip", "prefix", "network", "alias"}]。
+    """
+    if _LOCAL_NETWORKS_CACHE.get("nets") is not None and (
+            time.time() - _LOCAL_NETWORKS_CACHE.get("at", 0.0)
+    ) < _LOCAL_NETWORKS_TTL:
+        return _LOCAL_NETWORKS_CACHE["nets"]
+    nets = []
+    try:
+        code, out, _ = run_ps(
+            "Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.IPAddress -notlike '127.*' -and "
+            "$_.IPAddress -notlike '169.254.*' } | "
+            "Select-Object IPAddress,PrefixLength,InterfaceAlias | "
+            "ConvertTo-Json -Compress")
+    except Exception:
+        out = ""
+    items = []
+    if out and out.strip():
+        try:
+            data = json.loads(out)
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            data = [data]
+        items = [x for x in (data or []) if isinstance(x, dict)]
+    for item in items:
+        ip = str(item.get("IPAddress") or "").strip()
+        try:
+            prefix = int(item.get("PrefixLength"))
+        except (TypeError, ValueError):
+            continue
+        if not ip or not (0 <= prefix <= 32):
+            continue
+        try:
+            net = ipaddress.IPv4Network("%s/%d" % (ip, prefix), strict=False)
+        except Exception:
+            continue
+        nets.append({"ip": ip, "prefix": prefix, "network": net,
+                     "alias": str(item.get("InterfaceAlias") or "").strip()})
+    _LOCAL_NETWORKS_CACHE["at"] = time.time()
+    _LOCAL_NETWORKS_CACHE["nets"] = nets
+    return nets
+
+
+def _ip_in_local_nets(ip, nets=None):
+    """该 IP 是否落在本机**任一** IPv4 网段内 (spec M2.7)。"""
+    try:
+        addr = ipaddress.IPv4Address(str(ip).strip())
+    except Exception:
+        return False
+    for n in (nets if nets is not None else _local_ipv4_networks()):
+        try:
+            if addr in n["network"]:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _local_net_for_ip(ip, nets=None):
+    """该 IP 落在本机哪个网段上; 不在任何网段返回 None。"""
+    try:
+        addr = ipaddress.IPv4Address(str(ip).strip())
+    except Exception:
+        return None
+    for n in (nets if nets is not None else _local_ipv4_networks()):
+        try:
+            if addr in n["network"]:
+                return n
+        except Exception:
+            continue
+    return None
+
+
+def _gateway_mac_via_neighbor(gateway_ip):
+    """取网关的二层地址 (spec M1.1 权威字段: Get-NetNeighbor)。
+
+    取不到返回 "" —— 调用方据此写「未取到网关 MAC」, 不猜。
+    """
+    if not gateway_ip:
+        return ""
+    try:
+        ipaddress.IPv4Address(str(gateway_ip).strip())
+    except Exception:
+        return ""
+    code, out, _ = run_ps(
+        "Get-NetNeighbor -IPAddress '%s' -AddressFamily IPv4 "
+        "-ErrorAction SilentlyContinue | "
+        "Where-Object { $_.LinkLayerAddress -and "
+        "$_.LinkLayerAddress -notmatch '^(FF|FE|00-00-00)' } | "
+        "Select-Object -First 1 -ExpandProperty LinkLayerAddress"
+        % str(gateway_ip).strip())
+    for line in (out or "").split("\n"):
+        mac = _norm_mac(line.strip())
+        if mac and _is_valid_unicast_mac(mac):
+            return mac
+    return ""
+
+
+def _l2_sniff_window():
+    """层 2 采样窗口 (秒)。NP_L2_SNIFF_WINDOW 可覆盖; 0 = 关闭本层。
+
+    单一来源: _L2_SNIFF_WINDOW_DEFAULT (LLDP 周期通常 30 秒)。
+    """
+    raw = os.environ.get("NP_L2_SNIFF_WINDOW")
+    if raw is None or str(raw).strip() == "":
+        return _L2_SNIFF_WINDOW_DEFAULT
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return _L2_SNIFF_WINDOW_DEFAULT
+    return max(0, min(_L2_SNIFF_WINDOW_MAX, val))
+
+
+def _l2_available():
+    """层 2 启用条件 (spec M2.1): 需要管理员权限 + Npcap。
+
+    返回 (ok, reason); 不满足时 reason 说明缺哪一样, 供信息级说明使用。
+    """
+    if not _is_admin():
+        return False, "需要管理员权限 (二层通告嗅探需要抓包权限)"
+    if _npcap_dll() is None:
+        return False, (_NPCAP_STATE["err"] or "需要 Npcap 才能抓取二层通告")
+    return True, ""
+
+
+def _l2_payload(frame):
+    """剥掉以太网头与可选 VLAN 标签, 返回 (ethertype, payload)。"""
+    if not frame or len(frame) < 14:
+        return b"", b""
+    etype = frame[12:14]
+    off = 14
+    hops = 0
+    while etype in (b"\x81\x00", b"\x88\xa8") and hops < 2 and len(frame) >= off + 4:
+        etype = frame[off + 2:off + 4]
+        off += 4
+        hops += 1
+    return etype, frame[off:]
+
+
+def _parse_lldp_frame(frame):
+    """解析 LLDP 帧 (IEEE 802.1AB, ethertype 0x88cc)。返回 dict 或 None。
+
+    只取**自报**信息: 机框 ID / 端口 ID / 系统名 / 系统描述 / 管理地址。
+    解析手写实现, 不依赖 scapy (spec M2.4)。
+    """
+    etype, payload = _l2_payload(frame)
+    if etype != b"\x88\xcc" or not payload:
+        return None
+    out = {"kind": "lldp", "mac": "", "ip": "", "model": "",
+           "system_name": "", "port_id": "", "mgmt_ip": ""}
+    i, n = 0, len(payload)
+    while i + 2 <= n:
+        # 802.1AB 的 TLV 头是 **2 字节**: 高 7 位类型 + 低 9 位长度
+        # (scapy: BitEnumField('_type', ..., 7) + BitFieldLenField('_length', ..., 9);
+        #  Wireshark packet-lldp.c 同口径)。v1.27.0 初版按「1 字节类型 + 2 字节
+        # 长度」读 → 每个 TLV 多吃 1 字节, 真实 LLDP 帧整帧错位。
+        hdr = struct.unpack("!H", payload[i:i + 2])[0]
+        t = hdr >> 9
+        ln = hdr & 0x1FF
+        i += 2
+        if ln > n - i:
+            break
+        val = payload[i:i + ln]
+        i += ln
+        if t == 1 and len(val) >= 2:            # Chassis ID
+            sub, data = val[0], val[1:]
+            if sub == 4 and len(data) >= 6:     # subtype 4 = MAC 地址
+                out["mac"] = _mac_text(data[:6])
+            else:
+                out["chassis_id"] = data.decode("utf-8", "ignore").strip()
+        elif t == 2 and len(val) >= 2:          # Port ID
+            sub, data = val[0], val[1:]
+            if sub == 3 and len(data) >= 6:     # subtype 3 = MAC 地址
+                out["port_id"] = _mac_text(data[:6])
+            else:
+                out["port_id"] = data.decode("utf-8", "ignore").strip()
+        elif t == 4:                            # Port Description
+            out["port_description"] = val.decode("utf-8", "ignore").strip()
+        elif t == 5:                            # System Name
+            out["system_name"] = val.decode("utf-8", "ignore").strip()
+        elif t == 6:                            # System Description (含型号)
+            out["model"] = val.decode("utf-8", "ignore").strip()
+        elif t == 7 and len(val) >= 2:          # System Capabilities
+            out["capabilities"] = _lldp_capability_tokens(val)
+        elif t == 8 and len(val) >= 4:          # Management Address
+            # 802.1AB: 「地址串长度」**含地址子类型那一字节**
+            # (scapy LLDPDUManagementAddress: adjust = 1 + len(address);
+            #  Wireshark packet-lldp.c: offset += stringLen - 1)
+            # → IPv4 的地址串长度是 **5**, 地址长度 = slen - 1。
+            slen, sub = val[0], val[1]
+            alen = slen - 1
+            if sub == 1 and alen == 4 and len(val) >= 2 + alen:
+                out["mgmt_ip"] = socket.inet_ntoa(val[2:2 + alen])
+    if not out["mac"] and len(frame) >= 14:
+        out["mac"] = _mac_text(frame[6:12])
+    if not (out["mac"] or out["system_name"] or out["model"]):
+        return None
+    # 证据串**只写来源类型**, 不嵌自报文本 —— 这条串会进报告里的属性值
+    # (指标卡 title/data-hint), 自报文本一律只进文本节点 (spec M4.5)。
+    out["evidence"] = "LLDP 自报"
+    return out
+
+
+def _lldp_capability_tokens(val):
+    """LLDP System Capabilities (TLV 7) → 可读能力串。
+
+    TLV 7 的值是 **4 字节**: 前 2 字节 = Supported Capabilities
+    (设备**支持**的能力位图), 后 2 字节 = Enabled (已启用的能力)。
+    这里取**前 2 字节 (支持位)** —— 设备类型看支持位更准。
+
+    位序按 IEEE 802.1AB-2016 Table 8-4 (与 `scapy.contrib.lldp` 同口径):
+    bit0 Other / 1 Repeater / 2 MAC Bridge / 3 WLAN Access Point /
+    4 Router / 5 Telephone / 6 DOCSIS Cable Device / 7 Station Only /
+    8 C-VLAN Component / 9 S-VLAN Component。
+    """
+    if len(val) < 2:
+        return ""
+    try:
+        bits = struct.unpack("!H", val[:2])[0]
+    except Exception:
+        return ""
+    names = ("other", "repeater", "mac bridge", "wlan access point", "router",
+             "telephone", "docsis cable device", "station only",
+             "c-vlan component", "s-vlan component")
+    out = [names[i] for i in range(len(names)) if bits & (1 << i)]
+    return ", ".join(out)
+
+
+def _cdp_capability_tokens(val):
+    """CDP Capabilities (TLV 0x0004, 4 字节位图) → 可读能力串。
+
+    位序按 CDP 规范 (与 `scapy.contrib.cdp._cdp_capabilities` 同口径):
+    0x01 Router / 0x02 Transparent Bridge / 0x04 Source Route Bridge /
+    0x08 Switch / 0x10 Host / 0x20 IGMPCapable / 0x40 Repeater。
+
+    v1.27.0 初版把 0x04 当 Switch、0x08 当 Host …… 整体错位一位 ——
+    报告里会把一台 Cisco 交换机写成「host, repeater」。
+    """
+    if len(val) < 4:
+        return ""
+    try:
+        bits = struct.unpack("!I", val[:4])[0]
+    except Exception:
+        return ""
+    names = ((0x01, "router"), (0x02, "transparent bridge"),
+             (0x04, "source route bridge"), (0x08, "switch"),
+             (0x10, "host"), (0x20, "igmp capable"), (0x40, "repeater"))
+    out = [name for bit, name in names if bits & bit]
+    return ", ".join(out)
+
+
+def _cdp_parse_addresses(val):
+    """从 CDP Addresses TLV (0x0002) 里取第一个 IPv4 管理地址。
+
+    **规范布局** (与 scapy contrib/cdp.py 的 `CDPMsgAddr` 一致):
+        地址个数 (4 字节, !I)  +  N 条 CDPAddrRecord
+    CDPAddrRecord: ptype(1) plen(1) proto(plen) addrlen(2) addr(addrlen)。
+    IPv4 记录的 proto 末字节是 0xCC (NLPID)。
+
+    v1.27.0: 原实现从偏移 0 读记录 —— 漏掉那 4 字节计数前缀, 真实 CDP 帧的
+    管理地址**一条都取不到** (mgmt_same_subnet / 异网段标注随之全废)。
+    现严格按规范从偏移 4 读; **不做偏移 0 的回落** —— 非标帧宁可返回空
+    (如实写「未取到」), 也不能把计数字节当成地址记录解析出一个假地址。
+    """
+    n = len(val)
+
+    def _scan(start):
+        i = start
+        while i + 4 <= n:
+            ptype = val[i]
+            plen = val[i + 1]
+            i += 2
+            if i + plen + 2 > n:
+                break
+            proto = val[i:i + plen]
+            i += plen
+            alen = struct.unpack("!H", val[i:i + 2])[0]
+            i += 2
+            if i + alen > n:
+                break
+            addr = val[i:i + alen]
+            i += alen
+            if alen == 4 and (proto.endswith(b"\xcc") or ptype in (0x01, 0x02)):
+                try:
+                    return socket.inet_ntoa(addr)
+                except Exception:
+                    return ""
+        return ""
+
+    if n < 8:
+        return ""
+    return _scan(4)
+
+
+def _parse_cdp_frame(frame):
+    """解析 CDP 帧 (ethertype 0x9093 / SNAP 封装)。返回 dict 或 None。
+
+    取 Device ID (设备名) / Platform (型号) / Port ID / Address (管理地址)。
+    解析手写实现, 不依赖 scapy (spec M2.4)。
+    """
+    etype, payload = _l2_payload(frame)
+    if etype != b"\x90\x93" or not payload:
+        return None
+    # SNAP 头: AA AA 03 + OUI(3) + PID(2); CDP 的 PID = 0x2000
+    if len(payload) >= 8 and payload[0:3] == b"\xaa\xaa\x03":
+        pid = struct.unpack("!H", payload[6:8])[0]
+        if pid != 0x2000:
+            return None
+        payload = payload[8:]
+    if len(payload) < 4:
+        return None
+    out = {"kind": "cdp", "mac": "", "ip": "", "model": "",
+           "system_name": "", "port_id": "", "mgmt_ip": ""}
+    i, n = 4, len(payload)          # version(1) ttl(1) checksum(2)
+    while i + 4 <= n:
+        t, ln = struct.unpack("!HH", payload[i:i + 4])
+        # CDP 的 length 字段**含 4 字节 type+len 头** (Cisco 文档: "length of
+        # the Type/Length/Value fields"; Wireshark packet-cdp.c 每个 TLV
+        # `offset += length`、值取 `length-4`; scapy CDPMsgGeneric 同口径)。
+        # v1.27.0 初版把 ln 当**值**长度 —— 真实帧的每个 TLV 都会多读 4 字节,
+        # 型号 / 端口名 / 管理地址全部串味, 整帧解析失效。
+        if ln < 4 or ln > n - i:
+            break
+        val = payload[i + 4:i + ln]
+        i += ln
+        # CDP TLV 类型号 (与 scapy contrib/cdp.py 的 _cdp_tlv_types 一致):
+        #   0x0001 Device ID / 0x0002 Addresses / 0x0003 Port ID /
+        #   0x0004 Capabilities / 0x0005 Software Version / 0x0006 Platform
+        # v1.27.0 初版把 0x0003 当成 Platform、0x0004 当成 Port ID、地址用
+        # 0x0016 —— 全错, 真实 CDP 帧会被解析成「端口名当型号」。
+        if t == 0x0001:              # Device ID (设备名)
+            out["system_name"] = val.decode("utf-8", "ignore").strip()
+        elif t == 0x0003:            # Port ID
+            out["port_id"] = val.decode("utf-8", "ignore").strip()
+        elif t == 0x0006:            # Platform (设备型号)
+            out["model"] = val.decode("utf-8", "ignore").strip()
+        elif t == 0x0005:            # Software Version
+            out["software_version"] = val.decode("utf-8", "ignore").strip()
+        elif t == 0x0004:            # Capabilities (4 字节位图)
+            out["capabilities"] = _cdp_capability_tokens(val)
+        elif t == 0x0002:            # Addresses (CDPAddrRecord 序列)
+            ip = _cdp_parse_addresses(val)
+            if ip and not out["mgmt_ip"]:
+                out["mgmt_ip"] = ip
+    if not out["mac"] and len(frame) >= 14:
+        out["mac"] = _mac_text(frame[6:12])
+    if not (out["mac"] or out["system_name"] or out["model"]):
+        return None
+    # 证据串只写来源类型, 不嵌自报文本 (spec M4.5)。
+    out["evidence"] = "CDP 自报"
+    return out
+
+
+def _parse_arp_frame(frame):
+    """从 ARP 帧取 (发送方 MAC, 发送方 IP)。非 ARP 或格式不对返回 None。
+
+    v1.27.0: 走 `_l2_payload()` 剥 VLAN 标签 —— 原先固定读 frame[12:14] /
+    frame[14:], 带 802.1Q 标签的 ARP 帧会被整帧漏采 (独立审查建议项 4)。
+    """
+    etype, payload = _l2_payload(frame)
+    if etype != b"\x08\x06" or len(payload) < 28:
+        return None
+    arp = payload
+    try:
+        op = struct.unpack("!H", arp[6:8])[0]
+        sha = arp[8:14]
+        spa = arp[14:18]
+    except Exception:
+        return None
+    if op not in (1, 2):
+        return None
+    ip = socket.inet_ntoa(spa)
+    return {"kind": "arp", "mac": _mac_text(sha), "ip": ip, "model": "",
+            "system_name": "", "port_id": "", "mgmt_ip": "",
+            "evidence": "ARP %s (发送方 %s)" % (
+                "请求" if op == 1 else "应答", ip)}
+
+
+def _parse_dhcp_frame(frame):
+    """从 DHCP 广播帧取 (源 MAC, 源 IP)。无 IP 的设备也能被发现。
+
+    v1.27.0: 同 ARP —— 走 `_l2_payload()` 剥 VLAN 标签 (独立审查建议项 4)。
+    """
+    etype, payload = _l2_payload(frame)
+    if etype != b"\x08\x00" or len(payload) < 28:
+        return None
+    ip_hdr = payload[:20]
+    if ip_hdr[9] != 17:                     # 必须是 UDP
+        return None
+    ihl = (ip_hdr[0] & 0x0F) * 4
+    if ihl < 20 or len(payload) < ihl + 8:
+        return None
+    udp = payload[ihl:ihl + 8]
+    sport = struct.unpack("!H", udp[0:2])[0]
+    if sport not in (67, 68):
+        return None
+    src_ip = socket.inet_ntoa(ip_hdr[12:16])
+    if src_ip == "0.0.0.0":
+        src_ip = ""
+    return {"kind": "dhcp", "mac": _mac_text(frame[6:12]), "ip": src_ip,
+            "model": "", "system_name": "", "port_id": "", "mgmt_ip": "",
+            "evidence": "DHCP 广播 (源 %s)" % (src_ip or "无 IP")}
+
+
+def _parse_l2_frame(frame):
+    """按以太类型分发一帧, 返回解析出的记录列表 (可能为空)。"""
+    etype, payload = _l2_payload(frame)
+    if not etype:
+        return []
+    if etype == b"\x88\xcc":
+        rec = _parse_lldp_frame(frame)
+        return [rec] if rec else []
+    if etype == b"\x90\x93":
+        rec = _parse_cdp_frame(frame)
+        return [rec] if rec else []
+    if etype == b"\x08\x06":
+        rec = _parse_arp_frame(frame)
+        return [rec] if rec else []
+    if etype == b"\x08\x00":
+        rec = _parse_dhcp_frame(frame)
+        return [rec] if rec else []
+    return []
+
+
+def _merge_l2_neighbors(records, local_nets=None, our_mac=""):
+    """把二层通告/广播记录合并成统一邻居列表 (按 MAC 去重)。
+
+    LLDP/CDP 的自报信息优先于 ARP/DHCP 的广播信息 (自报更权威)。
+    字段口径见 spec M2.5; 所有记录字段集固定 —— 报告层按表格渲染。
+    """
+    nets = local_nets if local_nets is not None else _local_ipv4_networks()
+    mine = _norm_mac(our_mac)
+    merged = {}
+    order = []
+    for rec in records or []:
+        if not isinstance(rec, dict):
+            continue
+        mac = _norm_mac(rec.get("mac") or "")
+        if not mac or not _is_valid_unicast_mac(mac):
+            continue
+        if mine and mac == mine:
+            continue                              # 本机自己的帧
+        cur = merged.get(mac)
+        if cur is None:
+            cur = {k: "" for k in _NEIGHBOR_FIELDS}
+            cur["mac"] = mac
+            cur["device_type"] = "unknown"
+            cur["mgmt_same_subnet"] = None
+            merged[mac] = cur
+            order.append(mac)
+        kind = rec.get("kind") or ""
+        if kind in ("lldp", "cdp"):
+            cur["kind"] = kind
+            for k in ("model", "system_name", "port_id", "port_description",
+                      "mgmt_ip", "software_version", "capabilities"):
+                if rec.get(k) and not cur.get(k):
+                    cur[k] = rec[k]
+        elif not cur.get("kind"):
+            cur["kind"] = kind
+        if rec.get("ip") and not cur.get("ip"):
+            cur["ip"] = rec["ip"]
+        if rec.get("evidence") and (kind in ("lldp", "cdp")
+                                    or not cur.get("evidence")):
+            cur["evidence"] = rec["evidence"]
+    out = []
+    for mac in order:
+        cur = merged[mac]
+        cur["device_type"] = _device_type_from_text(
+            cur.get("system_name"), cur.get("model"), cur.get("port_id"))
+        if cur.get("mgmt_ip"):
+            cur["mgmt_same_subnet"] = _ip_in_local_nets(cur["mgmt_ip"], nets)
+        out.append(cur)
+    return out
+
+
+def _l2_sniff(dev_name, window_s):
+    """被动嗅探二层通告 (LLDP/CDP) 与 ARP/DHCP 广播源。
+
+    抓包走既有原生 pcap 层, 不引入新依赖 (spec M2.2)。返回:
+      {"ok", "error", "window_s", "frames", "neighbors"}
+    """
+    out = {"ok": False, "error": "", "window_s": int(window_s or 0),
+           "frames": 0, "neighbors": []}
+    if not dev_name:
+        out["error"] = "找不到可嗅探的网卡"
+        return out
+    handle, err = _pcap_open(dev_name, promisc=1, to_ms=200)
+    if not handle:
+        out["error"] = err or "打开网卡失败"
+        return out
+    dll = _npcap_dll()
+    try:
+        if not _pcap_set_filter(handle, _L2_SNIFF_BPF):
+            out["error"] = "抓包过滤器设置失败 (BPF 编译错误)"
+            return out
+        deadline = time.time() + max(1, int(window_s or 0))
+        while time.time() < deadline:
+            raw = _pcap_read(handle, timeout_ms=200)
+            if not raw:
+                continue
+            out["frames"] += 1
+            for rec in _parse_l2_frame(raw):
+                out["neighbors"].append(rec)
+        out["ok"] = True
+        return out
+    finally:
+        try:
+            dll.pcap_close(handle)
+        except Exception:
+            pass
+
+
+def _l2_collect(dev_name, window_s, our_mac=""):
+    """层 2 采集 (进程内缓存: 同一网卡在同一次运行里只嗅探一次)。
+
+    返回 {"ok", "error", "window_s", "frames", "neighbors", "cached"}。
+    """
+    if not dev_name:
+        return {"ok": False, "error": "找不到可嗅探的网卡",
+                "window_s": int(window_s or 0), "frames": 0,
+                "neighbors": [], "cached": False}
+    hit = _L2_SNIFF_CACHE.get(dev_name)
+    if hit and (time.time() - hit["at"]) < _L2_SNIFF_CACHE_TTL:
+        res = dict(hit["result"])
+        res["cached"] = True
+        return res
+    raw = _l2_sniff(dev_name, window_s)
+    res = {"ok": bool(raw.get("ok")), "error": raw.get("error", ""),
+           "window_s": raw.get("window_s", 0), "frames": raw.get("frames", 0),
+           "neighbors": _merge_l2_neighbors(raw.get("neighbors") or [],
+                                           our_mac=our_mac),
+           "cached": False}
+    _L2_SNIFF_CACHE[dev_name] = {"at": time.time(), "result": res}
+    return res
+
+
+def _l2_cached_neighbors(dev_name):
+    """取同一次运行里已采到的二层通告邻居 (不触发新的嗅探)。
+
+    过期的缓存一律当没有 —— 陈旧的邻居比没有邻居更糟 (对端身份会写错)。
+    """
+    hit = _L2_SNIFF_CACHE.get(dev_name)
+    if not hit:
+        return []
+    if (time.time() - hit["at"]) >= _L2_SNIFF_CACHE_TTL:
+        return []
+    return hit["result"].get("neighbors") or []
+
+
+def _match_neighbor_by_mac(neighbors, mac):
+    """按 MAC 在邻居列表里找一条记录; 找不到返回 None。"""
+    want = _norm_mac(mac)
+    if not want:
+        return None
+    for n in neighbors or []:
+        if not isinstance(n, dict):
+            continue
+        if _norm_mac(n.get("mac") or "") == want:
+            return n
+    return None
+
+
+def _peer_geo_enabled():
+    """层 3 开关: NP_PEER_GEO=1 开启 (默认关闭, spec M3.1)。"""
+    return _env_flag("NP_PEER_GEO")
+
+
+def _is_public_ipv4(ip):
+    """是否可外发的公网 IPv4 (私有/保留/组播/回环/链路本地一律不发)。
+
+    判据用 `is_global` —— Python 3.13 的 `is_global` **不含** 100.64.0.0/10
+    (运营商 CGNAT 段), 而 `is_private` 不含它 (实测 `IPv4Address('100.64.0.1')
+    .is_private` 为 False) —— 只判 is_private 会把 CGNAT 地址当成公网发出去。
+    """
+    try:
+        a = ipaddress.IPv4Address(str(ip).strip())
+    except Exception:
+        return False
+    if not a.is_global:
+        return False
+    if a.is_multicast or a.is_loopback or a.is_link_local:
+        return False
+    if a.is_reserved or a.is_unspecified:
+        return False
+    return True
+
+
+def _peer_geo_lookup(ip):
+    """层 3: 公网 IP 归属查询 (默认关闭; 复用既有 get_ip_geo)。"""
+    if not _peer_geo_enabled():
+        return None
+    if not _is_public_ipv4(ip):
+        return None
+    if NETWORK_CONFIG.get("offline"):
+        return None
+    return get_ip_geo(ip)
+
+
+def _peer_geo_disclosure(count):
+    """层 3 披露文案 (发了几个 IP、用的哪个域名)。"""
+    if not count:
+        return ""
+    host = urlsplit(IP_GEO_SERVICE.replace("{ip}", "0")).netloc
+    return ("%d 个公网 IP 经 %s 查询归属 (只发这些 IP); 设 NP_PEER_GEO=0 可关闭"
+            % (count, host))
+
+
+def _loopback_peer_label(scope, peer=None):
+    """对端 (默认网关) 标签 —— **唯一来源** (spec M1.4)。
+
+    lan 与 loopback 两个模块共用本函数, 报告层只消费产出的字符串, 不再各写
+    一套条件。五档 (编号与 spec M1.4 一一对应):
+      ① scope == access         → 运营商接入侧（PPPoE 拨号会话确认）
+      ② 有自报型号 / 设备类型   → 默认网关（<型号>, <厂商>）
+      ③ 仅厂商倾向 consumer     → 默认网关（厂商 X，厂商倾向消费级；无型号证据，疑似家用路由器）
+      ④ 有厂商但角色是 enterprise / unknown
+                                  → 默认网关（厂商 X，厂商倾向企业级|未知；无型号证据）
+      ⑤ 完全没有厂商证据        → 默认网关 (类型未知, 可能是家用路由器)（逐字不变）
+
+    注意: ① 只由 PPPoE 拨号会话决定 (spec M1.5 —— 新证据不改写 scope)。
+    """
+    if scope == "access":
+        return "运营商接入侧（PPPoE 拨号会话确认）"
+    peer = peer or {}
+    model = str(peer.get("model") or "").strip()
+    dtype = str(peer.get("device_type") or "").strip()
+    vendor = str(peer.get("vendor") or "").strip()
+    # 显示用短形 (去掉「（华为）」这类括注), 查表仍用原始厂商名。
+    vdisp = _vendor_short(vendor)
+    ident = model or _DEVICE_TYPE_LABEL.get(dtype, "")
+    if ident:
+        if len(ident) > 60:
+            ident = ident[:59] + "…"
+        return "默认网关（%s，%s）" % (ident, vdisp or "厂商未知")
+    if vendor and _vendor_role(vendor) == "consumer":
+        return ("默认网关（厂商 %s，厂商倾向消费级；无型号证据，疑似家用路由器）"
+                % vdisp)
+    if vendor:
+        # 有厂商但不是消费级 (企业级 / 未知) —— 绝不能再写「可能是家用路由器」:
+        # 同一行下面就摆着厂商证据, 两句自相矛盾 (v1.27.0 独立审查阻断项 3)。
+        role = _vendor_role(vendor)
+        role_txt = "企业级" if role == "enterprise" else "未知"
+        return "默认网关（厂商 %s，厂商倾向%s；无型号证据）" % (vdisp, role_txt)
+    return "默认网关 (类型未知, 可能是家用路由器)"
+
+
+def _build_peer_info(gw_ip, gw_mac, neighbors=None, do_online_oui=True):
+    """对端 (P2 · 默认网关) 的身份信息 —— 层 1 + 层 2 自报。
+
+    层 1: 网关 MAC → OUI 厂商 → 厂商角色倾向。
+    层 2: 若二层通告里该设备自报了型号/类型, 覆盖层 1 (自报比 OUI 更硬)。
+    返回 {"ip", "mac", "vendor", "vendor_role", "model", "device_type",
+    "system_name", "port_id", "mgmt_ip", "mgmt_same_subnet", "evidence"}。
+    """
+    mac = _norm_mac(gw_mac)
+    peer = {"ip": gw_ip or "", "mac": mac, "vendor": "",
+            "vendor_role": "unknown", "model": "", "device_type": "unknown",
+            "system_name": "", "port_id": "", "mgmt_ip": "",
+            "mgmt_same_subnet": None, "evidence": "未取到网关 MAC"}
+    if not mac:
+        return peer
+    peer["vendor"] = _oui_vendor(mac)
+    if not peer["vendor"] and do_online_oui:
+        peer["vendor"] = _oui_vendor_online(mac)
+    peer["vendor_role"] = _vendor_role(peer["vendor"])
+    peer["evidence"] = "网关 MAC 的 OUI 厂商 (%s)" % (
+        _vendor_short(peer["vendor"]) or "未知")
+    rec = _match_neighbor_by_mac(neighbors, mac)
+    if rec:
+        peer["model"] = rec.get("model") or ""
+        peer["device_type"] = rec.get("device_type") or "unknown"
+        peer["system_name"] = rec.get("system_name") or ""
+        peer["port_id"] = rec.get("port_id") or ""
+        peer["mgmt_ip"] = rec.get("mgmt_ip") or ""
+        peer["mgmt_same_subnet"] = rec.get("mgmt_same_subnet")
+        # 证据串**只写来源类型**: 这条串会进报告的属性值 (指标卡 title /
+        # data-hint), 自报的系统名/端口名一律只进文本节点 (spec M4.5)。
+        peer["evidence"] = "二层通告自报 (%s)" % (rec.get("kind") or "二层通告")
+    return peer
+
+
 class LANDeviceScanner:
     """局域网设备扫描 (ping sweep + ARP 表交叉 + MAC 厂商识别)。"""
 
@@ -11995,11 +12886,74 @@ class LANDeviceScanner:
         local_net = _get_local_subnet(local_ip)
         devices = []
 
+        # ── 层 2: 二层通告嗅探 (后台线程, 与其余采集并行) ──
+        # spec M2.3: 帧读取放独立线程, 模块总耗时 ≈ max(窗口, 其余采集耗时);
+        # 窗口计入 lan 模块 150 秒超时预算。
+        l2 = {"enabled": False, "ok": False, "reason": "", "device": "",
+              "window_s": 0, "frames": 0, "neighbors": [], "clamped": ""}
+        window = _l2_sniff_window()
+        # 窗口必须留在 lan 模块超时预算内 (150s) —— 留 30 秒给其余采集。
+        # 超预算要**压下来并说明**, 不能静默跑成模块超时。
+        _budget = _module_timeout("lan")
+        _max_window = max(10, _budget - 30)
+        if window > _max_window:
+            window = _max_window
+            l2["clamped"] = ("采样窗口被压到 %d 秒 (LAN 模块超时预算 %d 秒, "
+                             "留 30 秒给其余采集)" % (window, _budget))
+        l2["window_s"] = window
+        l2_thread = None
+        l2_box = {}
+        if window <= 0:
+            l2["reason"] = "二层通告嗅探已关闭 (NP_L2_SNIFF_WINDOW=0)"
+        else:
+            _ok, _why = _l2_available()
+            if not _ok:
+                l2["reason"] = _why
+            else:
+                _route = _loopback_route_info()
+                _dev = (_loopback_find_device(_route.get("desc") or "")
+                        if _route else "")
+                if not _dev:
+                    l2["reason"] = ("默认路由网卡不在 Npcap 设备列表里, "
+                                    "跳过二层通告嗅探")
+                else:
+                    l2["enabled"] = True
+                    l2["device"] = _dev
+
+                    def _sniff_worker():
+                        try:
+                            l2_box["res"] = _l2_collect(
+                                _dev, window,
+                                our_mac=(_route or {}).get("mac") or "")
+                        except Exception as e:
+                            l2_box["res"] = {"ok": False, "error": str(e),
+                                              "window_s": window, "frames": 0,
+                                              "neighbors": [], "cached": False}
+
+                    l2_thread = threading.Thread(target=_sniff_worker,
+                                                 daemon=True)
+                    l2_thread.start()
+
         # 以 ARP 表为主 (一次命令获取全部近期通信设备, 避免 254 次 ping sweep)
         arp_map = self._get_arp_map()
+        local_nets = _local_ipv4_networks()
         for ip, mac in sorted(arp_map.items()):
-            if local_net and ipaddress.IPv4Address(ip) not in local_net:
+            # v1.27.0 (spec M1.6): 子网过滤改按**本机全部 IPv4 网段** ——
+            # 原先只看主 IP 的网段, 第二块网卡的邻居被整条丢弃。异网段条目
+            # 不再静默丢弃: 保留并标注来源接口与网段归属, 不当故障报。
+            try:
+                addr = ipaddress.IPv4Address(ip)
+            except Exception:
                 continue
+            if addr.is_loopback or addr.is_link_local:
+                continue
+            net = _local_net_for_ip(ip, local_nets)
+            if local_nets and net is None:
+                iface, segment = "", "异网段"
+            elif net is not None:
+                iface, segment = net["alias"], "同网段"
+            else:
+                iface, segment = "", ""
             # 过滤广播/组播/协议保留 MAC (用统一 helper, 比手写前缀更稳):
             #   - ff-ff-ff-ff-ff-ff  L2 广播
             #   - 01-00-5e-xx-xx-xx   IPv4 组播 (224/4)
@@ -12010,15 +12964,32 @@ class LANDeviceScanner:
             devices.append({
                 "ip": ip, "mac": mac, "vendor": _oui_vendor(mac),
                 "is_gateway": "是" if ip == gateway else "",
+                "interface": iface, "segment": segment,
             })
+
+        # 等二层嗅探线程收尾 (窗口内没帧就自然到期)。
+        # v1.27.0: 必须**先 join 再做厂商补查** —— 二层通告邻居是嗅探线程的
+        # 产出, 原先补查跑在 join 之前, 那时 l2["neighbors"] 还是空表, 二层
+        # 邻居的厂商补查根本不会触发 (独立审查应修项 2)。
+        if l2_thread is not None:
+            l2_thread.join(timeout=max(5, window + 20))
+            _sniff = l2_box.get("res") or {}
+            l2["ok"] = bool(_sniff.get("ok"))
+            l2["frames"] = int(_sniff.get("frames") or 0)
+            l2["neighbors"] = _sniff.get("neighbors") or []
+            if not l2["ok"] and _sniff.get("error"):
+                l2["reason"] = _sniff["error"]
 
         # 在线补查本地表未命中的厂商 (mac.bmcx.com): OUI 级去重 + 并发,
         # 失败/离线时静默保持"未知", 不影响扫描主流程。
+        # v1.27.0: 二层通告邻居与 ARP 设备合并到同一批补查 (同一张表、同一轮请求)。
         unknown_ouis = {}
         for d in devices:
             if not d.get("vendor") and d.get("mac"):
-                p6 = d["mac"].replace("-", "").replace(":", "").upper()[:6]
-                unknown_ouis.setdefault(p6, d["mac"])
+                unknown_ouis.setdefault(_mac_prefix(d["mac"]), d["mac"])
+        for n in l2["neighbors"]:
+            if not n.get("vendor") and n.get("mac"):
+                unknown_ouis.setdefault(_mac_prefix(n["mac"]), n["mac"])
         if unknown_ouis:
             hits = {}
 
@@ -12042,9 +13013,46 @@ class LANDeviceScanner:
                             pass
             for d in devices:
                 if not d.get("vendor") and d.get("mac"):
-                    p6 = d["mac"].replace("-", "").replace(":", "").upper()[:6]
+                    p6 = _mac_prefix(d["mac"])
                     if hits.get(p6):
                         d["vendor"] = hits[p6]
+            for n in l2["neighbors"]:
+                if not n.get("vendor") and n.get("mac"):
+                    p6 = _mac_prefix(n["mac"])
+                    if hits.get(p6):
+                        n["vendor"] = hits[p6]
+
+        # ── 对端 (P2 · 默认网关) 身份: 层 1 MAC/厂商 + 层 2 自报 ──
+        gw_mac = _gateway_mac_via_neighbor(gateway)
+        if not gw_mac:
+            gw_mac = _norm_mac(arp_map.get(gateway) or "")
+        peer = _build_peer_info(gateway, gw_mac, l2["neighbors"])
+        # lan 的对端标签描述**设备身份** (厂商 / 型号), 不描述接入侧归属 ——
+        # 后者由 loopback 模块按 PPPoE 判 (`scope`), 两者是不同问题:
+        # 「这台设备是华为的交换机」与「这个对端在运营商接入侧」可以同时成立。
+        # lan 不重复跑一遍 PowerShell 判 PPPoE (慢, 且两处判定易打架)。
+        peer["label"] = _loopback_peer_label("unknown", peer)
+
+        # ── 层 3: 公网 IP 归属 (默认关闭, 启用时披露) ──
+        peer_geo = {}
+        geo_count = 0
+        # 计数只算**真发出去的**请求: 离线开关开着时一个都不发, 也不能披露。
+        if _peer_geo_enabled() and not NETWORK_CONFIG.get("offline"):
+            # v1.27.0: 按**去重后的 IP** 计数与请求 —— 同一管理地址出现在多条
+            # 邻居记录里时, 原先会重复请求并把披露的「N 个公网 IP」报虚
+            # (独立审查建议项 5)。
+            _geo_seen = set()
+            for n in l2["neighbors"]:
+                ip = n.get("mgmt_ip") or ""
+                if not _is_public_ipv4(ip) or ip in _geo_seen:
+                    continue
+                _geo_seen.add(ip)
+                geo_count += 1
+                g = _peer_geo_lookup(ip)
+                if g:
+                    peer_geo[ip] = " ".join(
+                        x for x in (g.get("country"), g.get("region"),
+                                    g.get("city"), g.get("isp")) if x)
 
         # 评估
         issues = []
@@ -12063,6 +13071,38 @@ class LANDeviceScanner:
             disclosures.append(
                 f"{_OUI_ONLINE_SENT['n']} 个未知厂商前缀经 {_oui_host} 在线补查 "
                 f"(只发该设备的 MAC 地址); 设 NP_NO_ONLINE_OUI=1 可关闭")
+        # 层 2 状态说明 —— 信息级发现项, 不是问题 (spec M2.8 / M5.3):
+        # 「未捕获到」≠「没有」, 绝不能写成「无接入设备」。
+        # 放 issues (而不是 disclosures) 是为了终端也能看到 —— 终端只打
+        # issues, 报告层的 disclosures 只在报告里出现。
+        if l2["enabled"]:
+            if not l2["ok"]:
+                l2_note = "二层通告嗅探未完成: %s" % (l2["reason"] or "未知原因")
+            elif not l2["neighbors"]:
+                l2_note = ("采样窗口 %d 秒内未捕获到二层通告 (不代表没有接入设备; "
+                           "交换机 LLDP 周期通常 30 秒, 可调大窗口重试)"
+                           % l2["window_s"])
+            else:
+                l2_note = ""
+        else:
+            # 未执行也要写清窗口时长 —— verify 4.7 要求「输出里写的窗口时长
+            # 与实际一致」, 非管理员是常态, 不能只在「未捕获到」时才写窗口。
+            l2_note = ("二层通告嗅探未执行 (采样窗口 %d 秒): %s"
+                       % (l2["window_s"], l2["reason"])) if l2["reason"] else ""
+        if l2.get("clamped"):
+            l2_note = (l2_note + "; " + l2["clamped"]) if l2_note else l2["clamped"]
+        if l2_note:
+            issues.append({
+                "type": "l2_status",
+                "severity": "info",
+                "message": l2_note,
+                "detail": ("二层通告 (LLDP/CDP) 由交换机/AP/光猫周期性广播, "
+                           "含设备型号与管理地址 —— 没有 IP 的哑设备只能靠它发现"),
+                "action": ("以管理员身份运行可启用该层 (需安装 Npcap); "
+                           "采样窗口可用 NP_L2_SNIFF_WINDOW 调整"),
+            })
+        if geo_count:
+            disclosures.append(_peer_geo_disclosure(geo_count))
         if not devices:
             issues.append({
                 "type": "no_devices",
@@ -12100,6 +13140,21 @@ class LANDeviceScanner:
             "subnet": str(local_net) if local_net else "",
             "devices": devices,
             "device_count": len(devices),
+            # v1.27.0: 对端识别结果。neighbors = P1 接入侧设备 (二层通告
+            # /广播嗅探到的直连邻居); peer = P2 默认网关身份; l2 = 嗅探状态。
+            "neighbors": l2["neighbors"],
+            "peer": peer,
+            "peer_geo": peer_geo,
+            "l2": {
+                "l2_enabled": bool(l2["enabled"]),
+                "l2_ok": bool(l2["ok"]),
+                "l2_window_s": int(l2["window_s"]),
+                "l2_frames": int(l2["frames"]),
+                "l2_neighbors": len(l2["neighbors"]),
+                "l2_models": sum(1 for n in l2["neighbors"]
+                                 if n.get("model")),
+                "l2_reason": l2["reason"],
+            },
             "issues": issues,
             "disclosures": disclosures,
             "assessment": assessment,
@@ -19058,7 +20113,28 @@ def _metrics_loopback(res):
                     "低于 %.0f%% 说明终端到网关这一段有瓶颈"
                     % int(LOOPBACK_MIN_RATIO_PCT)))
     out.append(("测速区间", "终端 → 网关 (流量不出接入网)", "ok"))
-    out.append(("对端", res.get("scope_label") or "默认网关 (类型未知)", "ok"))
+    peer = res.get("peer") or {}
+    peer_hint = ""
+    if peer.get("evidence"):
+        # 终端里这行是追加在指标值后面的, 证据串太长会把行撑爆 —— 截断到 60 字。
+        _ev = str(peer["evidence"])
+        peer_hint = "对端识别依据: %s" % (_ev if len(_ev) <= 60
+                                          else _ev[:59] + "…")
+    # 指标值里可能带自报型号 (自报文本) —— title 属性里不能带它, 用固定
+    # 文案覆盖 (spec M4.5: 自报文本只进文本节点)。
+    # 对端文案**唯一来源**: scope_label 缺失时也走 `_loopback_peer_label()`,
+    # 不另写一份兜底短语 (渲染层不得有第二份对端条件表达式)。
+    _peer_label = (res.get("scope_label") or
+                    _loopback_peer_label(res.get("scope") or "unknown", peer))
+    # 判定按**渲染值**而不是按字段: 将来 `scope_label` 由别处产生, 只要值里
+    # 带了自报串就会被这条规则盖住, 不会退化成属性泄漏。
+    _peer_title = ""
+    for _k in ("model", "system_name", "port_id"):
+        _sv = str(peer.get(_k) or "").strip()
+        if _sv and _sv in _peer_label:
+            _peer_title = "对端: 型号与系统名见技术附录"
+            break
+    out.append(("对端", _peer_label, "ok", peer_hint, _peer_title))
     caveat = _loopback_kind_text(kind, res)["metric"]
     if caveat:
         out.append(caveat)
@@ -19070,7 +20146,13 @@ def _metrics_loopback(res):
 
 
 def _issues_loopback(res):
-    """环回测速的发现项 (由 probe 产出的 issues 转成报告格式)。"""
+    """环回测速的发现项 (由 probe 产出的 issues 转成报告格式)。
+
+    v1.27.0: **隐私披露不进发现项** —— 披露不是「发现」, 进发现项就会进待办
+    清单 (等于给客户多列一条要处理的事), 与 spec M4.4「待办清单不新增条目」
+    相悖。披露改为出现在**环回章节的说明**里 (客户报告) 与 raw JSON 里;
+    lan 模块的厂商补查披露仍按既有口径留在它的发现项里 (v1.20.0 行为不变)。
+    """
     out = []
     if not res or "error" in res:
         return out
@@ -20179,6 +21261,17 @@ def _metrics_lan(res):
     unknown = sum(1 for d in devs if not d.get("vendor") and d.get("mac"))
     if unknown:
         out.append(("未知厂商设备", f"{unknown} 台", "warn"))
+    # v1.27.0 (spec M4.1): 接入侧设备**只给结论数字**, 明细进技术附录。
+    # 采不到时这一条**不显示** —— 「接入设备 0 个」会被读成「没有接入设备」,
+    # 而「未捕获到」≠「没有」(spec M2.8 / M5.3); 未捕获到的事实走
+    # `issues` 的 info 级条目 (终端可见), 不占指标位。
+    nbrs = res.get("neighbors") or []
+    if nbrs:
+        n = len(nbrs)
+        m = sum(1 for x in nbrs if isinstance(x, dict) and x.get("model"))
+        out.append(("接入设备", "%d 个（型号识别 %d 个）" % (n, m), "ok",
+                    "二层通告/广播嗅探到的直连设备; 型号来自设备自报 "
+                    "(LLDP/CDP), 没有自报信息时只给数量"))
     return out
 
 
@@ -20532,17 +21625,21 @@ def _issues_lan(res):
     for i in (res.get("issues") or []):
         if isinstance(i, dict):
             sev = i.get("severity", "warning")
+            # 探针自带 action 的优先用它 (v1.27.0: 层 2 的降级建议由探针产出,
+            # 报告层不再另写一份 —— 免得两处文案打架)。
+            _act = i.get("action") or (
+                "以管理员身份重试; 无线网络开了 AP 隔离时看不到邻居属正常现象"
+                if i.get("type") == "no_devices" else
+                "ping 网关确认可达; 若可达则多为 ARP 表老化, 属正常现象"
+                if i.get("type") == "gateway_absent" else
+                "无需处理; 需要时可用 MAC 地址在厂商库核对"
+                if i.get("type") == "vendor_unknown" else "")
             out.append({
                 "severity": ("异常" if sev == "critical"
                              else "警告" if sev == "warning" else "信息"),
                 "text": i.get("message", ""),
                 "impact": i.get("detail", ""),
-                "action": ("以管理员身份重试; 无线网络开了 AP 隔离时看不到邻居属正常现象"
-                           if i.get("type") == "no_devices" else
-                           "ping 网关确认可达; 若可达则多为 ARP 表老化, 属正常现象"
-                           if i.get("type") == "gateway_absent" else
-                           "无需处理; 需要时可用 MAC 地址在厂商库核对"
-                           if i.get("type") == "vendor_unknown" else ""),
+                "action": _act,
             })
         elif isinstance(i, str):
             out.append({"severity": "警告", "text": i, "impact": "", "action": ""})
@@ -20887,7 +21984,8 @@ MODULE_PRESENTATION = {
                    "tech_keys": ["download_intervals_mbps", "upload_intervals_mbps"]},
     "lan":        {"verdict_fn": _verdict_lan,        "metrics_fn": _metrics_lan,
                    "issues_fn": _issues_lan,
-                   "tech_keys": ["devices"]},
+                   "tech_keys": ["devices", "neighbors", "peer", "l2",
+                                 "peer_geo"]},
     "tcpstats":   {"verdict_fn": _verdict_tcpstats,   "metrics_fn": _metrics_tcpstats,
                    "issues_fn": _issues_tcpstats},
     "proxy":      {"verdict_fn": _verdict_proxy,      "metrics_fn": _metrics_proxy,
@@ -20905,7 +22003,8 @@ MODULE_PRESENTATION = {
                    "tech_keys": ["levels", "target_candidates", "local_baseline",
                                  "established_before", "established_after"]},
     "loopback":   {"verdict_fn": _verdict_loopback,   "metrics_fn": _metrics_loopback,
-                   "issues_fn": _issues_loopback},
+                   "issues_fn": _issues_loopback,
+                   "tech_keys": ["peer"]},
 }
 
 
@@ -20915,7 +22014,7 @@ MODULE_PRESENTATION = {
 MODULE_EXPLAINS = {
     "linkspeed": "看电脑与网关之间的通道协商到了多高速率 (网线芯数/水晶头/WiFi 档位决定)。千兆宽带只协商到百兆是最常见的不达标原因。",
     "dhcp": "检查 IP 地址由谁分配。内网出现多台 DHCP 服务器 (常见于私接的路由器) 会导致上网时好时坏、网段错乱。",
-    "lan": "清点当前局域网在线设备 (基于 ARP 表), 可发现陌生设备或私接的路由器/交换机。",
+    "lan": "清点当前局域网在线设备（基于 ARP 表与二层通告 LLDP/CDP），可发现陌生设备或私接的路由器/交换机；没有 IP 的哑交换机/AP 靠设备自报通告识别。",
     "wifi": "扫描周边 WiFi 的信道占用并推荐最空闲信道。信道拥挤 = WiFi 慢但宽带本身正常, 换信道即可改善。",
     "ipv6": "检查新一代网络地址 (IPv6) 是否开通可用。部分运营商业务与测评依赖它, 缺失属资源配置问题非故障。",
     "egress": "检查是否同时存在多条上网出口 (如网线+VPN/加速器并行)。流量走错出口会出现『测速正常但某个软件不通』。",
@@ -21075,10 +22174,16 @@ def _present_module(key, raw_result, status):
         verdict = str(raw_result["error"])
 
     # 指标: 兼容老格式 (label, value) 和新格式 (label, value, level) / (label, value, level, hint)
+    # 第 5 个元素是 **属性安全** 的 title 覆盖串: 指标值里含自报文本 (型号 /
+    # 系统名) 时, title 属性里不能带它 —— 自报文本一律只进文本节点
+    # (spec M4.5)。给空串 = 用默认的「label: value」。
     raw_metrics = metrics_fn(raw_result) if raw_result else []
     metrics = []
     for m in raw_metrics:
-        if len(m) == 4:
+        if len(m) == 5:
+            metrics.append({"label": m[0], "value": m[1], "level": m[2] or "ok",
+                            "hint": m[3] or "", "title": m[4] or ""})
+        elif len(m) == 4:
             metrics.append({"label": m[0], "value": m[1], "level": m[2] or "ok", "hint": m[3] or ""})
         elif len(m) == 3:
             metrics.append({"label": m[0], "value": m[1], "level": m[2] or "ok", "hint": ""})
@@ -21574,6 +22679,18 @@ HEADER_MAP = {
     "ip": "IP 地址", "vendor": "厂商", "is_gateway": "网关",
     "devices": "设备列表", "device_count": "设备数", "subnet": "网段",
     "local_ip": "本机 IP",
+    # v1.27.0 对端识别 (二层通告邻居 / 默认网关身份)
+    "neighbors": "接入侧设备", "peer": "对端 (默认网关)", "l2": "二层通告嗅探",
+    "kind": "发现方式", "device_type": "设备类型", "model": "型号",
+    "system_name": "系统名", "port_id": "端口", "mgmt_ip": "管理地址",
+    "mgmt_same_subnet": "管理地址同网段", "evidence": "识别依据",
+    "port_description": "端口描述", "software_version": "软件版本",
+    "capabilities": "设备能力",
+    "vendor_role": "厂商倾向", "segment": "网段归属", "peer_geo": "公网归属",
+    "label": "对端标签",
+    "l2_enabled": "已启用", "l2_ok": "嗅探成功", "l2_window_s": "采样窗口(秒)",
+    "l2_frames": "捕获帧数", "l2_neighbors": "邻居数",
+    "l2_models": "型号识别数", "l2_reason": "说明",
     # TCP 传输质量
     "segments_sent": "发送段", "segments_received": "接收段",
     "retransmitted": "重传段", "error_segments": "错误段",
@@ -21791,6 +22908,55 @@ def _fmt_duration(ms):
     return f"{m} 分 {sec:02d} 秒"
 
 
+def _render_lan_neighbors_table(neighbors):
+    """二层通告邻居明细表 (v1.27.0)。
+
+    与通用 `_record_table` 的差别: 布尔列 (管理地址是否同网段) 转成
+    是/否, 且自报文本一律进**文本节点** (铁律: 自报型号/系统名不得进属性值)。
+    表头走 HEADER_MAP 中文表头。
+    """
+    if not isinstance(neighbors, list) or not neighbors:
+        return ""
+    keys = []
+    for x in neighbors:
+        if not isinstance(x, dict):
+            continue
+        for k in x.keys():
+            if k not in keys:
+                keys.append(k)
+    if not keys:
+        return ""
+    headers = [HEADER_MAP.get(k, k) for k in keys]
+
+    def _cell(val, key=""):
+        if isinstance(val, bool):
+            # verify 4.3: 管理地址不在本机任一网段时, 展示层要**写出「异网段」**
+            # (只写「否」读者得自己反推是什么意思)。
+            if key == "mgmt_same_subnet":
+                return "是" if val else "否（异网段）"
+            return "是" if val else "否"
+        if val is None:
+            return "N/A"
+        s = str(val)
+        return s if s else "N/A"
+
+    rows = [[_cell(x.get(k), k) for k in keys]
+            for x in neighbors if isinstance(x, dict)]
+    head = "".join("<th>%s</th>" % _html_esc(h) for h in headers)
+    body = "".join(
+        "<tr>" + "".join("<td>%s</td>" % _html_esc(c) for c in r) + "</tr>"
+        for r in rows[:20])
+    out = ("<div class='subcap'>%s (%d 条)</div>"
+           "<div class='tbl-wrap'><table class='tbl'><thead><tr>%s</tr></thead>"
+           "<tbody>%s</tbody></table></div>"
+           % (_html_esc(HEADER_MAP.get("neighbors", "neighbors")), len(rows),
+              head, body))
+    if len(rows) > 20:
+        out += ("<p class='muted'>… 还有 %d 条 (如需完整数据, 导出 JSON 报告)"
+                % (len(rows) - 20))
+    return out
+
+
 def _render_html_tech_block(key, raw_result, tech_keys, auto_open=True):
     """把模块的 raw 原始数据按 tech_keys 渲染成可折叠的 <details> 块。
 
@@ -21806,6 +22972,12 @@ def _render_html_tech_block(key, raw_result, tech_keys, auto_open=True):
     for k in tech_keys:
         v = raw_result.get(k)
         if v is None:
+            continue
+        # v1.27.0: 二层通告邻居: 布尔列转是/否, 自报文本只进文本节点。
+        # 放在通用列表分支**之前** —— 空列表时通用分支会渲染成裸「[]」
+        # (既没信息, 又像在报告「采集到 0 个」)。空表 → 什么都不渲染。
+        if key == "lan" and k == "neighbors":
+            out.append(_render_lan_neighbors_table(v))
             continue
         if isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
             # 链路速率: 自定义精简列, 避免 12 列全展示导致表格溢出
@@ -22920,7 +24092,10 @@ def _module_cards_section(modules, report, SKEY):
                 # 卡面只靠颜色传达"这条需要关注", 点数超过 5 个时长说明挤
                 # 变形, 移到 title 是更可读的方案
                 # title 包含完整名/值/说明, 窄屏 ellipsis 截断后仍能看到
-                full_title = f"{me.get('label','')}: {me.get('value','')}"
+                # `title` 覆盖串: 指标值含自报文本 (型号/系统名) 时用它替掉
+                # 「label: value」, 保证自报文本不进属性值 (spec M4.5)。
+                full_title = me.get("title") or \
+                    f"{me.get('label','')}: {me.get('value','')}"
                 if hint:
                     full_title += f"\n💡 {hint}"
                 # 数值在上、名称在下 (flex-column), 长名称可换行不再截断
@@ -23308,8 +24483,22 @@ def _loopback_section(report, by_key):
     if scope == "access":
         scope_note = "对端已确认在运营商接入侧 (本机处于宽带拨号会话)"
     else:
-        scope_note = ("测的是「终端 → 默认网关」这一段 (默认网关类型未知, "
-                      "可能是家用路由器) —— 局域侧与运营商承诺的带宽不在同一段")
+        # v1.27.0: 对端身份说明**只取自 `_loopback_peer_label()` 的产出**
+        # (scope_label), 这里不再自写一套条件 —— 原先这里硬编码了「默认网关
+        # 类型未知, 可能是家用路由器」, 于是同一页会同时出现「默认网关
+        # （S5720, Huawei）」与「可能是家用路由器」两句自相矛盾的文案
+        # (独立审查阻断项: 渲染层不得有第二份对端条件表达式)。
+        peer_label = str(lb.get("scope_label") or "").strip() or "默认网关"
+        scope_note = ("测的是「终端 → %s」这一段 —— 局域侧与运营商承诺的带宽"
+                      "不在同一段" % peer_label)
+    # v1.27.0: 隐私披露 (如「网关厂商经 mac.bmcx.com 在线补查」) 不进发现项
+    # (进了就会进待办清单, 违反 spec M4.4), 改为在章节说明里单独一行呈现。
+    disc_html = ""
+    _disc = " ".join(str(d).strip() for d in (lb.get("disclosures") or [])
+                     if str(d).strip())
+    if _disc:
+        disc_html = ('<br><span style="color:#64748b">%s</span>'
+                     % _html_esc(_disc))
 
     return f"""
 <div class="sec" id="loopback"><h2><span class="icon">🔁</span>环回测速
@@ -23326,7 +24515,7 @@ def _loopback_section(report, by_key):
     <div class="note">{_html_esc(usage_note)}</div>
   </div>
 </div>
-<div class="lb-verdict">{verdict}<br><span style="color:#64748b">{_html_esc(scope_note)}</span></div>"""
+<div class="lb-verdict">{verdict}<br><span style="color:#64748b">{_html_esc(scope_note)}</span>{disc_html}</div>"""
 
 
 def _tech_appendix_section(report):

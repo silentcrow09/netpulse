@@ -9,7 +9,8 @@
   报告层 (_present_module) 早已兼容 2/3/4 元组, 只有 CLI 还在硬解包。
 
 修复后契约:
-  1. CLI 指标解包兼容 2/3/4 元组 (与报告层同口径)
+  1. CLI 指标解包兼容 2/3/4 元组 (与报告层同口径); v1.27.0 起报告层额外
+     支持 5 元组 (第 5 位 = title 覆盖串, 属性安全用), CLI 只取前 4 位
   2. metrics_fn 自身抛异常时不得连带崩掉整个模块打印
   3. 全部 24 个模块的关键指标都必须在命令行显示出来
 
@@ -90,7 +91,14 @@ class _NoColorMixin:
 
 
 class TestMetricsShapeContract(_NoColorMixin, unittest.TestCase):
-    """元数契约: 所有模块的指标元组只能是 2/3/4 元 (与报告层同口径)。"""
+    """元数契约: 所有模块的指标元组只能是 2/3/4/5 元 (与报告层同口径)。
+
+    v1.27.0 起放行 5 元组: 第 5 位是 **title 覆盖串** —— 指标值里含自报文本
+    (型号 / 系统名) 时用它替掉「label: value」, 让 title / data-hint 属性值里
+    不出现自报串 (spec M4.5)。第 5 位必须是字符串, 空串 = 用默认标题。
+    消费方: 报告层 `_present_module` (解 5 元组), CLI 层 `_cli_print_result`
+    (只取前 4 位, 第 5 位是终端不显示的属性安全串)。
+    """
 
     def test_module_count(self):
         self.assertEqual(len(_MODULE_KEYS), 24, "模块数变了, 契约测试要跟着更新")
@@ -108,8 +116,11 @@ class TestMetricsShapeContract(_NoColorMixin, unittest.TestCase):
                 bad.append((key, f"raised {type(e).__name__}: {e}"))
                 continue
             for it in items:
-                if not isinstance(it, (tuple, list)) or not (2 <= len(it) <= 4):
+                if not isinstance(it, (tuple, list)) or not (2 <= len(it) <= 5):
                     bad.append((key, f"bad shape {it!r}"))
+                    continue
+                if len(it) == 5 and not isinstance(it[4], str):
+                    bad.append((key, f"5-tuple title override not str: {it!r}"))
         self.assertEqual(bad, [], f"指标元数契约违规: {bad}")
 
     def test_every_module_produces_metrics(self):
