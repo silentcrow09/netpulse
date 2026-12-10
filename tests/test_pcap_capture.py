@@ -472,13 +472,20 @@ class TestCaptureFirstUseConfirm(unittest.TestCase):
         self.addCleanup(_stdin.stop)
         return mock.patch("builtins.input", return_value=answer)
 
-    def test_ack_file_skips_prompt(self):
+    def test_legacy_ack_file_reprompts(self):
+        """v1.15.2 起旧格式标记 (只有一行时间戳) 判无效, 必须重新征求授权。
+
+        原用例写的是「标记文件在就不再问」—— 那是 v1.15.2 之前的行为, 且结果随
+        运行环境漂移 (非 TTY 走「视为已确认」而绿, 交互 TTY 下必红)。新行为由
+        tests/test_v1152_capture_ack.py 全量覆盖, 这里只锁「旧格式必须重问」。
+        """
         with open(self._ack, "w") as f:
             f.write("x")
         asked = []
-        self.assertTrue(N._capture_confirm_once(
-            input_fn=lambda p: asked.append(p) or "n"))
-        self.assertEqual(asked, [])                    # 标记在, 不再问
+        with self._tty("n"):
+            self.assertFalse(N._capture_confirm_once(
+                input_fn=lambda p: asked.append(p) or "n"))
+        self.assertEqual(len(asked), 1)
 
     def test_yes_confirms_and_persists(self):
         with self._tty("y"):

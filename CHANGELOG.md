@@ -7,6 +7,52 @@
 
 ## [Unreleased]
 
+## [1.27.1] - 2026-12-10
+
+### 修复
+
+- **测速模块四层判据不同源**（Ookla 与 HTTP 各取各的）: 国内 HTTP 源失败而 Ookla
+  成功时, 结论行显示「Ookla 官方测速: ↓300 Mbps」, 待办清单却挂异常级
+  「下载速率仅 0.0 Mbps, 接近不可用」, 终端进度行写「测速 (失败): ↓0.0 Mbps」,
+  「预估宽带」还按 0.0 估成「不足 1 兆」—— 同一张卡上几个数字互相打架。现新增
+  唯一来源 `_speedtest_eff_rates()`（Ookla 优先）, 探针 / 结论句 / 指标行 /
+  待办清单 / 一页版 / 明细表 KPI 六处统一消费; `_issues_speedtest` 改为直接消费
+  探针产出的 `issues`（无 `issues` 字段的旧结果走同判据兜底）。
+- **上传速率的徽章阈值与判据不一致**: 指标卡写死「≥ 5 Mbps 才算正常」, 而发现项
+  按 `THRESHOLDS` 的 warn=1 判 —— 1~5 Mbps 时指标行标橙却没有任何发现项、状态仍
+  是「完成」。上下行徽章统一改读 `THRESHOLDS["speedtest"]`; 指标说明文案也改为
+  由 THRESHOLDS 生成（原文案写「< 5 Mbps 警告, < 1 Mbps 异常」, 与实际触发的
+  1 / 0.5 也不符）。
+- **外网 / 缓冲膨胀的阈值各存三份**: 探针、报告层、根因规则、指标卡各写死
+  5 / 1 / 150 / 500 / 30 / 100 / 50, 改一处不会跟。现分别收口到
+  `THRESHOLDS["external"]`、`THRESHOLDS["bufferbloat"]["bloat_ms"]`
+  （探针 / 报告层 / 根因规则 / 指标卡同源）; TCP 握手延迟线（500ms）与负载丢包
+  线（50%）无对应 THRESHOLDS 项, 提为模块常量 `EXTERNAL_TCP_RTT_WARN_MS` /
+  `BUFFERBLOAT_LOADED_LOSS_PCT` 共用。
+- **外网探针里恒不可达的分支**: 「平均丢包 ≥ 5% 但 TCP 建连正常」这条分支永远走
+  不到（平均丢包只在 unreachable 目标上统计, 大于 0 必然有不可达目标）, 且一旦
+  走到就会在存在不可达目标时写「TCP 建连正常」。已删除。
+- **抓包回调静默吞异常**: sniffer 回调里 `except Exception: pass` 让「已启动 + 0 包」
+  与「抓不到包」在报告里长得一模一样。现计数并留住首个异常, 收尾时上报一次
+  （不逐包刷屏）, 摘要块与盯障报告写明「另有 N 个包因回调异常未入缓冲」。
+- **网卡错误计数的差分隐患**: 盯障采样的 `Get-NetAdapterStatistics` 没绕开 5 秒
+  命令缓存 —— 采样间隔一旦短于 5 秒, 第二次读到的是第一次的值, 差分恒为 0。
+  已加 `use_cache=False`。
+- **两个测试文件的口径漂移**: `tests/test_v1260_scene_merge.py` 缺 `sys.path` 引导,
+  文档化的验证循环下 23 个 v1.26.0 场景验收用例根本不执行（假覆盖）;
+  `tests/test_pcap_capture.py` 里「标记文件在就不再问」的断言是 v1.15.2 之前的
+  行为, 且结果随运行环境（TTY）漂移 —— 前者补引导, 后者改为断言「旧格式标记
+  必须重新征求授权」。
+
+### 清理
+
+- 删掉 7 处零引用死代码: `_ipconfig_get` / `_pcap_count_only`（注释声称热路径在用,
+  实际是内联的另一套）/ `ModuleMeta` / `STATUS_ZH_KEY` / `STATUS_KEY_TO_STATUS` /
+  `SPEEDTEST_LIB_AVAILABLE` / `_VIRTUAL_IFACE_KEYWORDS`; 连带删掉仅被 `ModuleMeta`
+  引用的 `RiskLevel` / `_RISK_ZH`。
+- golden 基线随变更重新 bless（测速「上传」指标说明一行 + 盯障报告页眉版本号
+  一行）, 其余基线逐字节未变。
+
 ## [1.27.0] - 2026-12-02
 
 ### 新增

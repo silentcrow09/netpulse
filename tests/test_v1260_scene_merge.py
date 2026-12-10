@@ -14,11 +14,14 @@
 """
 import http.client
 import json
+import os
+import sys
 import threading
 import unittest
 from unittest import mock
 
-import netpulse as np
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import netpulse as np  # noqa: E402
 
 
 # ── S1 · /api/scenarios 场景载荷 ──

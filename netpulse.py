@@ -136,9 +136,7 @@ FORCE_NO_SCAPY = False
 # Ookla Speedtest CLI (speedtest.exe) 可用性 — 运行时按需探测 (见 _find_ookla_speedtest)。
 # 旧版用 speedtest-cli Python 库 (import speedtest), 但国内常选海外服务器结果严重偏低,
 # 已替换为 Ookla 官方 CLI (支持 -s <id> 指定国内服务器, 输出含丢包/jitter/result_url)。
-# 兼容: 保留 SPEEDTEST_LIB_AVAILABLE 别名 (旧代码引用), 实际指向 OOKLA_AVAILABLE。
 OOKLA_AVAILABLE = None  # None=未探测, True/False=已探测
-SPEEDTEST_LIB_AVAILABLE = OOKLA_AVAILABLE  # 别名 (向后兼容)
 
 # ============================================================
 # SECTION 1b: 可选依赖自动安装 (scapy / Npcap)
@@ -899,24 +897,6 @@ class Severity(Enum):
     CRITICAL = "critical"
 
 
-class RiskLevel(Enum):
-    """模块风险等级 — 决定是否需用户确认 / 是否默认跳过."""
-    PASSIVE = "passive"      # 只读系统信息 (ipconfig / route / WiFi 信息 / Gateway ping)
-    ACTIVE = "active"        # 主动发起网络请求 (DNS 查询 / HTTP / Speedtest)
-    STRESS = "stress"        # 高负载 / 持续发包 (TCPCC / iperf3 UDP 高并发)
-
-    @property
-    def zh_label(self):
-        return _RISK_ZH.get(self, self.value)
-
-
-_RISK_ZH = {
-    RiskLevel.PASSIVE: "只读",
-    RiskLevel.ACTIVE: "主动探测",
-    RiskLevel.STRESS: "压力测试",
-}
-
-
 @dataclass
 class DiagnosticError:
     """统一错误模型 — 替代散落 except Exception: pass.
@@ -1028,42 +1008,6 @@ class DiagnosticResult:
         }
 
 
-@dataclass
-class ModuleMeta:
-    """模块元数据 — 替代 MODULE_REGISTRY 字符串三件套 (id, name, category).
-
-    阶段 B 起用于统一模块描述, 阶段 A 暂保留 MODULE_REGISTRY 不动.
-    """
-    id: str
-    name: str
-    category: str
-    runner: object = None                    # Callable[[], DiagnosticResult]
-    timeout: float = 30.0
-    risk: RiskLevel = RiskLevel.PASSIVE
-    dependencies: list[str] = field(default_factory=list)
-    prerequisites: list[str] = field(default_factory=list)
-
-    def to_dict(self):
-        return {
-            "id": self.id,
-            "name": self.name,
-            "category": self.category,
-            "timeout": self.timeout,
-            "risk": self.risk.value,
-            "risk_zh": self.risk.zh_label,
-            "dependencies": list(self.dependencies),
-            "prerequisites": list(self.prerequisites),
-        }
-
-
-# === 兼容性桥接 (阶段 A 不动现有调用点, 阶段 B 再逐步替换) ===
-# 新模块可直接用 Status 枚举 + DiagnosticResult dataclass;
-# 旧模块继续用散落 dict + STATUS_KEY 字符串映射, 两者并存零冲突.
-STATUS_ZH_KEY = {s.value: s.zh_label for s in Status}      # "ok" → "完成"
-STATUS_KEY_TO_STATUS = {zh: s for zh, s in                 # "完成" → Status.OK
-    [(zh, s) for s in Status for zh in [s.zh_label]]}
-
-
 # ============================================================
 # SECTION 1d: PARSERS  (阶段 B · v1.2.0 引入)
 # ============================================================
@@ -1075,38 +1019,6 @@ STATUS_KEY_TO_STATUS = {zh: s for zh, s in                 # "完成" → Status
 #   1. 解析器不得依赖中英文 UI 文本 (用 "Physical Address" / "MAC 地址" 等同义字段名兜底)
 #   2. 字段缺失返回 None / [], 不抛异常 (Windows 不同版本 / 角色字段不全)
 #   3. 中文乱码字段 (cp936 解码错误) 自动 fallback 到 UTF-8
-
-
-
-
-
-
-
-
-
-
-
-def _ipconfig_get(body, label):
-    """提取 ipconfig 字段值. label 可中英文 (如 'Physical Address' / 'MAC 地址').
-
-    严格限制到行内 (避免 .+ 跨行贪婪抓到下一字段值), 字段为空返回 None.
-    """
-    pat = r"(?:" + "|".join(re.escape(lbl) for lbl in label) + r")[\. ]+:[ \t]+([^\r\n]+)"
-    m = re.search(pat, body)
-    if not m:
-        return None
-    val = m.group(1).strip()
-    return val if val else None
-
-
-
-
-
-
-
-
-
-
 
 
 # ============================================================
@@ -1982,11 +1894,10 @@ def _rule_bufferbloat(results_dict):
     由于根因按严重度降序、同级按注册表顺序 (bufferbloat 在 gateway_loss
     之前), 这个假根因稳占 root_causes[0], 把真实网关丢包折叠隐藏。
 
-    现口径 (与模块自身完全一致):
-      - BufferbloatTester 记 issue 的门槛: bloat > 30ms
-      - THRESHOLDS["bufferbloat"]["bloat_ms"]: warn 30 / err 100
-      - 规则触发门槛: bloat >= 30ms (模块记 issue ⇔ 规则触发)
-      - 严重度: >=100 → CRITICAL / >=60 → HIGH / >=30 → MEDIUM
+    现口径 (与模块自身完全一致, 边界值全部取自 THRESHOLDS["bufferbloat"]["bloat_ms"]):
+      - BufferbloatTester 记 issue 的门槛: bloat >= warn
+      - 规则触发门槛: bloat >= warn (模块记 issue ⇔ 规则触发)
+      - 严重度: >=err → CRITICAL / >=60 → HIGH / >=warn → MEDIUM
         (旧版一律 HIGH, 且 C 档「一般」会和真实网关丢包同级抢首位)
     """
     bb = results_dict.get("bufferbloat", {})
@@ -2002,13 +1913,15 @@ def _rule_bufferbloat(results_dict):
     if not isinstance(bloat, (int, float)):
         bloat = loaded - idle
     bloat = float(bloat)
-    # 绝对增量 < 30ms: 与模块自身「无 issue」判定一致, 不报根因
-    if bloat < 30:
+    # 触发门槛与严重度边界取自 THRESHOLDS (探针 / 指标层 / 根因三处同源);
+    # 60ms 是本规则内部的「较差」分档, 没有对应的 THRESHOLDS 项。
+    th_bb = THRESHOLDS["bufferbloat"]["bloat_ms"]
+    if bloat < th_bb["warn"]:
         return None
     grade = bb.get("grade", "") or ""
     if not grade:
         grade, _ = bufferbloat_grade(idle, loaded)   # 与模块同源生成
-    if bloat >= 100:
+    if bloat >= th_bb["err"]:
         severity, band = Severity.CRITICAL, "严重"
     elif bloat >= 60:
         severity, band = Severity.HIGH, "较差"
@@ -3805,7 +3718,7 @@ def ensure_scapy(auto_yes=False, mirror=None):
 # ============================================================
 
 APP_NAME = "NetPulse"
-APP_VERSION = "1.27.0"
+APP_VERSION = "1.27.1"
 # JSON 结果 Schema 版本 (对应 schema/netpulse-result-v{主.次}.json 文件)。
 # 唯一来源 — build_report / --json-schema / debug-bundle 三处统一消费。
 SCHEMA_VERSION = "1.2.0"
@@ -4336,18 +4249,21 @@ def estimate_bandwidth(download_mbps, upload_mbps=None):
 def bufferbloat_grade(idle_rtt, loaded_rtt):
     """由空闲/负载延迟计算 Bufferbloat 评级 (口径与 BufferbloatTester 一致)。
 
+    B/D 档的边界取自 THRESHOLDS["bufferbloat"]["bloat_ms"] (与探针、指标层、
+    根因规则同源); 5ms 与 60ms 是评级刻度自身的分档, 没有对应的 THRESHOLDS 项。
     返回 (grade_text, bloat_ms)。
     """
     if idle_rtt is None or loaded_rtt is None:
         return "无法判定 (延迟数据不足)", None
+    th_bb = THRESHOLDS["bufferbloat"]["bloat_ms"]
     bloat = loaded_rtt - idle_rtt
     if bloat < 5:
         return "A (优秀, 无缓冲膨胀)", bloat
-    if bloat < 30:
+    if bloat < th_bb["warn"]:
         return "B (良好)", bloat
     if bloat < 60:
         return "C (一般)", bloat
-    if bloat < 100:
+    if bloat < th_bb["err"]:
         return "D (较差)", bloat
     return "F (很差, 负载下延迟飙升)", bloat
 
@@ -6329,22 +6245,22 @@ class ExternalNetworkTester:
                 "action": "看技术细节里的路径追踪, 确定从哪一跳开始不通; 仅个别目标不通多为对端问题",
             })
         # 丢包告警: 与 _issues_external 同一口径 (v1.9.2 审查修复) — 仅当 TCP
-        # 同步劣化 (有目标建连失败) 时升 critical; TCP 全通视为 ICMP 限速降 warning
-        if avg_loss >= 5 and unreachable_count:
+        # 同步劣化 (有目标建连失败) 时升 critical。
+        # avg_loss 只在 reachability == "unreachable" 的目标上平均 (见上方
+        # real_losses), 所以 avg_loss > 0 必然意味着有不可达目标 —— 原先这里
+        # 还有一条「elif avg_loss >= 5 → (TCP 建连正常)」分支, 恒不可达, 且一旦
+        # 走到就会在存在不可达目标时写「TCP 建连正常」。已删除。
+        th_ext = THRESHOLDS["external"]
+        loss_err = th_ext["avg_loss_pct"]["err"]
+        loss_warn = th_ext["avg_loss_pct"]["warn"]
+        if avg_loss >= loss_err and unreachable_count:
             issues.append({
                 "type": "external_high_loss", "severity": "critical",
                 "message": f"外网平均丢包 {avg_loss:.1f}%",
                 "detail": "明显丢包: 网页卡顿、游戏掉线、视频花屏",
                 "action": "网关正常而此处丢包 → 问题更可能在运营商侧, 保留报告 (含逐跳路径) 带回报障",
             })
-        elif avg_loss >= 5:
-            issues.append({
-                "type": "external_high_loss", "severity": "warning",
-                "message": f"外网平均丢包 {avg_loss:.1f}% (TCP 建连正常)",
-                "detail": "TCP 可达但 ping 丢, 多为中间设备 ICMP 限速, 不一定是真实丢包",
-                "action": "以实际应用体验为准; 若确有卡顿, 结合网关模块丢包判断段位",
-            })
-        elif avg_loss >= 1:
+        elif avg_loss >= loss_warn:
             issues.append({
                 "type": "external_loss", "severity": "warning",
                 "message": f"外网平均丢包 {avg_loss:.1f}%",
@@ -6354,16 +6270,17 @@ class ExternalNetworkTester:
         # TCP RTT 异常告警 (TCP 握手 >500ms 说明 SYN 队列堆积或链路严重劣化)
         high_tcp_rtts = [r for r in results
                          if r["tcp_reachable"] and r["tcp_rtt_ms"]
-                         and r["tcp_rtt_ms"] > 500]
+                         and r["tcp_rtt_ms"] > EXTERNAL_TCP_RTT_WARN_MS]
         if high_tcp_rtts:
             names = ", ".join(f"{r['name']}({r['tcp_rtt_ms']:.0f}ms)" for r in high_tcp_rtts)
             issues.append({
                 "type": "external_high_tcp_rtt", "severity": "warning",
                 "message": f"TCP 握手延迟异常: {names}",
-                "detail": "TCP 建连超过 500ms, 可能是中间设备 SYN 限速或链路拥塞",
+                "detail": (f"TCP 建连超过 {EXTERNAL_TCP_RTT_WARN_MS}ms, "
+                           "可能是中间设备 SYN 限速或链路拥塞"),
                 "action": "看路径追踪逐跳延迟; 换目标重测确认是否单点问题",
             })
-        if avg_rtt >= 150:
+        if avg_rtt >= th_ext["avg_rtt_ms"]["err"]:
             issues.append({
                 "type": "external_high_rtt", "severity": "warning",
                 "message": f"外网平均延迟 {avg_rtt:.0f}ms",
@@ -6912,6 +6829,20 @@ class _LiveUI:
             sys.stdout.flush()
 
 
+def _speedtest_eff_rates(http_down, http_up, ookla_result):
+    """判档用的有效速率: 优先 Ookla (官方标准), 回退国内 HTTP 下载 / 上行节点。
+
+    探针 issues、结论句、指标行、待办清单四处共用这一处口径 —— 各取各的会让
+    同一张卡片上并存「Ookla 300 Mbps」与「下载速率仅 0.0 Mbps, 接近不可用」
+    (HTTP 源失败时 download 留 0.0)。
+    """
+    o_dl = o_ul = None
+    if isinstance(ookla_result, dict) and "error" not in ookla_result:
+        o_dl = ookla_result.get("download_mbps")
+        o_ul = ookla_result.get("upload_mbps")
+    return (o_dl if o_dl else http_down, o_ul if o_ul else http_up)
+
+
 class SpeedTester:
     """内外网测速模块"""
 
@@ -7282,8 +7213,6 @@ class SpeedTester:
             loaded_rtt, loaded_phase = loaded_up_rtt, "上行"
         grade_text, bloat_ms = bufferbloat_grade(idle_rtt, loaded_rtt)
 
-        est = estimate_bandwidth(download, upload)
-
         # 延迟时间序列 (空闲 + 下行 + 上行 全段)
         lat_series = monitor.series_since(t_start) if monitor_ok else []
 
@@ -7305,15 +7234,18 @@ class SpeedTester:
         # (徽章与待办互相打架)。同时把「工具没测到」与「测到就是慢」分开 ——
         # 测速源全失败时 download 留 0.0, 原先被报告层判成「下载速率仅 0.0
         # Mbps, 接近不可用」, 工具失败被当成了链路结论。
-        ookla_dl = None
-        ookla_ul = None
-        if isinstance(speedtest_result, dict) and "error" not in speedtest_result:
-            ookla_dl = speedtest_result.get("download_mbps")
-            ookla_ul = speedtest_result.get("upload_mbps")
-        measured = ("error" not in http_result) or bool(ookla_dl)
+        ookla_ok = (isinstance(speedtest_result, dict)
+                    and "error" not in speedtest_result
+                    and speedtest_result.get("download_mbps"))
+        measured = ("error" not in http_result) or bool(ookla_ok)
         # 判档用的速率: 优先 Ookla (官方标准), 回退 HTTP/国内上行
-        eff_down = ookla_dl if ookla_dl else download
-        eff_up = ookla_ul if ookla_ul else upload
+        eff_down, eff_up = _speedtest_eff_rates(download, upload, speedtest_result)
+        if ookla_ok:
+            # 方式标签不得留着「失败」与 Ookla 实测值并存
+            method_bits = [b for b in method_bits if b != "失败"] + ["Ookla"]
+        # 预估档位按有效速率算 —— HTTP 源失败时 download 留 0.0, 拿它估档会在
+        # 同一张卡上写「不足 1 兆」, 而 Ookla 刚测出 300 Mbps。
+        est = estimate_bandwidth(eff_down, eff_up)
         th_st = THRESHOLDS["speedtest"]
         issues = []
         if not measured:
@@ -7396,7 +7328,7 @@ class SpeedTester:
             "timestamp": datetime.now().isoformat(),
         }
 
-        up_str = f"↑{format_speed(upload)}" if upload is not None else "↑未测"
+        up_str = f"↑{format_speed(eff_up)}" if eff_up is not None else "↑未测"
         est_str = f", 预估宽带 {est['text']}" if est else ""
         bb_str = f", 缓冲膨胀 {grade_text}" if idle_rtt is not None else ""
         # v1.26.6 (B2 定稿): 没测到时结论句不得写「↓0.0 Mbps」——
@@ -7407,7 +7339,7 @@ class SpeedTester:
                                   f"{bb_str}")
         else:
             results["summary"] = (f"测速 ({'+'.join(method_bits)}): "
-                                  f"↓{format_speed(download)}, {up_str}"
+                                  f"↓{format_speed(eff_down)}, {up_str}"
                                   f"{est_str}{bb_str}")
 
         # ⑤ 报告保存 (在 summary 赋值之后, 保证 JSON 快照完整)
@@ -7848,27 +7780,6 @@ def _pcap_send(handle, frame):
         return False
 
 
-def _pcap_count_only(handle):
-    """读一帧但**不取数据** (热路径)。
-
-    每帧都 string_at 拷一遍整帧 (1.4KB) 会把捕获侧拖到只跟得上 1/8 的
-    速率 (实测: 65k pps 只收到 13%)。计数场景根本不需要报文内容 ——
-    BPF 过滤已经在内核里筛过了, 这里只数个数。
-    """
-    dll = _npcap_dll()
-    if dll is None:
-        return False
-    hdr_pp = ctypes.c_void_p()
-    data_pp = ctypes.c_void_p()
-    h_ref = ctypes.byref(hdr_pp)
-    d_ref = ctypes.byref(data_pp)
-    try:
-        rc = dll.pcap_next_ex(handle, h_ref, d_ref)
-    except Exception:
-        return False
-    return rc == 1
-
-
 def _pcap_read(handle, timeout_ms=300):
     """读一帧。返回 bytes 或 None (超时/结束)。"""
     dll = _npcap_dll()
@@ -8052,7 +7963,9 @@ def _loopback_measure(our_ip, gw_ip, our_mac, gw_mac, dev_name,
                                 "started": time.time()})
 
     def _capture_loop():
-        # 热路径: 只数帧, 不拷贝报文数据 (见 _pcap_count_only 的说明)
+        # 热路径: 只数帧, 不拷贝报文数据 —— 每帧都 string_at 拷一遍整帧 (1.4KB)
+        # 会把捕获侧拖到只跟得上 1/8 的速率 (实测 65k pps 只收到 13%); 计数场景
+        # 不需要报文内容, BPF 过滤已经在内核里筛过了。
         dll2 = _npcap_dll()
         hdr_pp = ctypes.c_void_p()
         data_pp = ctypes.c_void_p()
@@ -10801,7 +10714,7 @@ class BufferbloatTester:
         bb_err = th_bb["err"]
         if load_warning:
             grade = "无法判定 (负载未建立, 测速源不可用)"
-        elif loaded_loss >= 50:
+        elif loaded_loss >= BUFFERBLOAT_LOADED_LOSS_PCT:
             grade = "无法判定 (负载下链路不可用)"
         elif bloat < 5:
             grade = "A (优秀, 无 Bufferbloat)"
@@ -10826,7 +10739,7 @@ class BufferbloatTester:
                 "message": "测速源不可用, 未产生有效负载, 结果不可信",
                 "detail": "负载未建立, 延迟增量没有意义",
             })
-        elif loaded_loss >= 50:
+        elif loaded_loss >= BUFFERBLOAT_LOADED_LOSS_PCT:
             issues.append({
                 "type": "loaded_unreachable",
                 "severity": "critical",
@@ -10860,7 +10773,7 @@ class BufferbloatTester:
         if load_warning:
             summary = (f"Bufferbloat: 测速源不可用，负载未建立 "
                        f"(累计仅 {load_bytes // 1024}KB)，结果不可信")
-        elif loaded_loss >= 50:
+        elif loaded_loss >= BUFFERBLOAT_LOADED_LOSS_PCT:
             summary = (f"Bufferbloat: 负载下丢包 {loaded_loss:.0f}%，链路在满载下"
                        f"不通，无法评估缓冲膨胀")
         else:
@@ -10896,8 +10809,7 @@ class BufferbloatTester:
 # 直连 IPv6 会报 WinError 10051。
 # 实测 2026-11-12: 唯一全局地址 2a01:7a7:... 挂在 ZeroTier 上, 报告却判成
 # "IPv6 配置异常" 并建议"联系运营商开通", 对使用者是误导。
-# v1.26.6 (X1): 旧名保留为别名, 指向全仓唯一来源 VIRTUAL_IFACE_KEYWORDS
-_VIRTUAL_IFACE_KEYWORDS = VIRTUAL_IFACE_KEYWORDS
+# 关键字表用全仓唯一来源 VIRTUAL_IFACE_KEYWORDS。
 
 
 def _is_virtual_iface(name, virtual_attr=None):
@@ -13243,11 +13155,13 @@ def _nic_err_snapshot():
     永远看不到, 只有计数器能暴露。失败返回 (None, None)。
     """
     try:
+        # 计数器是开机累计值, 前后两次采样必须各读一次真实值 —— run_cmd 的 5 秒
+        # 命令缓存会让第二次读到第一次的值, 差分恒为 0 (见 _loopback_nic_stats)。
         _code, out, _e = run_ps(
             "Get-NetAdapterStatistics | Select-Object Name, "
             "ReceivedPacketErrors, OutboundPacketErrors, "
             "ReceivedDiscardedPackets, OutboundDiscardedPackets | ConvertTo-Json",
-            timeout=15)
+            timeout=15, use_cache=False)
         if not (out and out.strip()):
             return None, None
         data = json.loads(out)
@@ -16261,7 +16175,7 @@ def _render_monitor_html(res):
 {_full_html}
 {_ana_rows}
 <tr><td>规格</td><td colspan=3>接口 {_esc_html(str(cap.get('iface', '—')))} · 缓冲 {cap.get('ring_bytes', 0) / 1048576:.1f}/{cap.get('ring_limit_mb', 0)}MB ·
-抓到 {cap.get('packets_captured', 0)} 包{f" · 超限挤出 {cap.get('dropped_old', 0)} 包" if cap.get('dropped_old') else ''} · 切片窗口 = 事件前后各 {cap.get('slice_before_s', 30)}s</td></tr>
+抓到 {cap.get('packets_captured', 0)} 包{f" · 超限挤出 {cap.get('dropped_old', 0)} 包" if cap.get('dropped_old') else ''}{f" · <b>另有 {cap.get('prn_errors', 0)} 个包因回调异常未入缓冲 (抓到的包数偏少)</b>" if cap.get('prn_errors') else ''} · 切片窗口 = 事件前后各 {cap.get('slice_before_s', 30)}s</td></tr>
 <tr><td>隐私声明</td><td colspan=3>默认仅保存诊断所需的网络元数据: DNS 查询域名 (QNAME)、TLS SNI 可能被记录; HTTPS ({_payload_ports_txt}) 每流首 {CAPTURE_FIRST_PKTS} 包保留 {CAPTURE_PAYLOAD_KEEP}B 加密握手窗口 (只含访问域名), 明文 HTTP ({_plaintext_txt}) 一律不保存应用载荷 —— <b>账号、密码、Cookie、聊天内容均不落盘</b>; 抓包分析当前仅覆盖 IPv4;
 下次运行 NetPulse 时自动清理超过 {cap.get('retention_days', 7)} 天的切片 (最多保留 {cap.get('max_slice_files', 10)} 个)</td></tr>
 </table></div>"""
@@ -16878,6 +16792,8 @@ class _PcapCaptureSession:
         self.ring = None
         self.pkt_count = 0
         self.dropped = 0
+        self.prn_errors = 0        # 回调里处理失败的包数 (入不了环形缓冲)
+        self._first_prn_exc = None  # 首个失败异常, 收尾时上报一次
         self.slices = []           # [{"event_id", "event_type", "ts", "path", "pkts"}]
         self.full_pcap = None
         self._flow_state = {}
@@ -16924,14 +16840,19 @@ class _PcapCaptureSession:
         _cleanup_old_captures()
 
         def _prn(pkt):
-            # 零工作原则: 只截断 + 入队; 任何异常都不让 sniffer 线程死掉
+            # 零工作原则: 只截断 + 入队; 任何异常都不让 sniffer 线程死掉, 但必须
+            # 计数并留住首个异常 —— 否则「已启动 + 0 包」与「抓不到包」在报告里
+            # 长得一模一样。
             try:
                 kept = _capture_strip_packet(pkt, self._flow_state)
                 with self._lock:
                     self.ring.push(kept)
                     self.pkt_count += 1
-            except Exception:
-                pass
+            except Exception as e:
+                with self._lock:
+                    self.prn_errors += 1
+                    if self._first_prn_exc is None:
+                        self._first_prn_exc = e
 
         self._sniffer = AsyncSniffer(iface=self.iface,
                                      filter=CAPTURE_BPF_FILTER,
@@ -17023,6 +16944,10 @@ class _PcapCaptureSession:
         if not self.available:
             return None
         self._flush_due_slices(time.time(), final=True)
+        if self._first_prn_exc is not None:
+            # 抓包回调失败属于「后台线程静默丢数据」, 收尾时报一次 (逐包报会刷爆)
+            _emit_thread_failure(self._first_prn_exc, "线程:capture-prn",
+                                 detail=f"{self.prn_errors} 个包处理失败, 未入缓冲")
         if self.mode == "full" and self.ring and len(self.ring):
             path = self._write_pcap(self.ring.packets(),
                                     f"{self._start_stamp}_full")
@@ -17045,6 +16970,7 @@ class _PcapCaptureSession:
             "iface": self.iface,
             "filter": CAPTURE_BPF_FILTER,
             "packets_captured": self.pkt_count,
+            "prn_errors": self.prn_errors,
             "ring_bytes": self.ring.cur_bytes if self.ring else 0,
             "ring_limit_mb": self.max_mb,
             "dropped_old": self.dropped,
@@ -19525,10 +19451,11 @@ def _metrics_external(res):
     targets = res.get("targets") or []
     high_tcp_rtt_count = sum(1 for t in targets
                              if t.get("tcp_reachable") and t.get("tcp_rtt_ms")
-                             and t["tcp_rtt_ms"] > 500)
+                             and t["tcp_rtt_ms"] > EXTERNAL_TCP_RTT_WARN_MS)
     if high_tcp_rtt_count:
         out.append(("TCP延迟异常", f"{high_tcp_rtt_count} 个",
-                    "warn", "TCP 握手 >500ms, 可能 SYN 限速或链路拥塞"))
+                    "warn", f"TCP 握手 >{EXTERNAL_TCP_RTT_WARN_MS}ms, "
+                            "可能 SYN 限速或链路拥塞"))
     if res.get("unreachable_count", 0):
         out.append(("不可达目标", f"{res['unreachable_count']} 个", "err"))
     elif res.get("icmp_blocked_count", 0):
@@ -19888,6 +19815,11 @@ def _metrics_speedtest(res):
     out = []
     if "error" in res:
         return out
+    # 徽章阈值与发现项同源 (THRESHOLDS) —— 原先上传写死 >= 5, 判据却是 warn=1,
+    # 1~5 Mbps 时指标行标橙却没有任何发现项, 状态仍是「完成」。
+    th_st = THRESHOLDS["speedtest"]
+    dl_warn = th_st["download_mbps"]["warn"]
+    ul_warn = th_st["upload_mbps"]["warn"]
     # 判断 Ookla 结果是否可用 (有数据且无 error)
     ookla = res.get("speedtest")
     use_ookla = (isinstance(ookla, dict) and "error" not in ookla
@@ -19899,9 +19831,11 @@ def _metrics_speedtest(res):
         lat = ookla.get("server_latency_ms")
         jit = ookla.get("jitter_ms")
         if down:
-            out.append(("下载", f"{down} Mbps", "ok" if down >= 10 else "warn"))
+            out.append(("下载", f"{down} Mbps",
+                        "ok" if down >= dl_warn else "warn"))
         if up is not None:
-            out.append(("上传", f"{up} Mbps", "ok" if up >= 5 else "warn"))
+            out.append(("上传", f"{up} Mbps",
+                        "ok" if up >= ul_warn else "warn"))
         if lat is not None:
             out.append(("延迟", f"{lat:.0f} ms", "ok" if lat < 30 else "warn"))
         if jit is not None:
@@ -19928,9 +19862,11 @@ def _metrics_speedtest(res):
                             "ok" if idle < 30 else "warn"))
         else:
             if down:
-                out.append(("下载", f"{down} Mbps", "ok" if down >= 10 else "warn"))
+                out.append(("下载", f"{down} Mbps",
+                            "ok" if down >= dl_warn else "warn"))
             if up is not None:
-                out.append(("上传", f"{up} Mbps", "ok" if up >= 5 else "warn"))
+                out.append(("上传", f"{up} Mbps",
+                            "ok" if up >= ul_warn else "warn"))
             if idle is not None:
                 out.append(("延迟(网关)", f"{idle:.0f} ms",
                             "ok" if idle < 30 else "warn"))
@@ -20236,22 +20172,25 @@ def _metrics_bufferbloat(res):
     # bloat 变负, 指标卡会显示「延迟增加 -10 ms」配绿色评级「A」, 与
     # 「负载下链路不通」的事实相反。
     loaded_loss = res.get("loaded_loss_pct", 0) or 0
-    unusable = bool(load_warning) or loaded_loss >= 50
+    unusable = bool(load_warning) or loaded_loss >= BUFFERBLOAT_LOADED_LOSS_PCT
+    th_bb = THRESHOLDS["bufferbloat"]["bloat_ms"]
+    bb_warn, bb_err = th_bb["warn"], th_bb["err"]
+
+    def _bloat_lvl():
+        return "err" if unusable else \
+            "err" if bloat >= bb_err else "warn" if bloat >= bb_warn else "ok"
+
     out = [
         ("空闲延迟", f"{idle} ms"),
-        ("负载延迟", f"{loaded} ms",
-         "err" if unusable else
-         "err" if bloat >= 100 else "warn" if bloat >= 30 else "ok"),
-        ("延迟增加", f"+{bloat} ms" if bloat >= 0 else f"{bloat} ms",
-         "err" if unusable else
-         "err" if bloat >= 100 else "warn" if bloat >= 30 else "ok"),
+        ("负载延迟", f"{loaded} ms", _bloat_lvl()),
+        ("延迟增加", f"+{bloat} ms" if bloat >= 0 else f"{bloat} ms", _bloat_lvl()),
     ]
     if grade:
         out.append(("评级", grade.split(" ")[0] if " " in grade else grade,
                     "err" if unusable else
                     "err" if "F" in grade or "D" in grade else
                     "warn" if "C" in grade else "ok"))
-    if loaded_loss >= 50:
+    if loaded_loss >= BUFFERBLOAT_LOADED_LOSS_PCT:
         out.append(("备注", f"负载下丢包 {loaded_loss:.0f}%，延迟未测到", "err"))
     elif load_warning:
         out.append(("备注", "负载未建立，结果不可信", "err"))
@@ -20304,9 +20243,10 @@ def _issues_bufferbloat(res):
                        "后观察网关延迟")
         }]
     bloat = res.get("bloat_ms", 0)
-    if bloat >= 30:
+    th_bb = THRESHOLDS["bufferbloat"]["bloat_ms"]
+    if bloat >= th_bb["warn"]:
         return [{
-            "severity": "警告" if bloat < 100 else "异常",
+            "severity": "警告" if bloat < th_bb["err"] else "异常",
             "text": f"Bufferbloat: 负载下延迟增加 {bloat}ms",
             "impact": "带宽跑满时其它设备延迟剧增 (视频会议/游戏会卡)",
             "action": ("① 路由器开启 QoS / SQM (智能队列管理) "
@@ -20333,6 +20273,15 @@ LINKSPEED_WIFI_WARN = THRESHOLDS["linkspeed"]["wifi_mbps"]["err"]
 # VPN/隧道产品关键字: v1.26.6 (X1) 改为指向全仓唯一来源
 # (VIRTUAL_IFACE_KEYWORDS, 见文件上方) —— 原先这里是第三份独立并集。
 LINKSPEED_VIRTUAL_KEYWORDS = VIRTUAL_IFACE_KEYWORDS
+
+# 外网 TCP 握手延迟告警线 (ms)。THRESHOLDS["external"] 没有这一项 (补进去会改
+# 技术附录渲染), 探针 / _metrics_external / _issues_external 三处共用这一个值
+# —— 原先三处各写死 500, 文案里的「超过 500ms」是第四份。
+EXTERNAL_TCP_RTT_WARN_MS = 500
+
+# 缓冲膨胀: 负载期丢包达到该比例即判「负载下链路不可用」, 延迟增量没有意义
+# (全丢包时 avg_ms=0 → bloat 为负 → 会误判成「A 优秀」)。探针与指标层共用。
+BUFFERBLOAT_LOADED_LOSS_PCT = 50
 
 
 def _linkspeed_tier(adapter):
@@ -21455,6 +21404,9 @@ def _issues_external(res):
     out = []
     if "error" in res:
         return out
+    th_ext = THRESHOLDS["external"]
+    loss_err = th_ext["avg_loss_pct"]["err"]
+    loss_warn = th_ext["avg_loss_pct"]["warn"]
     loss = res.get("avg_loss_pct", 0) or 0
     rtt = res.get("avg_rtt_ms", 0) or 0
     tcp_ok, tcp_total = res.get("tcp_ok", 0), res.get("tcp_total", 0)
@@ -21472,11 +21424,11 @@ def _issues_external(res):
     # "运营商侧故障"结论 (P0-05: 修复 loss>=5 无视 TCP 状态的误判)。
     # TCP 证据缺失 (tcp_total=0, 模块部分失败) 同样不给故障级结论。
     tcp_failed = tcp_total > 0 and tcp_ok < tcp_total
-    if loss >= 5 and tcp_failed:
+    if loss >= loss_err and tcp_failed:
         out.append({"severity": "异常", "text": f"外网平均丢包 {loss}%",
                     "impact": "明显丢包: 网页卡顿、游戏掉线、视频花屏",
                     "action": "网关正常而此处丢包 → 问题更可能在运营商侧, 保留报告 (含逐跳路径) 带回报障"})
-    elif loss >= 5:
+    elif loss >= loss_err:
         # v1.9.2 (审查修复): tcp_total=0 时不得伪造"TCP 建连正常"的表述
         if tcp_total:
             text = f"ICMP 平均丢包 {loss}% (TCP 建连正常)"
@@ -21486,7 +21438,7 @@ def _issues_external(res):
             impact = "TCP 探测无数据, 可能是真实丢包也可能是 ICMP 限速, 结论存疑"
         out.append({"severity": "警告", "text": text, "impact": impact,
                     "action": "以实际应用体验为准; 若确有卡顿, 结合网关模块丢包判断段位"})
-    elif loss >= 1:
+    elif loss >= loss_warn:
         out.append({"severity": "警告", "text": f"外网平均丢包 {loss}%",
                     "impact": "轻度丢包会影响游戏/通话体验",
                     "action": "结合网关模块丢包判断段位: 网关也丢 → 更像内网问题; 网关不丢 → 更像外线问题"})
@@ -21494,13 +21446,14 @@ def _issues_external(res):
     targets = res.get("targets") or []
     high_tcp_rtts = [t for t in targets
                      if t.get("tcp_reachable") and t.get("tcp_rtt_ms")
-                     and t["tcp_rtt_ms"] > 500]
+                     and t["tcp_rtt_ms"] > EXTERNAL_TCP_RTT_WARN_MS]
     if high_tcp_rtts:
         names = ", ".join(f"{t.get('name', '?')}({t['tcp_rtt_ms']:.0f}ms)" for t in high_tcp_rtts)
         out.append({"severity": "警告", "text": f"TCP 握手延迟异常: {names}",
-                    "impact": "TCP 建连超过 500ms, 可能是中间设备 SYN 限速或链路拥塞",
+                    "impact": (f"TCP 建连超过 {EXTERNAL_TCP_RTT_WARN_MS}ms, "
+                               "可能是中间设备 SYN 限速或链路拥塞"),
                     "action": "看路径追踪逐跳延迟; 换目标重测确认是否单点问题"})
-    if rtt >= 150:
+    if rtt >= th_ext["avg_rtt_ms"]["err"]:
         out.append({"severity": "警告", "text": f"外网平均延迟 {rtt:.0f}ms",
                     "impact": "延迟偏高, 游戏类应用会明显感觉慢",
                     "action": "看路径追踪逐跳延迟, 从哪一跳开始升高, 问题就在那一段"})
@@ -21512,9 +21465,31 @@ def _issues_speedtest(res):
     out = []
     if "error" in res:
         return out
-    # v1.26.6 (B2): 「工具没测到」与「测到就是慢」必须分开 —— 测速源全失败时
-    # download 留 0.0, 原先判成「下载速率仅 0.0 Mbps, 接近不可用」, 把工具
-    # 失败说成了链路故障; 同卡 Ookla 成功时结论行还显示 300 Mbps, 两个数并存。
+    # 消费探针产出的 issues —— 探针按有效速率 (Ookla 优先) 判定, 报告层不再另判
+    # 一套: 旧版只读 download_mbps (HTTP 值), Ookla 成功而 HTTP 源失败时, 结论行
+    # 显示 Ookla 300 Mbps, 待办清单却挂「下载速率仅 0.0 Mbps, 接近不可用」。
+    probe_issues = [i for i in (res.get("issues") or []) if isinstance(i, dict)]
+    if probe_issues:
+        actions = {
+            "no_measurement": "检查外网连通性后重试; 确认代理/VPN 未拦截测速流量",
+            "download_critical": ("查链路速率是否只协商到低档位; 重启光猫; "
+                                  "仍低则携本报告报障"),
+            "download_low": "确认办理档位; 千兆环境查网线是否八芯、光猫口是否千兆口",
+            "upload_low": "部分套餐上传本身限速, 对照办理档位判断是否达标",
+            "bufferbloat_grade": ("开启路由器 QoS 限速或更换路由器; "
+                                  "光猫路由一体机可改桥接 + 自备路由器"),
+        }
+        for i in probe_issues:
+            sev = i.get("severity", "warning")
+            out.append({
+                "severity": ("异常" if sev == "critical"
+                             else "警告" if sev == "warning" else "信息"),
+                "text": i.get("message", ""),
+                "impact": i.get("detail", ""),
+                "action": i.get("action") or actions.get(i.get("type", ""), ""),
+            })
+        return out
+    # 兼容旧结果 (无 issues 字段): 判据同上, 速率取有效值
     if res.get("measured") is False:
         out.append({
             "severity": "警告",
@@ -21523,7 +21498,9 @@ def _issues_speedtest(res):
             "action": "检查外网连通性后重试; 确认代理/VPN 未拦截测速流量",
         })
         return out
-    down, up = res.get("download_mbps"), res.get("upload_mbps")
+    down, up = _speedtest_eff_rates(res.get("download_mbps"),
+                                    res.get("upload_mbps"),
+                                    res.get("speedtest"))
     th_st = THRESHOLDS["speedtest"]
     if isinstance(down, (int, float)):
         if down < th_st["download_mbps"]["err"]:
@@ -22066,8 +22043,13 @@ METRIC_HINTS = {
         "不可达目标": "ping 与 TCP 均不通的目标",
     },
     "speedtest": {
-        "下载": "实测下载速率; < 10 Mbps 警告, < 1 Mbps 异常 (千兆期望下应达 800+ Mbps, 百兆期望下应达 80+ Mbps)",
-        "上传": "实测上传速率; < 5 Mbps 警告, < 1 Mbps 异常",
+        "下载": ("实测下载速率; < %g Mbps 警告, < %g Mbps 异常 "
+                 "(千兆期望下应达 800+ Mbps, 百兆期望下应达 80+ Mbps)"
+                 % (THRESHOLDS["speedtest"]["download_mbps"]["warn"],
+                    THRESHOLDS["speedtest"]["download_mbps"]["err"])),
+        "上传": ("实测上传速率; < %g Mbps 警告, < %g Mbps 异常"
+                 % (THRESHOLDS["speedtest"]["upload_mbps"]["warn"],
+                    THRESHOLDS["speedtest"]["upload_mbps"]["err"])),
         "预估宽带": "按实测速率推算的宽带档位",
         "缓冲膨胀": "满载时的延迟增加量, 大于 100ms 会让游戏/通话明显变卡",
     },
@@ -25614,8 +25596,9 @@ def render_report_html_brief_v2(report):
                      if v in SITE_CHECK_BY_KEY.get(k, {}).get("bad", []))
 
     speed_raw = _raw("speedtest")
-    spd_download = speed_raw.get("download_mbps")
-    spd_upload = speed_raw.get("upload_mbps")
+    spd_download, spd_upload = _speedtest_eff_rates(
+        speed_raw.get("download_mbps"), speed_raw.get("upload_mbps"),
+        speed_raw.get("speedtest"))
     spd_method = speed_raw.get("method", "—")
     # v1.26.6 (复验阻断 1): 测速源全失败 → measured=False、download_mbps 留 0.0。
     # 直接渲染会把「工具失败」写成「下行实测 0.0 Mbps」, 填了签约带宽还会判
@@ -26122,7 +26105,9 @@ def _fmt_kpi_for_detail(key, raw):
     if not isinstance(raw, dict):
         return ""
     if key == "speedtest":
-        dl = raw.get("download_mbps"); ul = raw.get("upload_mbps")
+        dl, ul = _speedtest_eff_rates(raw.get("download_mbps"),
+                                      raw.get("upload_mbps"),
+                                      raw.get("speedtest"))
         if dl is not None and ul is not None:
             return f"↓ {dl:.0f} · ↑ {ul:.0f} Mbps"
     if key == "gateway":
