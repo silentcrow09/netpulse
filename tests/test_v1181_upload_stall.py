@@ -399,6 +399,16 @@ class TestReportShowsDropped(unittest.TestCase):
         self.assertIsNotNone(row)
         self.assertNotIn("连接中断", row.group(1))
 
+    def test_speedtest_page_latency_target_not_labelled_gateway(self):
+        """延迟目标自 v1.27.3 起是外网目标, 不得再标成「网关」。"""
+        res = self._res(0)
+        res["latency_target"] = "223.5.5.5"
+        html = N._render_speedtest_html(res)
+        row = re.search(r"<tr><td>延迟来源</td><td>(.*?)</td></tr>", html)
+        self.assertIsNotNone(row, "测速页缺少「延迟来源」行")
+        self.assertIn("外网目标 223.5.5.5", row.group(1))
+        self.assertNotIn("网关 223.5.5.5", html)
+
     def test_main_report_metric_card_shows_drop(self):
         """主报告的测速模块卡要有「连接中断」指标格。"""
         from datetime import datetime

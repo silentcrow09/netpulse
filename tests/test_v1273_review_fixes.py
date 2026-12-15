@@ -2,7 +2,8 @@
 """v1.27.3: 其余模块实机审查修复回归 (M1–M6).
 
 覆盖:
-  M1 Bufferbloat / 测速负载延迟改测外网目标 + 空闲基线未测到不判 A
+  M1 Bufferbloat / 测速负载延迟改测外网目标 + 空闲基线未测到不判 A;
+     「不可判读」判据传导到根因 / 证据 / 指标卡 / 一页版 (2026-12-16 审查补)
   M2 _default_route_if_mtu 复用 _loopback_route_info 单一来源
   M3 静态 IP (DHCP Disabled) 不再报「未收到 Offer, 结果不完整」
   M4 WiFi 0 BSSID 不再判「干扰等级: 正常」
@@ -63,6 +64,48 @@ class TestBufferbloatExternalTarget(unittest.TestCase):
         rows = {m[0]: m for m in np._metrics_bufferbloat(res)}
         self.assertEqual(rows["评级"][2], "err")
         self.assertTrue(np._issues_bufferbloat(res))
+
+    def test_idle_baseline_failed_is_not_a_root_cause(self):
+        """空闲基线没测到时, 负载下延迟不得被当成「延迟增加」。
+
+        回归 (2026-12-16 审查): 模块判「无法判定」、徽章「警告」, 根因层却按
+        loaded − 0 = 150ms 报 CRITICAL「Bufferbloat 严重 (等级 无法判定…)」;
+        指标卡写「空闲延迟 0 ms / 延迟增加 +150 ms」, 一页版明细写「+150 ms」。
+        """
+        lost = {"sent": 10, "received": 0, "loss_pct": 100.0,
+                "avg_ms": 0, "jitter_ms": 0, "max_ms": 0}
+        high = {"sent": 15, "received": 15, "loss_pct": 0.0,
+                "avg_ms": 150, "jitter_ms": 2, "max_ms": 160}
+        res = self._run(lost, high)
+        self.assertIsNone(np._rule_bufferbloat({"bufferbloat": res}))
+        eids = [e.id for e in np._evidence_bufferbloat(res)]
+        self.assertNotIn("bufferbloat.load.bloat_ms", eids)
+        rows = {m[0]: m for m in np._metrics_bufferbloat(res)}
+        self.assertEqual(rows["空闲延迟"][1], "未测到")
+        self.assertEqual(rows["延迟增加"][1], "—")
+        self.assertEqual(np._fmt_kpi_for_detail("bufferbloat", res), "无法评估")
+
+    def test_loaded_link_unusable_is_not_a_root_cause(self):
+        """负载下丢包 ≥50%: 模块判「无法判定 (负载下链路不可用)」, 根因同样不触发
+        —— 残余应答的 avg 不是负载下延迟。"""
+        ok = {"sent": 10, "received": 10, "loss_pct": 0.0,
+              "avg_ms": 10, "jitter_ms": 1, "max_ms": 12}
+        lossy = {"sent": 15, "received": 6, "loss_pct": 60.0,
+                 "avg_ms": 250, "jitter_ms": 30, "max_ms": 300}
+        res = self._run(ok, lossy)
+        self.assertIn("无法判定", res.get("grade", ""))
+        self.assertIsNone(np._rule_bufferbloat({"bufferbloat": res}))
+        self.assertEqual(np._fmt_kpi_for_detail("bufferbloat", res), "无法评估")
+
+    def test_unusable_predicate_single_source(self):
+        """「不可判读」判据: 三种无法判定 + 坏值都算; 正常结果与旧结果不误伤。"""
+        self.assertFalse(np._bufferbloat_unusable(
+            {"idle_ok": True, "load_warning": False, "loaded_loss_pct": 0}))
+        self.assertFalse(np._bufferbloat_unusable({}), "旧结果无 idle_ok 键, 口径不变")
+        self.assertTrue(np._bufferbloat_unusable({"idle_ok": False}))
+        self.assertTrue(np._bufferbloat_unusable({"load_warning": True}))
+        self.assertTrue(np._bufferbloat_unusable({"loaded_loss_pct": 60}))
+        self.assertTrue(np._bufferbloat_unusable({"loaded_loss_pct": "坏值"}))
 
     def test_speedtest_latency_monitor_uses_external_target(self):
         seen = {}

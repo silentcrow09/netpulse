@@ -1385,8 +1385,12 @@ def _evidence_bufferbloat(res):
     if not isinstance(res, dict) or res.get("error"):
         return []
     out = []
+    # 不可判读时 idle_rtt / loaded_rtt 的 0 只是占位, 差值不是延迟增量 —— 不落
+    # 证据, 否则证据链会以 0.9 置信度写着一个没测出来的「延迟增加」。
+    unusable = _bufferbloat_unusable(res)
     idle, loaded = res.get("idle_rtt_ms"), res.get("loaded_rtt_ms")
-    if isinstance(idle, (int, float)) and isinstance(loaded, (int, float)):
+    if not unusable and isinstance(idle, (int, float)) \
+            and isinstance(loaded, (int, float)):
         bloat = res.get("bloat_ms")
         if not isinstance(bloat, (int, float)):
             bloat = loaded - idle
@@ -1899,12 +1903,16 @@ def _rule_bufferbloat(results_dict):
       - 规则触发门槛: bloat >= warn (模块记 issue ⇔ 规则触发)
       - 严重度: >=err → CRITICAL / >=60 → HIGH / >=warn → MEDIUM
         (旧版一律 HIGH, 且 C 档「一般」会和真实网关丢包同级抢首位)
+      - 模块判「无法判定」的三种情形 (负载未建立 / 空闲基线未测到 / 负载下链路
+        不可用) 一律不触发: 那时 bloat_ms 是占位值相减, 不是延迟增量
     """
     bb = results_dict.get("bufferbloat", {})
     if not bb or bb.get("error"):
         return None
-    if bb.get("load_warning"):
-        return None  # 测速源不可用, 负载未建立, 结果不可信
+    if _bufferbloat_unusable(bb):
+        # 测速源不可用 / 空闲基线未测到 / 负载下链路不可用: bloat_ms 是占位值
+        # 相减, 不是延迟增量 (idle_rtt=0 时 loaded-0 会被当成一次巨大的增加)
+        return None
     idle = bb.get("idle_rtt_ms")
     loaded = bb.get("loaded_rtt_ms")
     if not isinstance(idle, (int, float)) or not isinstance(loaded, (int, float)):
@@ -3725,7 +3733,7 @@ def ensure_scapy(auto_yes=False, mirror=None, force_non_tty=False,
 # ============================================================
 
 APP_NAME = "NetPulse"
-APP_VERSION = "1.28.1"
+APP_VERSION = "1.28.2"
 # JSON 结果 Schema 版本 (对应 schema/netpulse-result-v{主.次}.json 文件)。
 # 唯一来源 — build_report / --json-schema / debug-bundle 三处统一消费。
 SCHEMA_VERSION = "1.2.0"
@@ -6590,9 +6598,9 @@ class LinkSpeedDetector:
                 })
 
         # v1.18.3: 出口接口 (承载默认路由的网卡别名) —— 「网口对照表」定位端口
-        # 的依据。复用 mtu 模块已有的 _default_route_if_mtu() (内部 Get-NetRoute
-        # → Get-NetIPInterface, 按 RouteMetric 取最优默认路由), 取不到就留空串
-        # 降级, 不影响本模块其它结论。
+        # 的依据。复用 `_default_route_if_mtu()` (v1.27.3 起内部走选路单一来源
+        # `_loopback_route_info()`), 取不到 / 虚拟出口就留空串降级,
+        # 不影响本模块其它结论。
         egress_interface = ""
         try:
             _mtu_egress, egress_interface = _default_route_if_mtu()
@@ -7876,15 +7884,18 @@ def _loopback_route_info(reason_out=None):
     只比 RouteMetric、不看网卡状态: 本机 WLAN 已断开但残留默认路由 metric=0,
     压过有线的 256 → 选到断开无线网卡, 二层注入 0 帧 (2026-12-15 实机)。
     返回 {"gateway", "if_index", "alias", "desc", "mac", "local_ip",
-    "media_type", "pppoe", "mtu", "dhcp"}; 失败返回 None。
+    "media_type", "pppoe", "mtu", "dhcp", "virtual"}; 失败返回 None。
     v1.27.3: 同时带回出口接口 MTU 与 DHCP 状态 (`Get-NetIPInterface.Dhcp`),
     供 `_default_route_if_mtu()` / `link speed` / 盯障 / DHCP 静态 IP 判定复用,
     不再各自 `Get-NetRoute | Sort RouteMetric`。
     v1.28.1: 默认出口被 VPN/代理 TUN 网卡接管时 (如 sing-box 的 singbox_tun,
     `Virtual=true`、无 MAC、MediaType=IP), 不得再报成「取不到默认路由出口 /
     本机是否有可用的默认网关」 —— 传 `reason_out={}` 可拿到具体原因
-    (`reason_out["msg"]`), 由 `probe_loopback_v2` 原样报给用户; 仍返回 None
-    (选路口径不变: 不自动绕过虚拟出口改走物理口)。
+    (`reason_out["msg"]`), 由 `probe_loopback_v2` 原样报给用户。
+    虚拟出口 (`virtual=True`, MAC 可能为空) **照样返回 route dict**: 它就是
+    默认出口, Proxy 要靠别名判「流量走隧道」; 能不能做二层注入由
+    `probe_loopback_v2` 判 (`_loopback_virtual_egress_reason`), MTU / DHCP 等
+    消费方各自决定是否降级。选路口径不变: 不自动绕过虚拟出口改走物理口。
     """
     local_ip = _get_local_ip_independent() or get_local_ip()
     local_safe = _safe_ip_literal(local_ip)
@@ -7935,18 +7946,17 @@ def _loopback_route_info(reason_out=None):
     local_ip = str(data.get("local_ip") or "").strip()
     alias = str(data.get("alias") or data.get("desc") or "?").strip()
     is_virtual = bool(data.get("virtual"))
-    if is_virtual:
-        # 权威字段 Get-NetAdapter.Virtual: TUN/VPN 虚拟网卡不能做二层环回注入。
-        # 挂代理时默认路由被 TUN 接管 (metric 0) 是常见现场 (2026-12-15 实机:
-        # 172.18.0.1/172.18.0.2 → singbox_tun, MacAddress 为空)。
-        if not mac:
-            return _why("默认出口是虚拟隧道网卡「%s」（无 MAC，无法做二层注入）；"
-                        "请退出 VPN/代理（关闭 TUN 模式）后重测" % alias)
-        return _why("默认出口是虚拟网卡「%s」（虚拟网卡无法做二层环回注入）；"
-                    "请退出 VPN/代理（关闭 TUN 模式）后重测" % alias)
-    if not gw or not mac or not local_ip:
-        if not mac and gw and local_ip:
+    if not is_virtual and not mac:
+        # 只有**物理**出口没有 MAC 才是「构造不出二层帧」。虚拟出口不算失败:
+        # 它确实是默认出口, Proxy 判「流量走隧道」要它的别名; 只是不能做二层
+        # 注入 —— 带不带 MAC 都原样带回, 由 `probe_loopback_v2` 拒绝并报具体
+        # 原因 (`_loopback_virtual_egress_reason`)。v1.28.1 曾在这里直接返回
+        # None: 默认路由被 TUN 接管时 Proxy 拿不到出口别名, 「隧道链路」警告
+        # 随之失效, 只剩 info「未能确认」(2026-12-16 实机)。
+        if gw and local_ip:
             return _why("默认出口网卡「%s」没有有效 MAC 地址，无法构造二层帧" % alias)
+        return _why(_LOOPBACK_ROUTE_NONE_MSG)
+    if not gw or not local_ip:
         return _why(_LOOPBACK_ROUTE_NONE_MSG)
     if not _safe_ip_literal(gw) or not _safe_ip_literal(local_ip):
         return _why(_LOOPBACK_ROUTE_NONE_MSG)
@@ -7965,7 +7975,22 @@ def _loopback_route_info(reason_out=None):
         "pppoe": bool(data.get("pppoe")),
         "mtu": mtu,
         "dhcp": str(data.get("dhcp") or "").strip(),
+        "virtual": is_virtual,
     }
+
+
+def _loopback_virtual_egress_reason(route):
+    """默认出口是虚拟网卡时环回测速的失败原因 (文案唯一来源)。
+
+    `route` 来自 `_loopback_route_info()` 且 `virtual=True`。虚拟网卡**不能**
+    做二层环回注入 —— 不猜、不绕过虚拟出口改走物理口, 请用户退出 VPN/代理重测。
+    """
+    alias = str((route or {}).get("alias") or (route or {}).get("desc") or "?")
+    if not str((route or {}).get("mac") or "").strip():
+        return ("默认出口是虚拟隧道网卡「%s」（无 MAC，无法做二层注入）；"
+                "请退出 VPN/代理（关闭 TUN 模式）后重测" % alias)
+    return ("默认出口是虚拟网卡「%s」（虚拟网卡无法做二层环回注入）；"
+            "请退出 VPN/代理（关闭 TUN 模式）后重测" % alias)
 
 
 def _loopback_valid_mac(mac):
@@ -8588,10 +8613,13 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
     route_reason = {}
     route = _loopback_route_info(route_reason)
     if not route:
-        # v1.28.1: 虚拟隧道出口 (VPN/代理 TUN) 等具体原因由选路层带回;
-        # 取不到原因时维持旧文案 (mock/未知失败路径)。
+        # 选路层带回的具体原因 (物理出口无 MAC 等); 取不到原因时维持旧文案
+        # (mock/未知失败路径)。
         return _fail((route_reason or {}).get("msg")
                      or _LOOPBACK_ROUTE_NONE_MSG)
+    if route.get("virtual"):
+        # 虚拟出口 (VPN/代理 TUN) 不能做二层注入: 不绕过它改走物理口
+        return _fail(_loopback_virtual_egress_reason(route))
 
     our_ip = route["local_ip"]
     gw_ip = route["gateway"]
@@ -8745,8 +8773,8 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
                              "或设 NP_NO_ONLINE_OUI=0 允许在线补查网关厂商"]))
     # 出发现项的条件必须同时成立 (spec 2.1):
     #   ① 实测/协商 < 80%  ② 回送受限 (return_ratio 低于阈值)  ③ 有线接入
-    #   ④ 施加负载够 (≥400 Mbps)
-    # 另外撞到工具上限 (at_ceiling) 也不报: 那时的实测值是**下限**, 真实能力
+    #   ④ 施加负载够 (≥400 Mbps)  ⑤ 未撞到工具上限 (at_ceiling 为假)
+    # 撞到工具上限时不报: 那时的实测值是**下限**, 真实能力
     # 可能远高于 800 Mbps, 拿它比 2.5G 协商速率必然得出「只有 32%」的假瓶颈。
     # 漏掉 ②/④/⑤ 就会自相矛盾: 施加负载不足或撞上限时测得值不可判读, 章节结论
     # 已写「无法判定瓶颈在哪一侧」, 而「主要发现」却指着接入段说瓶颈 ——
@@ -9401,7 +9429,7 @@ def _render_speedtest_html(res):
       <tr><td>主测速方式</td><td>{'Ookla Speedtest 官方 CLI (speedtest.exe)' if use_ookla else '国内 HTTP 多连接 + 国内运营商上行'}</td></tr>
       <tr><td>下行测速</td><td>{f'Ookla 官方测速 ({ookla.get("server", "—")})' if use_ookla else f'国内镜像多连接 HTTP 下载 ({down_threads} 连接 × {src_domain})'}</td></tr>
       <tr><td>上行测速</td><td>{f'Ookla 官方测速 ({ookla.get("server", "—")})' if use_ookla else f'{upload_method} ({upload_server}) · {up_threads} 连接{up_drop_note}'}</td></tr>
-      <tr><td>延迟来源</td><td>{f'Ookla 服务器延迟 {server_lat_str}' if use_ookla else f'网关 {res.get("latency_target", "—")} (空闲/负载延迟均对它测)'}</td></tr>
+      <tr><td>延迟来源</td><td>{f'Ookla 服务器延迟 {server_lat_str}' if use_ookla else f'外网目标 {_esc_html(str(res.get("latency_target", "—")))} (空闲/负载延迟均对它测, 不是网关)'}</td></tr>
       <tr><td>测速节点延迟</td><td>{server_lat_str}</td></tr>
       {'<tr><td>抖动</td><td>' + f'{ookla.get("jitter_ms", 0):.2f} ms' + '</td></tr>' if use_ookla else ''}
       {'<tr><td>丢包率</td><td>' + f'{ookla.get("packet_loss_pct", 0):.2f}%' + '</td></tr>' if use_ookla else ''}
@@ -13063,10 +13091,17 @@ class LANDeviceScanner:
                 l2["reason"] = _why
             else:
                 _route = _loopback_route_info()
-                _dev = (_loopback_find_device(_route.get("desc") or "")
-                        if _route else "")
+                # 虚拟出口 (VPN/代理 TUN) 上没有 LLDP/CDP 可嗅, 也不该把整段
+                # 采样窗口耗在隧道设备上 —— 单独写原因, 别说成「不在设备列表里」
+                _virtual_egress = bool(_route and _route.get("virtual"))
+                _dev = "" if _virtual_egress else (
+                    _loopback_find_device(_route.get("desc") or "")
+                    if _route else "")
                 if not _dev:
-                    l2["reason"] = ("默认路由网卡不在 Npcap 设备列表里, "
+                    l2["reason"] = ("默认出口是虚拟网卡 (VPN/代理隧道), 二层通告"
+                                    "只在物理网卡上采集, 跳过二层通告嗅探"
+                                    if _virtual_egress else
+                                    "默认路由网卡不在 Npcap 设备列表里, "
                                     "跳过二层通告嗅探")
                 else:
                     l2["enabled"] = True
@@ -13429,10 +13464,14 @@ def _default_route_if_mtu():
     + 适配器 Status=Up)。旧实现自己 `Get-NetRoute | Sort RouteMetric` 与本机
     已断开的 WLAN 残留默认路由 (metric=0) 撞上, 返回 (1500, 'WLAN') ——
     linkspeed 出口、MTU 出口、盯障 MTU 全跟着错 (2026-12-15 实机)。
-    失败返回 (None, "")。
+    失败返回 (None, ""); 虚拟出口 (VPN/代理 TUN) 同样返回 (None, "")。
     """
     route = _loopback_route_info()
     if not route:
+        return None, ""
+    if route.get("virtual"):
+        # 虚拟出口 (VPN/代理 TUN) 的 NlMtu (TUN 常配 9000) 不是物理链路 MTU:
+        # 拿它对比路径 MTU 会误报分片风险, 出口 MTU 与别名按「取不到」降级。
         return None, ""
     try:
         mtu = int(route.get("mtu") or 0)
@@ -13447,10 +13486,14 @@ def _dhcp_status_on_egress():
     来源 `_loopback_route_info()` 的 `Get-NetIPInterface.Dhcp`。取不到一律
     'unknown' —— 不把「没查到」当成静态 IP。静态 IP 机器上 DHCP 检测
     「未收到任何 Offer」不是故障 (2026-12-15 实机: DHCP Enabled=No 却报警告)。
+    虚拟出口 (VPN/代理 TUN) 也归 'unknown': 隧道接口的 Dhcp=Disabled 只说明
+    隧道自己不跑 DHCP, 不代表局域网没有 DHCP 服务器可查。
     """
     try:
         route = _loopback_route_info()
     except Exception:
+        return "unknown"
+    if (route or {}).get("virtual"):
         return "unknown"
     val = str((route or {}).get("dhcp") or "").strip().lower()
     if val == "enabled":
@@ -20482,10 +20525,9 @@ def _metrics_bufferbloat(res):
     load_warning = res.get("load_warning", False)
     # v1.26.6 (B3): 负载下链路不可用时延迟增量没有意义 —— 全丢包时 avg_ms=0,
     # bloat 变负, 指标卡会显示「延迟增加 -10 ms」配绿色评级「A」, 与
-    # 「负载下链路不通」的事实相反。
+    # 「负载下链路不通」的事实相反。判据取 _bufferbloat_unusable (四处同源)。
     loaded_loss = res.get("loaded_loss_pct", 0) or 0
-    unusable = (bool(load_warning) or loaded_loss >= BUFFERBLOAT_LOADED_LOSS_PCT
-                or res.get("idle_ok") is False)
+    unusable = _bufferbloat_unusable(res)
     th_bb = THRESHOLDS["bufferbloat"]["bloat_ms"]
     bb_warn, bb_err = th_bb["warn"], th_bb["err"]
 
@@ -20493,10 +20535,13 @@ def _metrics_bufferbloat(res):
         return "err" if unusable else \
             "err" if bloat >= bb_err else "warn" if bloat >= bb_warn else "ok"
 
+    # 空闲基线未测到: 0 ms 是占位不是测量值 (未测到 ≠ 0ms), 增量同理不出数
+    idle_failed = res.get("idle_ok") is False
     out = [
-        ("空闲延迟", f"{idle} ms"),
+        ("空闲延迟", "未测到" if idle_failed else f"{idle} ms"),
         ("负载延迟", f"{loaded} ms", _bloat_lvl()),
-        ("延迟增加", f"+{bloat} ms" if bloat >= 0 else f"{bloat} ms", _bloat_lvl()),
+        ("延迟增加", "—" if idle_failed else
+         (f"+{bloat} ms" if bloat >= 0 else f"{bloat} ms"), _bloat_lvl()),
     ]
     if grade:
         out.append(("评级", grade.split(" ")[0] if " " in grade else grade,
@@ -20599,6 +20644,23 @@ EXTERNAL_TCP_RTT_WARN_MS = 500
 # 缓冲膨胀: 负载期丢包达到该比例即判「负载下链路不可用」, 延迟增量没有意义
 # (全丢包时 avg_ms=0 → bloat 为负 → 会误判成「A 优秀」)。探针与指标层共用。
 BUFFERBLOAT_LOADED_LOSS_PCT = 50
+
+
+def _bufferbloat_unusable(res):
+    """Bufferbloat 结果不可判读的唯一判据 —— 模块判「无法判定」的三种情形
+    (负载未建立 / 空闲基线未测到 / 负载下链路不可用)。
+
+    这时 idle_rtt / loaded_rtt 里的 0 是「没测到」的占位, bloat_ms 是占位值
+    相减, 不是延迟增量: 探针评级、指标卡、一页版取值、根因规则四处都只认
+    这一个判据 —— 不出数、不落证据、不触发根因 (未测到 ≠ 无 Bufferbloat)。
+    """
+    res = res or {}
+    if res.get("idle_ok") is False or res.get("load_warning"):
+        return True
+    try:
+        return float(res.get("loaded_loss_pct") or 0) >= BUFFERBLOAT_LOADED_LOSS_PCT
+    except (TypeError, ValueError):
+        return True
 
 
 def _linkspeed_tier(adapter):
@@ -26492,6 +26554,10 @@ def _fmt_kpi_for_detail(key, raw):
     if key == "nattype":
         return raw.get("type") or "—"
     if key == "bufferbloat":
+        # 与结论句同口径: 模块判「无法判定」时不出增量 (否则同一行结论写
+        # 「无法评估」、指标列却写「+150 ms」)
+        if _bufferbloat_unusable(raw):
+            return "无法评估"
         b = raw.get("bloat_ms") or raw.get("added_ms")
         if b is not None: return f"+{b:.0f} ms"
     if key == "web":

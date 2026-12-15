@@ -76,14 +76,20 @@
      本机 IP 反查适配器且要求 `Status=Up`；`_loopback_scope_auto()` 复用同一 route。
    **禁止**再用 `Get-NetRoute | Sort RouteMetric` 选路——断开网卡的残留默认路由
    metric=0 会压过在用有线，导致 `sent=0`（2026-12-15 实机）。
-   - **虚拟隧道出口要报具体原因（v1.28.1）**：默认出口被 VPN/代理 TUN 接管时
-     （`singbox_tun`，`Get-NetAdapter.Virtual=true`、`MacAddress` 为空、默认路由
-     metric 0），`_loopback_route_info()` 仍返回 `None`、**不**自动改走物理默认路由
-     （口径不变：不猜、不绕过虚拟出口）；失败原因经 `reason_out={}` 带出
-     （`reason_out["msg"]`），`probe_loopback_v2` 原样写入 err/metrics.reason，
-     不得再落到「取不到默认路由出口 (本机是否有可用的默认网关?)」——该文案只留给
-     真取不到出口 IP/网关或未知失败（mock/降级）。`run_ps` 的适配器 JSON 需保留
-     `virtual=[bool]$a.Virtual` 字段（权威字段优先，别用描述关键字猜虚拟网卡）。
+   - **虚拟隧道出口：选路带回、探针拒绝（v1.28.1 / 2026-12-16 修订）**：默认出口被
+     VPN/代理 TUN 接管时（`singbox_tun`，`Get-NetAdapter.Virtual=true`、`MacAddress`
+     为空、默认路由 metric 0），`_loopback_route_info()` **照样返回 route dict**
+     （`virtual=True`，`mac` 可为空）—— 它就是默认出口，Proxy 的「隧道链路」警告
+     要靠别名判；**不**自动改走物理默认路由（口径不变：不猜、不绕过虚拟出口）。
+     能不能做二层注入由 `probe_loopback_v2` 判：`route["virtual"]` 为真即失败，
+     原因取 `_loopback_virtual_egress_reason(route)`（文案唯一来源），写入
+     err/metrics.reason，不得落到「取不到默认路由出口 (本机是否有可用的默认
+     网关?)」——该文案只留给真取不到出口 IP/网关或未知失败（mock/降级）。物理
+     出口无 MAC 仍是选路失败（返回 `None`，原因经 `reason_out={}` 带出）。
+     **别再让选路函数对虚拟网卡返回 `None`**：它是 MTU / DHCP / Proxy / 链路速率
+     的唯一出口来源，一返回 `None`，TUN 接管默认路由时 Proxy 只能给 info
+     「未能确认」（v1.28.1 初版踩过，2026-12-16 同机复现）。`run_ps` 的适配器
+     JSON 需保留 `virtual=[bool]$a.Virtual` 字段（权威字段优先，别用描述关键字猜）。
    - **失败要分清**（v1.27.2）：`sent=0` 报「二层注入失败（未发出任何帧）」，不得报
      「网关未回送」；`_loopback_resolve_gw_mac` 必须拒绝 `00-00-00-00-00-00` / 广播 /
      组播 MAC 并走 ARP 慢路径；发送失败立即退出线程不空转。
@@ -216,12 +222,24 @@
   `BUFFERBLOAT_TARGET`（`223.5.5.5`）—— ping 网关只走 LAN、不经过 WAN 排队，
   本机会恒 0ms → 永远判「A 无 Bufferbloat」（2026-12-15 实机 0ms→0ms 判 A）。
   空闲基线未测到（全丢包/无应答）判「无法判定」，出 `idle_baseline_failed` warning，
-  不得当「无缓冲膨胀」。
-- **默认路由出口唯一来源**：`_loopback_route_info()` 已含 `mtu`/`dhcp` 字段，
-  `_default_route_if_mtu()`（linkspeed 出口 / MTU 出口 / 盯障）、
-  `_dhcp_status_on_egress()`、Proxy 的出口判断都复用它。**禁止**任何模块再写
-  `Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric`——
-  本机断开 WLAN 的残留默认路由 metric=0 会压过有线，返回 (1500, 'WLAN')。
+  不得当「无缓冲膨胀」。**「不可判读」判据必须传导到每一层**：唯一来源
+  `_bufferbloat_unusable(res)`（负载未建立 / 空闲基线未测到 / 负载下丢包 ≥50%）
+  —— 根因规则 `_rule_bufferbloat`、证据 `_evidence_bufferbloat`、指标卡
+  `_metrics_bufferbloat`、一页版 `_fmt_kpi_for_detail` 全部只认它。这时
+  `idle_rtt=0` 是占位，`loaded − 0` 不是延迟增量：不得触发根因（初版根因卡出
+  「Bufferbloat 严重 (等级 无法判定…)」CRITICAL）、不得落 `bloat_ms` 证据、
+  指标写「未测到 / —」而不是「0 ms / +150 ms」。独立测速页的「延迟来源」写
+  「外网目标」，不得再写「网关」。
+- **默认路由出口唯一来源**：`_loopback_route_info()` 已含 `mtu`/`dhcp`/`virtual`
+  字段，`_default_route_if_mtu()`（linkspeed 出口 / MTU 出口 / 盯障）、
+  `_dhcp_status_on_egress()`、Proxy 的出口判断、LAN 二层嗅探都复用它。**禁止**
+  任何模块再写 `Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object
+  RouteMetric`——本机断开 WLAN 的残留默认路由 metric=0 会压过有线，返回
+  (1500, 'WLAN')。**虚拟出口**（`virtual=True`，VPN/代理 TUN）：Proxy 据别名判
+  「占用出口」出 warning；`_default_route_if_mtu()` 返回 `(None, "")`（TUN 的
+  NlMtu 常为 9000，不是物理链路 MTU）；`_dhcp_status_on_egress()` 归 `unknown`
+  （隧道接口 `Dhcp=Disabled` 不代表局域网没有 DHCP 服务器，否则 DHCP 检测会被
+  当成静态 IP 整段跳过）；二层嗅探直接跳过并写明原因。
 - **静态 IP 不是 DHCP 故障**：`Get-NetIPInterface.Dhcp == 'Disabled'` 时 DHCP 模块
   `method="static"`、无 issue、结论「静态 IP 配置，无需检测」，不得报
   「未收到任何 Offer, 结果不完整」。
