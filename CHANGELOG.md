@@ -44,7 +44,7 @@
 - **依赖与打包**：`requirements.txt` + x64 Release 工作流加装 `pywebview>=5.0`
   （spec x64 打包期缺 pywebview 直接失败，防发出无壳 Release）；x86 构建
   不打包 WebView2 壳。spec 的 `datas` 增 `netpulse.ico` 供窗口图标使用。
-  exe 体积约 18.6MB → 43MB（pythonnet + WebView2 托管 DLL）。
+  exe 体积约 20MB → 43MB（pythonnet + WebView2 托管 DLL）。
 
 ## [1.27.3] - 2026-12-15
 

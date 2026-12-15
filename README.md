@@ -10,7 +10,7 @@
 
 **最新稳定版见 [Releases 页面](https://github.com/silentcrow09/netpulse/releases/latest)**
 
-直接下载 `NetPulse.exe`（约 18 MB，单文件可执行，免安装），双击即可运行。老机器 / 32 位系统下 `NetPulse_x86.exe`（约 12 MB，最后一个支持 Win7 的版本）同样在 Releases 里。
+直接下载 `NetPulse.exe`（约 43 MB，单文件可执行，免安装；v1.28.0 桌面窗口壳 WebView2 使体积增加），双击即可运行。老机器 / 32 位系统下 `NetPulse_x86.exe`（约 13 MB，最后一个支持 Win7 的版本）同样在 Releases 里。
 
 > SHA256 见 [Releases 页面](https://github.com/silentcrow09/netpulse/releases/latest)，下载后可对照 `*.sha256.txt` 校验。
 
