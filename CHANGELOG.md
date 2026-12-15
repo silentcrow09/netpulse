@@ -7,6 +7,45 @@
 
 ## [Unreleased]
 
+## [1.28.0] - 2026-12-15
+
+### 新增（桌面应用壳：原生窗口 + 无黑框 + 单实例 + 窗口记忆）
+
+- **原生桌面窗口 (`pywebview` → WebView2)**：`_run_gui` 先起原生窗口
+  （标题 `NetPulse 网络诊断`、自有任务栏图标 `netpulse.ico`、`text_select`
+  与浏览器一致可选中复制），页面仍是既有 `127.0.0.1` 本地服务 + SPA，探测
+  引擎与报告层零改动。`import webview` 失败 / 非主线程 / 创建或启动异常
+  → 返回 `"none"` 自动回落旧浏览器三级降级（Chrome/Edge `--app` → 默认
+  浏览器 → 打印 URL），Win7/x86 老系统功能不丢；`--browser` 强制浏览器模式。
+  默认窗口外框 1180×711（WinForms 含标题栏 31px → 客户区 1164×672，与浏览器
+  `--app` 的一屏契约对齐）。
+- **无控制台黑框**：`NetPulse.spec` 改 `console=False`（x64/x86 同为 windowed）。
+  `_ensure_console_stdio()` 在终端启动时沿父进程链逐级 `AttachConsole`
+  （PyInstaller onefile 多一层引导进程，`AttachConsole(-1)` 会
+  `ERROR_INVALID_HANDLE`），再用 `CreateFileW(CONOUT$/CONIN$)` +
+  `_WindowsConsoleIO` 重建 std 流（WriteConsoleW 路径，中文/符号不受代码页
+  影响）；重定向/管道已有流原样保留（`--json > file` / 管道契约不变）；
+  双击无控制台时 std 流兜底为 `StringIO`（Windows NUL 设备 `isatty()` 为
+  True，不能用 `open(os.devnull)`）并置 `_NO_CONSOLE=True` → `_gui_wanted`
+  无参数默认进 GUI。
+- **单实例**：`_gui_acquire_single_instance()` 命名互斥体
+  `Local\NetPulse.GUI.SingleInstance`（非 Windows 预留 flock 锁文件）；
+  二次启动 `FindWindowW` + `ShowWindow(SW_RESTORE)` + `SetForegroundWindow`
+  激活已有窗口后退出。CLI 分支不拿锁，已开 GUI 不影响终端 `--json`/诊断。
+- **窗口几何记忆**：关窗写 `%LOCALAPPDATA%\NetPulse\gui-window.json`
+  （`width/height/x/y/maximized`）。最大化时只记 `maximized=true` 并保留
+  上次普通态尺寸/位置；非法 JSON/尺寸、越出虚拟桌面的位置逐项丢弃回落
+  默认 1180×680 居中。
+- **关窗收尾与 `/api/shutdown` 同口径**：原生窗口 `closing` 事件在诊断/盯障
+  进行中弹确认（取消则返回 False 阻止关窗，保留窗口），确认后保存几何；
+  `closed` 置停机事件；`_run_gui_main` 收尾统一 `save_resume_point_now()`
+  （保留已测完项）→ `monitor.stop()` → 关服务。页面在 `?wv=1` 下跳过
+  `beforeunload`/`unload` beacon，避免与壳层双弹窗/两条关闭路径抢跑。
+- **依赖与打包**：`requirements.txt` + x64 Release 工作流加装 `pywebview>=5.0`
+  （spec x64 打包期缺 pywebview 直接失败，防发出无壳 Release）；x86 构建
+  不打包 WebView2 壳。spec 的 `datas` 增 `netpulse.ico` 供窗口图标使用。
+  exe 体积约 18.6MB → 43MB（pythonnet + WebView2 托管 DLL）。
+
 ## [1.27.3] - 2026-12-15
 
 ### 修复（其余模块实机审查收口）

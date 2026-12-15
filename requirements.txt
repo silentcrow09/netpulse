@@ -14,3 +14,8 @@ cryptography>=3.4
 
 # PyInstaller: 打包为单文件 exe
 pyinstaller>=6.0.0
+
+# pywebview: 桌面窗口壳 (WebView2/WKWebView/WebKitGTK; v1.28.0)。
+# 缺失时运行时自动回落浏览器窗口 (--app → 默认浏览器 → 打印 URL)。
+# x86/Win7 构建不打包它 (WebView2 已停更, pythonnet 3.x 需 Python>=3.11)。
+pywebview>=5.0

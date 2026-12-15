@@ -19,10 +19,24 @@ if _spec_dir:
 _ICON = next((p for p in _icon_paths if os.path.isfile(p)), None)
 
 datas = [] if IS_X86 else [('speedtest/speedtest.exe', 'speedtest')]
+# v1.28.0: 桌面窗口图标 —— pywebview 的 winforms 后端用 Icon(path) 设窗口/
+# 任务栏图标; 打包后从 sys._MEIPASS\netpulse.ico 取 (与 EXE 图标同源)。
+datas += [('netpulse.ico', '.')]
 binaries = []
 hiddenimports = ['scapy.all']
 tmp_ret = collect_all('scapy')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+
+if not IS_X86:
+    # v1.28.0: 原生窗口壳 (pywebview → WebView2)。x86 版面向 Win7, WebView2
+    # 已停止支持且 pythonnet 3.x 需 Python>=3.11, x86 构建不打包它 ——
+    # 运行时 import 失败自动回落浏览器窗口模式 (功能不丢)。
+    # pywebview / pythonnet 自带 PyInstaller hook dirs, 收集 webview 即可。
+    try:
+        import webview as _webview  # noqa: F401
+    except Exception as _e:   # 打包期就拦住, 免得发出"看似正常但没壳"的 Release
+        raise SystemExit("x64 打包需要 pywebview (pip install pywebview): %r" % (_e,))
+    hiddenimports.append('webview')
 
 
 a = Analysis(
@@ -53,7 +67,9 @@ exe = EXE(
     upx=True,
     upx_exclude=[],
     runtime_tmpdir=None,
-    console=True,
+    # v1.28.0: 窗口化构建 (双击不再先弹控制台黑框)。CLI 输出由
+    # _ensure_console_stdio 从终端启动时接回祖先控制台 / 保持重定向管道。
+    console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

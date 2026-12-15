@@ -1,6 +1,6 @@
 # NetPulse
 
-> 单文件 Windows 网络诊断工具（命令行 + GUI）· 内置 24 项诊断模块 · v1.27.3
+> 单文件 Windows 网络诊断工具（命令行 + 桌面窗口）· 内置 24 项诊断模块 · v1.28.0
 
 [![GitHub release](https://img.shields.io/github/v/release/silentcrow09/netpulse)](https://github.com/silentcrow09/netpulse/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
@@ -37,6 +37,7 @@ NetPulse 是一个面向 Windows 平台的便携网络诊断工具。**单个 `n
 - **测速实时可视化**：单独测速时终端实时刷新速率/进度，结束自动生成独立测速报告。
 - **原生 UDP DNS 探测**：自构造 DNS 报文，并行查询多家国内 DNS，速度快、无需 `nslookup` 进程。
 - **双运行模式**：场景菜单（适合新手；原模块清单收在 `[7]` 高级选项）+ 命令行参数（适合脚本/自动化）。
+- **桌面窗口（v1.28.0）**：双击 exe 不再先弹控制台黑框 —— 直接打开独立桌面窗口（pywebview + 系统 WebView2，自有任务栏图标、窗口尺寸/位置记忆、单实例二次启动激活已有窗口；诊断/盯障进行中关窗先确认，确认后保留续跑点）。WebView2 不可用（Win7 / x86 版）自动回落旧浏览器窗口（Chrome/Edge `--app` → 默认浏览器 → 打印 URL）；`--browser` 可强制浏览器窗口；终端里 `--list`/`--json`/管道契约不变。
 - **自动检查更新**（v1.12.0 起；v1.14.11 加 gh-proxy 回落）：启动时后台静默查询最新 Release，
   **4 源路径** （首个成功即用，互不影响）：
   1. GitHub Releases API 主源
@@ -237,6 +238,7 @@ python netpulse.py --install
 | `--customer` | 现场检测模式的客户名称预填 (配合 `--site`; 不填则终端询问) |
 | `--export` | 诊断后导出报告，逗号分隔多格式（`report.html,report.json`） |
 | `--log-report` | 异常自动上报开关 (v1.17.0): `on`=开启 / `off`=关闭。默认开启，首次运行弹窗征询；交互菜单按 `[C]` 随时切换。`off` 等价于设 `NETPULSE_LOG_REPORT=0`。`check`=自检 (v1.18.0)：现场验证本机能否成功上报，不跑诊断，通过退出码 0 / 未通过退出码 6 |
+| `--browser` | 图形界面强制用系统浏览器窗口打开 (v1.28.0)，不启用内置 WebView 桌面窗口；缺 WebView2 时本来就会自动回落该模式 |
 
 ## 📋 诊断模块（24 项）
 
@@ -390,10 +392,11 @@ index.json 生成脚本、上传命令、灰度发布、5 步上线流程。
 | `cryptography` | 修 scapy 可选模块的导入告警 | 不影响核心功能 |
 | Ookla `speedtest.exe` | 官方测速（`--speedtest-net` / 交互菜单默认） | 询问自动下载，或回退内置国内节点测速 |
 | `pyinstaller` | 打包为单文件 EXE | 不影响直接运行 |
+| `pywebview` | 桌面窗口壳（WebView2 / WKWebView / WebKitGTK）；x64 发行版已内置 | 自动回落浏览器窗口（`--app` / 默认浏览器） |
 
 ## 💻 系统要求
 
-- Windows 10 / 11（64 位）
+- Windows 10 / 11（64 位）；桌面窗口使用系统 WebView2 Runtime（Win10/11 随 Edge 预装；缺失或 Win7/x86 老系统自动回落浏览器窗口）
 - Python 3.10+
 - 部分功能需**管理员权限**（抓包取证、Npcap 安装、scapy 的 DHCP 二层检测）。普通权限启动后可经场景菜单 `[A]` 一键以管理员身份重启 (UAC 确认后接续当前意图)，无需手动关闭再右键运行
 

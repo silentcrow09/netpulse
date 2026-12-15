@@ -63,7 +63,14 @@ class TestMainWiring(unittest.TestCase):
         """终审 #4: GUI 分支必须把 --pip-mirror 透传给 _run_gui (不变量)。"""
         mg, _ = self._main(["--pip-mirror", "https://mirr.example/pip"], True)
         mg.assert_called_once_with(install=True,
-                                   pip_mirror="https://mirr.example/pip")
+                                   pip_mirror="https://mirr.example/pip",
+                                   force_browser=False)
+
+    def test_browser_flag_wired(self):
+        """v1.28.0: --browser 强制浏览器窗口模式, 透传给 _run_gui。"""
+        mg, _ = self._main(["--browser"], True)
+        mg.assert_called_once_with(install=True, pip_mirror=None,
+                                   force_browser=True)
 
     def test_cli_flag_keeps_menu(self):
         mg, mi = self._main(["--cli"], True)

@@ -3725,7 +3725,7 @@ def ensure_scapy(auto_yes=False, mirror=None, force_non_tty=False,
 # ============================================================
 
 APP_NAME = "NetPulse"
-APP_VERSION = "1.27.3"
+APP_VERSION = "1.28.0"
 # JSON 结果 Schema 版本 (对应 schema/netpulse-result-v{主.次}.json 文件)。
 # 唯一来源 — build_report / --json-schema / debug-bundle 三处统一消费。
 SCHEMA_VERSION = "1.2.0"
@@ -27922,6 +27922,19 @@ def _module_menu(install=False, pip_mirror=None):
 _GUI_BROWSER_PROC = []   # 浏览器子进程句柄, 防 GC 回收进程对象
 _GUI_SHUTDOWN = threading.Event()   # GUI 停机信号 (Task 3 的 HTTP 服务线程消费)
 
+# v1.28.0 桌面壳 (pywebview):
+#   窗口标题必须与页面 <title> 一致 —— 单实例二次启动时靠它 FindWindowW
+#   找到现有窗口; 几何持久化文件与单实例锁都落在 %LOCALAPPDATA%\NetPulse\.
+_GUI_WINDOW_TITLE = "NetPulse 网络诊断"
+_GUI_WINDOW_DEFAULT_SIZE = (1180, 680)
+# pywebview/WinForms 的 width/height 是外框 (含标题栏 31px); 浏览器 --app 的
+# --window-size=1180,680 客户区实测 1164x672 —— 默认高度补 31 让两种壳的
+# 客户区一致, 主页一屏契约 (1164x672 无滚动) 不因换壳回退。
+_GUI_WEBVIEW_TITLEBAR_H = 31
+_GUI_GEOMETRY_FILE = "gui-window.json"
+_GUI_SINGLE_INSTANCE_NAME = "Local\\NetPulse.GUI.SingleInstance"
+_GUI_SINGLE_RELEASE = None   # 当前持有的单实例锁释放函数 (v1.28.0)
+
 # 区段级集中 import (Task 2 惯例)。http.server 必须在模块导入期可用:
 # _GuiHandler 的类基址在 class 语句执行时求值, 不能等到 _start_gui_server 才 import。
 import http.server
@@ -27968,6 +27981,7 @@ def _GUI_RESET_FOR_TEST():
     _GuiHandler.shutdown_evt = None
     _GuiHandler.monitor = None   # v1.22.0: 盯障 GUI 会话 (_GUI_ACT_LOCK 无状态不清)
     del _GUI_BROWSER_PROC[:]   # Task 6: 浏览器子进程句柄 (防测试间泄漏)
+    _gui_release_single_instance()   # v1.28.0: 测试间不残留单实例锁
     with _GUI_NET_LOCK:        # 顶栏联网状态探测数据源 (v1.21.0 收尾)
         _GUI_NET["ok"] = None
         _GUI_NET["ts"] = 0.0
@@ -30437,6 +30451,10 @@ input,select{ font-family:inherit; }
 _GUI_JS = r"""(function () {
   "use strict";
   var T = new URLSearchParams(location.search).get("t") || "";
+  // v1.28.0: 原生窗口壳 (pywebview) 标记 —— 关窗确认/收尾由 Python 侧
+  // closing/closed 事件统一负责, 页面不重复弹 beforeunload, 也不在 unload
+  // 发 beacon (WebView2 关窗不一定触发 unload, 两条路并存会时序抢跑)。
+  var WV = new URLSearchParams(location.search).get("wv") === "1";
   var Q = function (p) { return p + (p.indexOf("?") >= 0 ? "&" : "?") + "t=" + T; };
   var API = {
     scenarios: Q("/api/scenarios"),
@@ -32019,6 +32037,7 @@ _GUI_JS = r"""(function () {
 
   // ── 关窗生命周期: 空闲直接退出; 诊断/盯障进行中先确认 (v1.22.0 纳入盯障) ──
   window.addEventListener("beforeunload", function (ev) {
+    if (WV) return;
     // v1.24.0: 收尾中 (stopping) 也要提示 —— 那时诊断还在跑, 关窗同样会
     // 丢掉正在收尾的这一轮。
     var diag = state.data && (state.data.phase === "running"
@@ -32035,6 +32054,7 @@ _GUI_JS = r"""(function () {
     }
   });
   window.addEventListener("unload", function () {
+    if (WV) return;
     // beacon 语义不变: 忙 = 任一活动进行中 → force 关停 (服务端放行前
     // 尽力 monitor.stop(), 不留孤儿 ping)
     // v1.24.0: 收尾中 (stopping) 也算忙 —— 不然 beacon 发的是 force=false,
@@ -33393,38 +33413,410 @@ def _gui_launch_browser(url):
     return "none"
 
 
-def _run_gui(install=True, pip_mirror=None, shutdown_evt=None):
-    """GUI 主入口 (v1.21.0): 起服务 → 拉起窗口 → 等退出事件。
+def _gui_state_dir():
+    """GUI 状态目录 (v1.28.0): %LOCALAPPDATA%\\NetPulse, 不可写退到临时目录。"""
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    d = os.path.join(base, "NetPulse")
+    try:
+        os.makedirs(d, exist_ok=True)
+        if os.access(d, os.W_OK):
+            return d
+    except OSError:
+        pass
+    return tempfile.gettempdir()
+
+
+def _gui_icon_path():
+    """窗口图标路径: 打包后在 _MEIPASS (spec datas), 源码运行在仓库根。"""
+    cands = []
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        cands.append(os.path.join(base, "netpulse.ico"))
+    try:
+        cands.append(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  "netpulse.ico"))
+    except Exception:
+        pass
+    for p in cands:
+        try:
+            if os.path.isfile(p):
+                return p
+        except OSError:
+            pass
+    return None
+
+
+def _gui_virtual_screen_bounds():
+    """Windows 虚拟桌面 (多屏合并) 的 (x, y, w, h); 非 Windows/失败返回 None。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        u = ctypes.windll.user32
+        x = int(u.GetSystemMetrics(76))   # SM_XVIRTUALSCREEN
+        y = int(u.GetSystemMetrics(77))   # SM_YVIRTUALSCREEN
+        w = int(u.GetSystemMetrics(78))   # SM_CXVIRTUALSCREEN
+        h = int(u.GetSystemMetrics(79))   # SM_CYVIRTUALSCREEN
+        if w > 0 and h > 0:
+            return x, y, w, h
+    except Exception:
+        pass
+    return None
+
+
+def _gui_geometry_path():
+    return os.path.join(_gui_state_dir(), _GUI_GEOMETRY_FILE)
+
+
+def _gui_geometry_load(path=None):
+    """读上次窗口几何 (v1.28.0)。非法/字段缺失/位置越界 → 丢该字段。
+
+    位置只在标题栏能落进当前虚拟桌面时采用 (换过显示器/拔过副屏后
+    不会把窗口恢复到屏幕外); 尺寸非法则整体回落默认 1180x680 居中。
+    """
+    try:
+        path = path or _gui_geometry_path()
+        with open(path, "r", encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        return {}
+    if not isinstance(d, dict):
+        return {}
+    out = {}
+    w, h = d.get("width"), d.get("height")
+    if (isinstance(w, int) and not isinstance(w, bool)
+            and isinstance(h, int) and not isinstance(h, bool)
+            and 600 <= w <= 8000 and 450 <= h <= 6000):
+        out["width"], out["height"] = w, h
+    if d.get("maximized") is True:
+        out["maximized"] = True
+    x, y = d.get("x"), d.get("y")
+    if (isinstance(x, int) and not isinstance(x, bool)
+            and isinstance(y, int) and not isinstance(y, bool)):
+        bounds = _gui_virtual_screen_bounds()
+        if bounds is None:
+            # 非 Windows: 坐标系不保证一致, 只用尺寸, 位置交给系统居中
+            pass
+        else:
+            vx, vy, vw, vh = bounds
+            if vx - 80 <= x <= vx + vw - 160 and vy - 20 <= y <= vy + vh - 120:
+                out["x"], out["y"] = x, y
+    return out
+
+
+def _gui_window_is_maximized(title=None):
+    """当前 GUI 窗口是否最大化 (仅 Windows 可判; 其余平台返回 False)。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        u = ctypes.windll.user32
+        hwnd = u.FindWindowW(None, title or _GUI_WINDOW_TITLE)
+        return bool(hwnd and u.IsZoomed(hwnd))
+    except Exception:
+        return False
+
+
+def _gui_geometry_save(window, path=None):
+    """窗口关闭前保存几何 (v1.28.0)。返回是否写入成功。
+
+    最大化时只记 maximized=True 并保留上次普通态的尺寸/位置 —— 否则
+    下次启动会按「最大化尺寸」开一个超出屏幕的普通窗口。
+    """
+    try:
+        ev = getattr(window, "events", None)
+        shown = getattr(ev, "shown", None)
+        if shown is not None:
+            try:
+                if not shown.is_set():
+                    return False   # 窗口还没显示就关了: 没有可信几何
+            except Exception:
+                pass
+        path = path or _gui_geometry_path()
+        if _gui_window_is_maximized():
+            d = _gui_geometry_load(path)
+            if not d.get("width") or not d.get("height"):
+                d = {"width": _GUI_WINDOW_DEFAULT_SIZE[0],
+                     "height": _GUI_WINDOW_DEFAULT_SIZE[1]}
+            d["maximized"] = True
+        else:
+            w, h = int(window.width), int(window.height)
+            if not (600 <= w <= 8000 and 450 <= h <= 6000):
+                return False
+            d = {"width": w, "height": h, "maximized": False}
+            try:
+                x, y = int(window.x), int(window.y)
+                if -5000 <= x <= 10000 and -5000 <= y <= 10000:
+                    d["x"], d["y"] = x, y
+            except Exception:
+                pass
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
+
+
+def _gui_activate_existing_window(title=None):
+    """把已在运行的 GUI 窗口拉到前台 (单实例二次启动)。返回是否找到。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        u = ctypes.windll.user32
+        hwnd = u.FindWindowW(None, title or _GUI_WINDOW_TITLE)
+        if not hwnd:
+            return False
+        u.ShowWindow(hwnd, 9)          # SW_RESTORE (最小化也能拉出来)
+        u.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        return False
+
+
+def _gui_release_single_instance():
+    """释放 GUI 单实例锁 (幂等)。"""
+    global _GUI_SINGLE_RELEASE
+    fn = _GUI_SINGLE_RELEASE
+    _GUI_SINGLE_RELEASE = None
+    if fn is not None:
+        try:
+            fn()
+        except Exception:
+            pass
+
+
+def _gui_acquire_single_instance(name=None):
+    """尝试拿 GUI 单实例锁 (v1.28.0)。True=拿到; False=已有实例在跑。
+
+    Windows 用命名互斥体 (进程退出自动释放); 其余平台用 flock 锁文件
+    (跨平台预留)。系统调用本身失败时 fail-open 返回 True —— 单实例是
+    便利性, 不能因为它挡着用户开界面。CLI 分支不调用本函数, 终端
+    `--json`/模块诊断不受已开 GUI 影响。
+    """
+    global _GUI_SINGLE_RELEASE
+    if sys.platform == "win32":
+        try:
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.CreateMutexW.restype = ctypes.c_void_p
+            k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool,
+                                       ctypes.c_wchar_p]
+            k.CloseHandle.argtypes = [ctypes.c_void_p]
+            k.CloseHandle.restype = ctypes.c_int
+            h = k.CreateMutexW(None, False, name or _GUI_SINGLE_INSTANCE_NAME)
+            err = ctypes.get_last_error()
+            if not h:
+                return True
+            if err == 183:             # ERROR_ALREADY_EXISTS
+                k.CloseHandle(h)
+                return False
+
+            def _release():
+                global _GUI_SINGLE_RELEASE
+                try:
+                    k.CloseHandle(h)
+                except Exception:
+                    pass
+                _GUI_SINGLE_RELEASE = None
+
+            _GUI_SINGLE_RELEASE = _release
+            return True
+        except Exception:
+            return True
+    try:
+        import fcntl
+        path = os.path.join(_gui_state_dir(), "gui.lock")
+        f = open(path, "a+")
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            f.close()
+            return False
+
+        def _release_posix():
+            global _GUI_SINGLE_RELEASE
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                f.close()
+            except Exception:
+                pass
+            _GUI_SINGLE_RELEASE = None
+
+        _GUI_SINGLE_RELEASE = _release_posix
+        return True
+    except Exception:
+        return True
+
+
+def _gui_busy_close_message(session, monitor):
+    """关窗前忙态确认文案 (与页面 beforeunload 同语义); 空闲返回空串。"""
+    mon = bool(monitor is not None and monitor.is_running())
+    diag = bool(session is not None and session.is_running())
+    if mon:
+        return ("盯障进行中，关闭窗口将终止本次盯障且丢失未生成的报告。"
+                "仍要关闭？")
+    if diag:
+        done = 0
+        try:
+            done = int(session.snapshot().get("done") or 0)
+        except Exception:
+            pass
+        return ("诊断仍在进行，关闭窗口会保留已测完的 %d 项，下次可以接着跑。"
+                "仍要关闭？" % done)
+    return ""
+
+
+def _gui_launch_webview(url, shutdown_evt=None, session=None, monitor=None,
+                        title=None):
+    """原生桌面窗口 (v1.28.0): pywebview 包住现有本地页面。
+
+    返回 "webview" = 窗口已关闭 (调用方直接收尾); "none" = 不可用/失败,
+    调用方回落既有浏览器三级降级 —— 老系统 (Win7/x86 无 WebView2)、
+    缺 pythonnet/WebView2 运行时都不挡启动。
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return "none"   # pywebview 硬限制; 测试线程里调用直接回落浏览器
+    try:
+        import webview
+    except Exception:
+        return "none"
+    title = title or _GUI_WINDOW_TITLE
+    geom = _gui_geometry_load()
+    wv_url = url + ("&" if "?" in url else "?") + "wv=1"
+    default_w, default_h = _GUI_WINDOW_DEFAULT_SIZE
+    if sys.platform == "win32":
+        default_h += _GUI_WEBVIEW_TITLEBAR_H
+    kwargs = {
+        "title": title,
+        "url": wv_url,
+        "width": int(geom.get("width") or default_w),
+        "height": int(geom.get("height") or default_h),
+        "min_size": (820, 540),
+        "text_select": True,       # 与浏览器一致: 报告/结论可选中复制
+        "background_color": "#ffffff",
+    }
+    if geom.get("x") is not None and geom.get("y") is not None:
+        kwargs["x"] = int(geom["x"])
+        kwargs["y"] = int(geom["y"])
+    if geom.get("maximized"):
+        kwargs["maximized"] = True
+    try:
+        win = webview.create_window(**kwargs)
+    except Exception:
+        return "none"
+
+    def _on_closing():
+        msg = _gui_busy_close_message(session, monitor)
+        if msg:
+            try:
+                ok = win.create_confirmation_dialog("NetPulse", msg)
+            except Exception:
+                ok = True
+            if not ok:
+                return False     # 取消关闭 (pywebview: 返回 False 阻止)
+        _gui_geometry_save(win)
+        return None
+
+    def _on_closed():
+        if shutdown_evt is not None:
+            shutdown_evt.set()
+
+    try:
+        win.events.closing += _on_closing
+        win.events.closed += _on_closed
+    except Exception:
+        return "none"
+    icon = _gui_icon_path()
+    try:
+        if icon:
+            webview.start(icon=icon)
+        else:
+            webview.start()
+    except KeyboardInterrupt:
+        try:
+            win.destroy()
+        except Exception:
+            pass
+        if shutdown_evt is not None:
+            shutdown_evt.set()
+        return "webview"
+    except Exception:
+        # 失败回落浏览器: 不能动 shutdown_evt (调用方还要靠它等浏览器窗口退出)
+        return "none"
+    return "webview"
+
+
+def _run_gui(install=True, pip_mirror=None, shutdown_evt=None, force_browser=False):
+    """GUI 主入口 (v1.21.0; v1.28.0 原生窗口): 起服务 → 拉起窗口 → 等退出事件。
 
     install 默认 True: GUI 无人值守, 依赖预检 (scapy/Npcap) 不能弹 input()
     问询 —— 会话卡死在隐藏控制台里没人能答。
+
+    v1.28.0 窗口顺序: pywebview 原生窗口 → 失败/--browser → 旧浏览器三级
+    降级 (chrome/edge --app → 默认浏览器 → 打印 URL)。单实例: 已有 GUI
+    在跑时激活已有窗口后直接退出 (CLI 分支不走这里, 不受影响)。
     """
+    if not _gui_acquire_single_instance():
+        _gui_activate_existing_window()
+        try:
+            print(_c("  NetPulse 已在运行, 已切换到现有窗口。", C_YELLOW))
+        except Exception:
+            pass
+        return
+    try:
+        _run_gui_main(install=install, pip_mirror=pip_mirror,
+                      shutdown_evt=shutdown_evt, force_browser=force_browser)
+    finally:
+        _gui_release_single_instance()
+
+
+def _run_gui_main(install=True, pip_mirror=None, shutdown_evt=None,
+                  force_browser=False):
     session = _GuiSession()
     monitor = _GuiMonitor()     # v1.22.0: 盯障会话随 GUI 生命周期创建
     shutdown_evt = shutdown_evt if shutdown_evt is not None else threading.Event()
     try:
         srv, port, token = _start_gui_server(session, shutdown_evt, monitor)
     except OSError as e:
-        print(_c("  ✗ 图形界面服务启动失败 (%s)。" % e, C_RED))
+        try:
+            print(_c("  ✗ 图形界面服务启动失败 (%s)。" % e, C_RED))
+        except Exception:
+            pass
         return
     # 顶栏联网状态探测线程 (v1.21.0 收尾): 随退出事件自然停止
     threading.Thread(target=_gui_net_watch, args=(shutdown_evt,),
                      daemon=True, name="np-gui-net").start()
     url = "http://127.0.0.1:%d/?t=%s" % (port, token)
-    how = _gui_launch_browser(url)
-    if how == "none":
-        print(_c("  未检测到可用浏览器。请在任意浏览器打开以下地址使用图形界面:",
-                 C_YELLOW))
-        print(_c("  " + url, C_WHITE))
-        print(_c("  (完成诊断后可关闭本窗口; Ctrl+C 退出)", C_GRAY))
-    else:
-        _console_hide()      # app/tab 成功 → 双击场景隐藏宿主黑框
+    how = "none"
+    if not force_browser:
+        how = _gui_launch_webview(url, shutdown_evt=shutdown_evt,
+                                  session=session, monitor=monitor)
     try:
-        while not shutdown_evt.is_set():
-            shutdown_evt.wait(1.0)
+        if how == "webview":
+            # webview.start() 返回 = 窗口已关闭; 事件已在 closed 回调置位
+            shutdown_evt.set()
+        else:
+            how = _gui_launch_browser(url)
+            if how == "none":
+                print(_c("  未检测到可用浏览器。请在任意浏览器打开以下地址使用"
+                         "图形界面:", C_YELLOW))
+                print(_c("  " + url, C_WHITE))
+                print(_c("  (完成诊断后可关闭本窗口; Ctrl+C 退出)", C_GRAY))
+            else:
+                _console_hide()  # app/tab 成功 → 双击场景隐藏宿主黑框
+            while not shutdown_evt.is_set():
+                shutdown_evt.wait(1.0)
     except KeyboardInterrupt:
         pass
     finally:
+        # v1.28.0: 关窗收尾与 /api/shutdown 同口径 —— 诊断在跑时先把已测完
+        # 的项目落盘 (在跑那项算没测完, 下次续跑重跑), 再停盯障、关服务。
+        try:
+            session.save_resume_point_now()
+        except Exception:
+            pass
         try:
             monitor.stop()      # v1.22.0: 先停盯障 (清孤儿 ping -t) 再关服务
         except Exception:
@@ -33441,13 +33833,15 @@ def _gui_wanted(args, is_tty):
 
     --gui 显式进; --cli 显式不进; --json 不进 (stdout 必须是纯 JSON 的
     契约, v1.15.0); 其余看是否交互终端 —— 非 TTY (管道/计划任务) 维持
-    旧菜单路径, 行为不变。
+    旧菜单路径, 行为不变。v1.28.0: 无控制台构建 (双击 windowed exe) 里
+    is_tty 恒 False, 用 _NO_CONSOLE 兜底进 GUI (否则双击会掉进 CLI 菜单)。
     """
     if getattr(args, "cli", False):
         return False
     if getattr(args, "json", False):
         return False
-    return bool(getattr(args, "gui", False)) or bool(is_tty)
+    return (bool(getattr(args, "gui", False)) or bool(is_tty)
+            or bool(_NO_CONSOLE))
 
 
 def main():
@@ -33594,6 +33988,10 @@ def main():
                              "已是默认, 本参数用于显式指定")
     parser.add_argument("--cli", action="store_true",
                         help="跳过图形界面, 直接进入传统终端菜单 (v1.21.0)")
+    parser.add_argument("--browser", action="store_true",
+                        help="图形界面强制用系统浏览器窗口打开 (v1.28.0): "
+                             "不启用内置 WebView 窗口; 缺 WebView2 时本来就会"
+                             "自动回落该模式")
     parser.add_argument("--capture", nargs="?", const="slice",
                         choices=["slice", "full"], default=None, metavar="MODE",
                         help="盯障期间抓包取证 (需 Npcap + 管理员; 默认关闭): "
@@ -33866,7 +34264,8 @@ def main():
     # 无参数/显式 --gui → 图形界面 (v1.21.0); --cli 或非 TTY → 传统菜单。
     if _gui_wanted(args, sys.stdout.isatty() if sys.stdout else False):
         # 终审 #4: pip 镜像透传 (与其他分支同口径), 否则 GUI 内装依赖固定走自动选源
-        _run_gui(install=True, pip_mirror=args.pip_mirror)
+        _run_gui(install=True, pip_mirror=args.pip_mirror,
+                 force_browser=bool(getattr(args, "browser", False)))
         return
     interactive_menu(install=args.install, pip_mirror=args.pip_mirror)
 
@@ -34594,6 +34993,192 @@ def _install_thread_excepthook():
         return False
 
 
+_NO_CONSOLE = False   # v1.28.0: 无控制台启动 (双击 windowed exe) → 直接进 GUI
+
+
+def _windows_parent_pid(pid):
+    """取父进程 PID (Windows Toolhelp 快照); 失败返回 None。"""
+    try:
+        import ctypes.wintypes as wt
+    except Exception:
+        return None
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wt.DWORD), ("cntUsage", wt.DWORD),
+            ("th32ProcessID", wt.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wt.DWORD), ("cntThreads", wt.DWORD),
+            ("th32ParentProcessID", wt.DWORD), ("pcPriClassBase", wt.LONG),
+            ("dwFlags", wt.DWORD), ("szExeFile", wt.WCHAR * 260),
+        ]
+
+    try:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        k.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        k.CloseHandle.restype = wt.BOOL
+        snap = k.CreateToolhelp32Snapshot(0x2, 0)   # TH32CS_SNAPPROCESS
+        if not snap:
+            return None
+        try:
+            pe = _PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            k.Process32FirstW.argtypes = [ctypes.c_void_p,
+                                          ctypes.POINTER(_PROCESSENTRY32W)]
+            k.Process32FirstW.restype = wt.BOOL
+            k.Process32NextW.argtypes = [ctypes.c_void_p,
+                                         ctypes.POINTER(_PROCESSENTRY32W)]
+            k.Process32NextW.restype = wt.BOOL
+            if not k.Process32FirstW(snap, ctypes.byref(pe)):
+                return None
+            while True:
+                if pe.th32ProcessID == pid:
+                    return int(pe.th32ParentProcessID)
+                if not k.Process32NextW(snap, ctypes.byref(pe)):
+                    return None
+        finally:
+            k.CloseHandle(snap)
+    except Exception:
+        return None
+
+
+def _attach_parent_console():
+    """windowed 构建从终端启动时接回祖先控制台 (v1.28.0)。返回是否接上。
+
+    PyInstaller onefile --noconsole 有两层进程: 运行时子进程 → 引导进程 →
+    终端宿主。AttachConsole(ATTACH_PARENT_PROCESS) 只能看到引导进程 (无控制台,
+    ERROR_INVALID_HANDLE), 必须沿父进程链逐级尝试。接上后用
+    CreateFileW(CONOUT$/CONIN$) + _WindowsConsoleIO 重建 std 流 —— 走
+    WriteConsoleW 路径, 中文/符号编码不受代码页影响。
+    只补 None 的流, 重定向/管道已有的流原样保留 (--json > file / 管道契约)。
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import msvcrt
+        import ctypes.wintypes as wt
+    except Exception:
+        return False
+    try:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.AttachConsole.argtypes = [wt.DWORD]
+        k.AttachConsole.restype = wt.BOOL
+        cur = os.getpid()
+        attached = False
+        for _ in range(8):
+            ppid = _windows_parent_pid(cur)
+            if not ppid or ppid == cur:
+                break
+            if k.AttachConsole(ppid):
+                attached = True
+                break
+            cur = ppid
+        if not attached:
+            return False
+
+        GENERIC_READ = 0x80000000
+        GENERIC_WRITE = 0x40000000
+        FILE_SHARE_READ_WRITE = 0x3
+        OPEN_EXISTING = 3
+        k.CreateFileW.restype = ctypes.c_void_p
+        k.CreateFileW.argtypes = [ctypes.c_wchar_p, wt.DWORD, wt.DWORD,
+                                  ctypes.c_void_p, wt.DWORD, wt.DWORD,
+                                  ctypes.c_void_p]
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        k.CloseHandle.restype = wt.BOOL
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        def _open_fd(name):
+            h = k.CreateFileW(name, GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ_WRITE, None, OPEN_EXISTING,
+                              0, None)
+            if not h or h == INVALID_HANDLE_VALUE:
+                return None
+            try:
+                return msvcrt.open_osfhandle(h, 0)
+            except OSError:
+                k.CloseHandle(h)
+                return None
+
+        def _wrap_out(fd):
+            raw = io._WindowsConsoleIO(fd, "wb", closefd=True)
+            return io.TextIOWrapper(io.BufferedWriter(raw), encoding="utf-8",
+                                    errors="replace", write_through=True)
+
+        def _wrap_in(fd):
+            raw = io._WindowsConsoleIO(fd, "rb", closefd=True)
+            return io.TextIOWrapper(raw, encoding="utf-8", errors="replace",
+                                    line_buffering=True)
+
+        if sys.stdout is None:
+            fd = _open_fd("CONOUT$")
+            if fd is not None:
+                try:
+                    sys.stdout = _wrap_out(fd)
+                except Exception:
+                    try:
+                        os.close(fd)
+                    except Exception:
+                        pass
+        if sys.stderr is None:
+            fd = _open_fd("CONOUT$")
+            if fd is not None:
+                try:
+                    sys.stderr = _wrap_out(fd)
+                except Exception:
+                    try:
+                        os.close(fd)
+                    except Exception:
+                        pass
+        if sys.stdin is None:
+            fd = _open_fd("CONIN$")
+            if fd is not None:
+                try:
+                    sys.stdin = _wrap_in(fd)
+                except Exception:
+                    try:
+                        os.close(fd)
+                    except Exception:
+                        pass
+        return sys.stdout is not None or sys.stderr is not None
+    except Exception:
+        return False
+
+
+def _ensure_console_stdio():
+    """v1.28.0 windowed exe 的 std 流兜底。
+
+    双击/资源管理器启动时无控制台也无重定向, PyInstaller 把 stdout/stderr/
+    stdin 置 None: 先尝试接回祖先控制台 (从 cmd/PowerShell/终端启动时
+    CLI 输出与退出码契约照旧), 接不上就替换成 os.devnull 文本流并置
+    _NO_CONSOLE=True —— 防 print / sys.stdout.isatty() 在 GUI 路径抛异常,
+    也给 _gui_wanted「无控制台 → 默认进 GUI」的明确信号。
+    重定向/管道启动时流本来就是有效对象, 本函数不动。
+    """
+    global _NO_CONSOLE
+    if sys.platform != "win32":
+        return
+    if (sys.stdout is not None and sys.stderr is not None
+            and sys.stdin is not None):
+        return
+    attached = False
+    try:
+        attached = _attach_parent_console()
+    except Exception:
+        attached = False
+    if not attached:
+        _NO_CONSOLE = True
+    # 用 StringIO 而不是 open(os.devnull): Windows 的 NUL 设备 isatty() 为
+    # True (字符设备), 会让各处 `sys.stdout.isatty()` 误判成终端。
+    if sys.stdout is None:
+        sys.stdout = io.StringIO()
+    if sys.stderr is None:
+        sys.stderr = io.StringIO()
+    if sys.stdin is None:
+        sys.stdin = io.StringIO("")
+
+
 def _cli_entry():
     """main() 的外层保护: 未预期异常不再抛裸 traceback。
 
@@ -34605,6 +35190,11 @@ def _cli_entry():
     不改动的: SystemExit (argparse 的退出码 2/4 等) 原样抛出;
     KeyboardInterrupt 单独处理 (Ctrl+C 不是错误, 退出码 130)。
     """
+    # v1.28.0: windowed 构建的 std 流兜底 (终端启动接回控制台 / 双击置 devnull)
+    try:
+        _ensure_console_stdio()
+    except Exception:
+        pass
     # v1.17.0: 装后台线程异常钩子 (主线程以外的崩溃也要能上报)
     try:
         _install_thread_excepthook()

@@ -29,7 +29,9 @@ jobs:
           # pyinstaller>=6.10: PYINSTALLER_RESET_ENVIRONMENT 变量自 6.10 引入,
           # 提权重启靠它让新实例自行解包 (版本过低则该变量被忽略, 修复失效)。
           # 不锁死上限: 上游 6.x 修复频繁, 但下限是硬要求。
-          python -m pip install "pyinstaller>=6.10" scapy
+          # v1.28.0: x64 打包桌面窗口壳 (pywebview → WebView2);
+          # spec 里检测不到 pywebview 会直接失败, 防发出无壳 Release。
+          python -m pip install "pyinstaller>=6.10" scapy "pywebview>=5.0"
 
       - name: 下载 Ookla Speedtest CLI
         shell: pwsh
@@ -82,6 +84,8 @@ jobs:
           python -m pip install --upgrade pip
           # 同 x64: 需要 >=6.10 (PYINSTALLER_RESET_ENVIRONMENT 提权重启修复);
           # pip 会自动挑选仍支持 Python 3.8 的版本。
+          # 不装 pywebview: x86 面向 Win7, WebView2 已停更且 pythonnet 3.x 需
+          # Python>=3.11; x86 版运行时自动回落浏览器窗口模式。
           python -m pip install "pyinstaller>=6.10" scapy
 
       - name: PyInstaller 打包 (x86)

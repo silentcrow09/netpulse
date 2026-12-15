@@ -275,6 +275,42 @@
   于屏幕缓冲区，退出备用屏幕会还原用户原窗口）；Windows Terminal 下该调用失败 →
   只靠「画布宽 ≤ 真实终端宽」保证不折行。
 
+### 桌面应用壳（v1.28.0 · pywebview 原生窗口）
+
+- **窗口链条**：`_run_gui` 拿单实例锁 → `_run_gui_main` 起本地服务 →
+  `_gui_launch_webview`（pywebview 原生窗口）→ 失败/`--browser` 回落
+  `_gui_launch_browser`（旧浏览器三级降级）。任何新窗口逻辑只改这两条路，
+  **不要另起一套 GUI 服务**；`_gui_launch_webview` 只能在主线程调用
+  （pywebview 硬限制），非主线程/导入失败一律返回 `"none"` 让调用方回落，
+  **失败路径不得置 `shutdown_evt`**（否则浏览器回落循环立刻退出）。
+- **客户区对齐**：`_GUI_WINDOW_DEFAULT_SIZE=(1180,680)` 是浏览器 `--app` 口径；
+  WinForms 窗口外框含标题栏 31px，所以默认高度补 `_GUI_WEBVIEW_TITLEBAR_H`
+  → 外框 1180×711 = 客户区 1164×672（主页一屏契约实测值）。改默认尺寸时
+  两个壳都要保持客户区一致。
+- **关窗语义唯一来源**：原生窗口 busy 确认在 `_gui_busy_close_message()`
+  （与页面 beforeunload 同文案口径）；`closing` 事件返回 False 取消关闭，
+  取消时**不写几何、不退服务**；`closed` 事件置 `shutdown_evt`；
+  `_run_gui_main` 收尾统一 `save_resume_point_now()` → `monitor.stop()` →
+  `srv.shutdown()/server_close()`（与 `/api/shutdown` 同口径：诊断在跑时
+  先落盘续跑点再退）。页面在 `?wv=1` 下跳过 beforeunload/unload beacon
+  （`WV` 变量），改这段时别让两条关闭路径同时生效。
+- **几何落盘**：`%LOCALAPPDATA%\NetPulse\gui-window.json`（`_gui_geometry_load/save`）。
+  最大化只写 `maximized=true` 并保留普通态尺寸/位置；非法 JSON/尺寸、
+  虚拟桌面外的 x/y 逐项丢弃，回落默认尺寸居中。`window.width/height/x/y`
+  是 pywebview 逻辑像素，与 `create_window` 入参同单位，别自己除 DPI。
+- **单实例锁**：`_gui_acquire_single_instance()` 在 `_run_gui` 入口拿
+  `Local\NetPulse.GUI.SingleInstance`，`finally` 释放（`_GUI_RESET_FOR_TEST`
+  也会释放）。CLI 分支不走它 —— **别把锁加到 main() 顶部**，否则已开 GUI
+  会挡掉终端 `--json`/模块诊断。
+- **无控制台构建**：`NetPulse.spec` 是 `console=False`。`_cli_entry()` 第一步
+  调 `_ensure_console_stdio()`：沿父进程链 `AttachConsole` 接回祖先控制台
+  （PyInstaller onefile 有两层进程，`ATTACH_PARENT_PROCESS` 拿不到），用
+  `CreateFileW(CONOUT$/CONIN$)` + `_WindowsConsoleIO` 重建流；重定向/管道
+  已有流不动（`--json > file` 契约）。接不上时 std 流兜底 `StringIO`
+  （Windows NUL 设备 `isatty()` 是 True，不能开 `os.devnull`）并置
+  `_NO_CONSOLE=True`（`_gui_wanted` 据此无参数进 GUI）。改启动路径时先想
+  这三个入口：双击（无控制台）、终端（接回控制台）、重定向/管道（流已有效）。
+
 ## 本地 GUI 层（v1.21.0）
 
 入口判定在 `main()` 末尾 `_gui_wanted()`（纯函数）：无参数 + TTY 默认进 GUI，
