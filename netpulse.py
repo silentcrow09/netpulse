@@ -1326,7 +1326,7 @@ def _evidence_wifi(res):
     if not isinstance(res, dict) or res.get("error"):
         return []
     interference = res.get("overall_interference")
-    if interference is None:
+    if interference in (None, "", "未检测"):
         return []
     return [_ev_item("wifi", "spectrum", "overall_interference", interference,
                      confidence=0.9)]
@@ -3614,7 +3614,8 @@ def _reload_scapy():
     return _load_scapy()
 
 
-def ensure_scapy(auto_yes=False, mirror=None):
+def ensure_scapy(auto_yes=False, mirror=None, force_non_tty=False,
+                 message_stream=None):
     """确保 scapy 可用: 缺失时提示用户, 确认后自动安装 (含 Npcap)。
     返回 True 表示可用, False 表示仍不可用。
       - 交互 TTY: 会询问用户是否安装
@@ -3637,10 +3638,16 @@ def ensure_scapy(auto_yes=False, mirror=None):
     if SCAPY_OFFER_STATE == SCAPY_OFFER_STATE_DECLINED and not auto_yes:
         return False
 
-    is_tty = sys.stdout.isatty()
+    # v1.27.3: --json 调用方传 force_non_tty=True + message_stream=stderr ——
+    # 缺 scapy 时的提示不得写进 stdout (那会破坏 --json 的纯 JSON 契约),
+    # 也不得在 stderr 是终端时误触发交互安装询问。
+    out_stream = message_stream if message_stream is not None else sys.stdout
+    is_tty = (not force_non_tty) and sys.stdout.isatty()
     if not is_tty and not auto_yes:
-        print(_c("  ⚠ scapy 未安装，DHCP 完整检测降级为仅检测当前 DHCP 服务器。", C_YELLOW))
-        print(_c("    交互运行并选择安装，或加 --install 参数可启用完整检测。", C_GRAY))
+        print(_c("  ⚠ scapy 未安装，DHCP 完整检测降级为仅检测当前 DHCP 服务器。", C_YELLOW),
+              file=out_stream)
+        print(_c("    交互运行并选择安装，或加 --install 参数可启用完整检测。", C_GRAY),
+              file=out_stream)
         SCAPY_OFFER_STATE = SCAPY_OFFER_STATE_DECLINED
         return False
 
@@ -3718,7 +3725,7 @@ def ensure_scapy(auto_yes=False, mirror=None):
 # ============================================================
 
 APP_NAME = "NetPulse"
-APP_VERSION = "1.27.2"
+APP_VERSION = "1.27.3"
 # JSON 结果 Schema 版本 (对应 schema/netpulse-result-v{主.次}.json 文件)。
 # 唯一来源 — build_report / --json-schema / debug-bundle 三处统一消费。
 SCHEMA_VERSION = "1.2.0"
@@ -3948,6 +3955,12 @@ EXTERNAL_TARGETS = [
     ("223.5.5.5", "AliDNS", 53),
     ("www.taobao.com", "Taobao", 443),
 ]
+
+# Bufferbloat / 负载延迟采样目标: 必须是**外网**目标 (公共 DNS, anycast 稳定)。
+# 旧实现 ping 网关: 网关在 LAN 侧本地应答, 请求不经过 WAN 瓶颈队列, 空闲/负载
+# 几乎恒为 0ms → 永远判 A「无 Bufferbloat」(2026-12-15 实机: 0ms→0ms 判 A),
+# 且看不到运营商/路由器 WAN 侧的排队。与 mtu / 盯障默认外网目标同址。
+BUFFERBLOAT_TARGET = "223.5.5.5"
 
 # 常用 DNS 服务器 (国内网络环境)
 DNS_SERVERS = [
@@ -5694,6 +5707,26 @@ class DHCPDetector:
         offer_sources = []        # scapy 实际响应 Offer 的服务器
         dhcp_conflict = False     # 当前生效者 ≠ Offer 源 (存在抢答)
 
+        # v1.27.3: 静态 IP 机器没有 DHCP 服务器可测 —— 旧版仍发 Discover、
+        # 收不到 Offer 就报 warning「结果不完整」(2026-12-15 实机 DHCP Enabled=No)。
+        if _dhcp_status_on_egress() == "disabled":
+            self.results = {
+                "servers": [],
+                "interference": False,
+                "current_dhcp_server": None,
+                "offer_sources": [],
+                "dhcp_conflict": False,
+                "method": "static",
+                "dhcp_enabled": False,
+                "errors": [],
+                "issues": [],
+                "timestamp": datetime.now().isoformat(),
+                "summary": "本机当前出口未启用 DHCP (静态 IP 配置), 无需检测 DHCP 服务器",
+            }
+            if callback:
+                callback(self.results["summary"])
+            return self.results
+
         if SCAPY_AVAILABLE:
             servers, err = self.detect_scapy(timeout=10)
             if err:
@@ -6709,18 +6742,33 @@ class WiFiAnalyzer:  # @deprecated v1.2.0 (B11): 已迁移到 probe_wifi_v2 (SEC
                 return "存在干扰"
             return "正常"
 
+        # v1.27.3: 扫描结果为 0 个 BSSID 时不能判「干扰等级: 正常」——
+        # 无线网卡关闭/未连接、netsh 报错都会走到这里, 此时根本没有采样数据
+        # (2026-12-15 实机: WLAN powered down, 0 个 BSSID 却报「正常」)。
+        scanned_any = bool(all_bssids)
         cur_score = 0
         for ca in channel_analysis:
             if ca["channel"] == current_channel:
                 cur_score = ca["interference_score"]
                 break
-        overall_interference = _interference_label(cur_score)
+        overall_interference = (_interference_label(cur_score) if scanned_any
+                                else "未检测")
         env_score = max((ca["interference_score"] for ca in channel_analysis), default=0)
-        env_interference = _interference_label(env_score)
+        env_interference = (_interference_label(env_score) if scanned_any
+                            else "未检测")
 
         # issues 与 _issues_wifi 同一数据源: determine_status 只看 result["issues"],
         # 否则"干扰高/严重"时卡片有警告行、徽章却仍是"完成"。
         issues = []
+        if not scanned_any:
+            issues.append({
+                "type": "wifi_not_scanned",
+                "severity": "info",
+                "message": "未扫描到周边无线网络, 无法评估 WiFi 干扰",
+                "detail": ("无线网卡未开启/未连接, 或 netsh 扫描无结果; "
+                           "这不代表周边没有无线干扰 (未测到 ≠ 正常)"),
+                "action": "开启无线网卡并连接 WiFi 后重测",
+            })
         if "严重" in overall_interference or "较高" in overall_interference:
             issues.append({
                 "type": "wifi_interference",
@@ -6751,21 +6799,25 @@ class WiFiAnalyzer:  # @deprecated v1.2.0 (B11): 已迁移到 probe_wifi_v2 (SEC
         # 同频段 —— 原来无条件输出「建议 2.4G 信道 X / 建议 5G 信道 Y」,
         # 结论句里的两个数来自不同频段、不同用途, 装维照着换信道的方向都
         # 判不出来。
-        summary = f"发现 {len(all_bssids)} 个 BSSID, 干扰等级: {overall_interference}"
-        if current_channel:
-            summary += f" (当前信道 {current_channel})"
-        cur_ca = None
-        for ca in channel_analysis:
-            if ca["channel"] == current_channel:
-                cur_ca = ca
-                break
-        if cur_band == "2.4GHz" and best_2g and best_2g["channel"] != current_channel \
-                and (cur_ca is None or best_2g["interference_score"] < cur_ca["interference_score"]):
-            summary += f", 建议 2.4G 信道 {best_2g['channel']}"
-        elif cur_band == "5GHz" and best_5g and best_5g["channel"] != current_channel \
-                and (cur_ca is None or best_5g["interference_score"] < cur_ca["interference_score"]):
-            summary += f", 建议 5G 信道 {best_5g['channel']}"
-        summary += channel_advice
+        if not scanned_any:
+            summary = ("未扫描到无线网络 (0 个 BSSID) — 无线网卡未开启/未连接或扫描失败, "
+                       "无法评估干扰")
+        else:
+            summary = f"发现 {len(all_bssids)} 个 BSSID, 干扰等级: {overall_interference}"
+            if current_channel:
+                summary += f" (当前信道 {current_channel})"
+            cur_ca = None
+            for ca in channel_analysis:
+                if ca["channel"] == current_channel:
+                    cur_ca = ca
+                    break
+            if cur_band == "2.4GHz" and best_2g and best_2g["channel"] != current_channel \
+                    and (cur_ca is None or best_2g["interference_score"] < cur_ca["interference_score"]):
+                summary += f", 建议 2.4G 信道 {best_2g['channel']}"
+            elif cur_band == "5GHz" and best_5g and best_5g["channel"] != current_channel \
+                    and (cur_ca is None or best_5g["interference_score"] < cur_ca["interference_score"]):
+                summary += f", 建议 5G 信道 {best_5g['channel']}"
+            summary += channel_advice
 
         self.results = {
             "networks": all_bssids,
@@ -7138,8 +7190,9 @@ class SpeedTester:
             callback("开始宽带测速 (带宽体检)...")
         t_start = time.time()
 
-        # 延迟采样目标: 网关优先 (bufferbloat 的测量对象), 无网关用公共 DNS
-        lat_target = get_default_gateway() or "223.5.5.5"
+        # 延迟采样目标: 必须是外网目标 (ping 网关只走 LAN, 看不到 WAN 排队,
+        # 空闲/负载恒为 0ms → 永远判「无 Bufferbloat」)。
+        lat_target = BUFFERBLOAT_TARGET
         monitor = LatencyMonitor(lat_target)
         monitor_ok = monitor.start()
 
@@ -7820,7 +7873,10 @@ def _loopback_route_info():
     只比 RouteMetric、不看网卡状态: 本机 WLAN 已断开但残留默认路由 metric=0,
     压过有线的 256 → 选到断开无线网卡, 二层注入 0 帧 (2026-12-15 实机)。
     返回 {"gateway", "if_index", "alias", "desc", "mac", "local_ip",
-    "media_type", "pppoe"}; 失败返回 None。
+    "media_type", "pppoe", "mtu", "dhcp"}; 失败返回 None。
+    v1.27.3: 同时带回出口接口 MTU 与 DHCP 状态 (`Get-NetIPInterface.Dhcp`),
+    供 `_default_route_if_mtu()` / `link speed` / 盯障 / DHCP 静态 IP 判定复用,
+    不再各自 `Get-NetRoute | Sort RouteMetric`。
     """
     local_ip = _get_local_ip_independent() or get_local_ip()
     local_safe = _safe_ip_literal(local_ip)
@@ -7837,9 +7893,14 @@ def _loopback_route_info():
         "if (-not $a -or $a.Status -ne 'Up') { exit 1 }; "
         "$pp = ($a.InterfaceDescription -match 'PPPoE|Broadband|宽带') -or "
         "($a.Name -match 'PPPoE|Broadband|宽带'); "
+        "$ni = Get-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv4 "
+        "-ErrorAction SilentlyContinue; "
+        "$mtu = if ($ni) { [int]$ni.NlMtu } else { 0 }; "
+        "$dhcp = if ($ni) { [string]$ni.Dhcp } else { '' }; "
         "[PSCustomObject]@{ gateway=$gw; if_index=$a.ifIndex; "
         "alias=$a.Name; desc=$a.InterfaceDescription; mac=$a.MacAddress; "
-        "local_ip=$ip; media_type=$a.MediaType; pppoe=[bool]$pp } | "
+        "local_ip=$ip; media_type=$a.MediaType; pppoe=[bool]$pp; "
+        "mtu=$mtu; dhcp=$dhcp } | "
         "ConvertTo-Json -Compress" % (local_safe, gw_safe))
     if not out or not out.strip():
         return None
@@ -7858,6 +7919,10 @@ def _loopback_route_info():
         return None
     if not _safe_ip_literal(gw) or not _safe_ip_literal(local_ip):
         return None
+    try:
+        mtu = int(data.get("mtu") or 0)
+    except (TypeError, ValueError):
+        mtu = 0
     return {
         "gateway": gw,
         "if_index": data.get("if_index"),
@@ -7867,6 +7932,8 @@ def _loopback_route_info():
         "local_ip": local_ip,
         "media_type": str(data.get("media_type") or ""),
         "pppoe": bool(data.get("pppoe")),
+        "mtu": mtu,
+        "dhcp": str(data.get("dhcp") or "").strip(),
     }
 
 
@@ -10735,18 +10802,22 @@ class BufferbloatTester:
     def detect(self, callback=None):
         if callback:
             callback("正在检测 Bufferbloat (负载下延迟)...")
-        gateway = get_default_gateway()
-
-        if not gateway:
-            self.results = {"error": "无法获取网关地址"}
-            return self.results
+        # 测量目标必须是外网 (BUFFERBLOAT_TARGET)。ping 网关只走 LAN, 看不到
+        # WAN 瓶颈队列 —— 旧实现恒 0ms → 永远判 A「无 Bufferbloat」(2026-12-15)。
+        target = BUFFERBLOAT_TARGET
 
         # 1. 空闲延迟基线
         if callback:
             callback("测量空闲延迟基线...")
-        idle_ping = ping_host(gateway, count=10, timeout=15)
-        idle_rtt = idle_ping["avg_ms"]
-        idle_jitter = idle_ping["jitter_ms"]
+        idle_ping = ping_host(target, count=10, timeout=15)
+        idle_rtt = idle_ping.get("avg_ms") or 0
+        idle_jitter = idle_ping.get("jitter_ms") or 0
+        try:
+            idle_loss = float(idle_ping.get("loss_pct", 0) or 0)
+        except (TypeError, ValueError):
+            idle_loss = 0.0
+        idle_ok = (bool(idle_ping.get("received", 0) or 0)
+                   or idle_loss < 100)
 
         # 2. 负载下延迟 (同时发起大量下载)
         if callback:
@@ -10802,12 +10873,12 @@ class BufferbloatTester:
         # 累计不足 4MB = 负载基本没建立 (测速源不可用), 结果不可信
         load_warning = load_bytes < 4 * 1024 * 1024
 
-        # 在负载下 ping
+        # 在负载下 ping (同一外网目标)
         if callback:
             callback("采样负载下延迟...")
-        loaded_ping = ping_host(gateway, count=15, timeout=20)
-        loaded_rtt = loaded_ping["avg_ms"]
-        loaded_jitter = loaded_ping["jitter_ms"]
+        loaded_ping = ping_host(target, count=15, timeout=20)
+        loaded_rtt = loaded_ping.get("avg_ms") or 0
+        loaded_jitter = loaded_ping.get("jitter_ms") or 0
 
         # 停止负载并 join, 避免 daemon 线程残留到下一模块
         stop_event.set()
@@ -10831,7 +10902,9 @@ class BufferbloatTester:
         th_bb = THRESHOLDS["bufferbloat"]["bloat_ms"]
         bb_warn = th_bb["warn"]
         bb_err = th_bb["err"]
-        if load_warning:
+        if not idle_ok:
+            grade = "无法判定 (空闲基线未测到)"
+        elif load_warning:
             grade = "无法判定 (负载未建立, 测速源不可用)"
         elif loaded_loss >= BUFFERBLOAT_LOADED_LOSS_PCT:
             grade = "无法判定 (负载下链路不可用)"
@@ -10851,7 +10924,15 @@ class BufferbloatTester:
         # 「严重 Bufferbloat」只扣 2 分、徽章橙「警告」, 而报告层出「异常」、
         # 根因 CRITICAL, 三层严重度互相打架。
         issues = []
-        if load_warning:
+        if not idle_ok:
+            issues.append({
+                "type": "idle_baseline_failed",
+                "severity": "warning",
+                "message": f"空闲延迟基线未测到 (目标 {target} 不可达), 无法评估 Bufferbloat",
+                "detail": ("Bufferbloat 测的是外网目标在负载前后的延迟增量; "
+                           "空闲基线没测到时不能当作「无缓冲膨胀」"),
+            })
+        elif load_warning:
             issues.append({
                 "type": "load_not_established",
                 "severity": "warning",
@@ -10889,7 +10970,10 @@ class BufferbloatTester:
         else:
             bloat_desc = "基本无变化"
 
-        if load_warning:
+        if not idle_ok:
+            summary = (f"Bufferbloat: 空闲基线未测到 (目标 {target} 不可达), "
+                       f"无法评估 (非「无 Bufferbloat」)")
+        elif load_warning:
             summary = (f"Bufferbloat: 测速源不可用，负载未建立 "
                        f"(累计仅 {load_bytes // 1024}KB)，结果不可信")
         elif loaded_loss >= BUFFERBLOAT_LOADED_LOSS_PCT:
@@ -10900,7 +10984,9 @@ class BufferbloatTester:
                        f"({bloat_desc}, {grade})")
 
         self.results = {
-            "gateway": gateway,
+            "target": target,
+            "idle_ok": idle_ok,
+            "idle_loss_pct": round(idle_loss, 1),
             "idle_rtt_ms": idle_rtt,
             "idle_jitter_ms": idle_jitter,
             "loaded_rtt_ms": loaded_rtt,
@@ -13300,29 +13386,43 @@ def _nic_err_snapshot():
 
 
 def _default_route_if_mtu():
-    """取默认路由出口接口的 MTU (v1.7.0 PR-F0)。
+    """取默认路由出口接口的 MTU 与别名。
 
     盯障的 MTU 不匹配判据要拿「本机出口接口 MTU」与「路径 MTU」对比 —
-    取默认路由接口 (Get-NetRoute 0.0.0.0/0 最优 metric) 而非全部已连接
-    接口的极值, 避免 VPN/环回口污染。失败返回 (None, "")。
+    取默认路由出口而不是全部已连接接口的极值, 避免 VPN/环回口污染。
+    v1.27.3: 改为复用 `_loopback_route_info()` 的单一来源 (主用 IP + 默认网关
+    + 适配器 Status=Up)。旧实现自己 `Get-NetRoute | Sort RouteMetric` 与本机
+    已断开的 WLAN 残留默认路由 (metric=0) 撞上, 返回 (1500, 'WLAN') ——
+    linkspeed 出口、MTU 出口、盯障 MTU 全跟着错 (2026-12-15 实机)。
+    失败返回 (None, "")。
     """
-    code, out, _ = run_ps(
-        "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' | "
-        "Sort-Object RouteMetric | Select-Object -First 1; "
-        "if ($r) { Get-NetIPInterface -AddressFamily IPv4 "
-        "-InterfaceIndex $r.InterfaceIndex | "
-        "Select-Object InterfaceAlias, NlMtu | ConvertTo-Json }")
-    if out and out.strip():
-        try:
-            data = json.loads(out)
-            if not isinstance(data, list):
-                data = [data]
-            if data:
-                mtu = int(data[0].get("NlMtu", 0) or 0)
-                return (mtu or None), data[0].get("InterfaceAlias", "") or ""
-        except Exception:
-            pass
-    return None, ""
+    route = _loopback_route_info()
+    if not route:
+        return None, ""
+    try:
+        mtu = int(route.get("mtu") or 0)
+    except (TypeError, ValueError):
+        mtu = 0
+    return (mtu or None), str(route.get("alias") or "")
+
+
+def _dhcp_status_on_egress():
+    """当前默认路由出口的 DHCP 状态: 'enabled' / 'disabled' / 'unknown'。
+
+    来源 `_loopback_route_info()` 的 `Get-NetIPInterface.Dhcp`。取不到一律
+    'unknown' —— 不把「没查到」当成静态 IP。静态 IP 机器上 DHCP 检测
+    「未收到任何 Offer」不是故障 (2026-12-15 实机: DHCP Enabled=No 却报警告)。
+    """
+    try:
+        route = _loopback_route_info()
+    except Exception:
+        return "unknown"
+    val = str((route or {}).get("dhcp") or "").strip().lower()
+    if val == "enabled":
+        return "enabled"
+    if val == "disabled":
+        return "disabled"
+    return "unknown"
 
 
 class TCPStatsTester:
@@ -13761,6 +13861,20 @@ class ProxyDetector:
         if callback:
             callback("检查 VPN/虚拟网卡...")
         vpns = self._read_vpn_adapters()
+        # v1.27.3: 只有默认路由确实走虚拟/VPN 网卡时, 才警告「测得的是隧道链路」。
+        # 旧实现只要存在 Up 的虚拟网卡就告警 (本机 VirtualBox Host-Only 无默认路由),
+        # 与「未配置系统代理/默认路由走有线」自相矛盾 (2026-12-15 实机)。
+        egress_interface = ""
+        vpn_affects_egress = False
+        if vpns:
+            try:
+                _route = _loopback_route_info()
+                egress_interface = str((_route or {}).get("alias") or "")
+            except Exception:
+                egress_interface = ""
+            vpn_affects_egress = bool(egress_interface and any(
+                str(v.get("name") or "").lower() == egress_interface.lower()
+                for v in vpns))
 
         wininet_on = bool(wininet.get("proxy_enable")) and wininet.get("proxy_endpoint")
         env_ep = None
@@ -13839,10 +13953,23 @@ class ProxyDetector:
         else:
             assessment = "无代理直连环境"
         if vpns:
-            issues.append({"type": "vpn_adapter", "severity": "warning",
-                           "message": f"检测到 {len(vpns)} 块 VPN/虚拟网卡 "
-                                      f"({', '.join(v['name'] for v in vpns)})",
-                           "detail": "流量可能经 VPN 隧道, 各模块测得的是隧道链路而非物理宽带"})
+            _vpn_names = ", ".join(v["name"] for v in vpns)
+            if vpn_affects_egress:
+                issues.append({"type": "vpn_adapter", "severity": "warning",
+                               "message": (f"默认路由走虚拟/VPN 网卡 {egress_interface} "
+                                           f"(虚拟网卡: {_vpn_names})"),
+                               "detail": "流量经隧道, 各模块测得的是隧道链路而非物理宽带"})
+            elif egress_interface:
+                issues.append({"type": "vpn_adapter", "severity": "info",
+                               "message": (f"检测到 {len(vpns)} 块虚拟/VPN 网卡 ({_vpn_names}), "
+                                           f"当前默认路由走 {egress_interface}, 未占用出口"),
+                               "detail": ("虚拟网卡未接管默认路由, 各模块反映的仍是物理出口链路; "
+                                          "如非预期可退出对应客户端")})
+            else:
+                issues.append({"type": "vpn_adapter", "severity": "info",
+                               "message": f"检测到 {len(vpns)} 块虚拟/VPN 网卡 ({_vpn_names})",
+                               "detail": ("未能确认默认路由是否走虚拟网卡; 若测速/外网结果异常, "
+                                          "先确认实际路由出口")})
         if pac_url:
             reach = "可达" if pac_reachable else "不可达"
             issues.append({"type": "pac", "severity": "info",
@@ -13903,6 +14030,8 @@ class ProxyDetector:
             "winhttp": winhttp,
             "env_proxies": env,
             "vpn_adapters": vpns,
+            "egress_interface": egress_interface,
+            "vpn_affects_egress": vpn_affects_egress,
             "hosts_check": hosts_check,
             "probe": probe,
             "pac_reachable": pac_reachable,
@@ -18686,6 +18815,30 @@ def _restore_stdout_on_exit(fn):
     return wrapper
 
 
+def _precheck_dhcp_scapy(keys, as_json=False, install=False, pip_mirror=None):
+    """DHCP 依赖预检 (v1.27.3): 缺 scapy 时的提示/安装输出不得污染 --json stdout。
+
+    先 `_ensure_scapy()` 等后台预加载收尾 (避免「仍在加载」被当成「未安装」),
+    确实缺失时才走 ensure_scapy; as_json 下把 stdout 临时改道 stderr 并禁止
+    交互询问 —— 否则 stdout 开头会出现两行提示, json.loads 直接失败。
+    """
+    if "dhcp" not in keys or FORCE_NO_SCAPY:
+        return
+    _ensure_scapy()
+    if SCAPY_AVAILABLE:
+        return
+    if as_json:
+        saved_out = sys.stdout
+        sys.stdout = sys.stderr
+        try:
+            ensure_scapy(auto_yes=install, mirror=pip_mirror,
+                         force_non_tty=True, message_stream=sys.stderr)
+        finally:
+            sys.stdout = saved_out
+    else:
+        ensure_scapy(auto_yes=install, mirror=pip_mirror)
+
+
 @_restore_stdout_on_exit
 def run_diagnostics(keys, verbose=False, as_json=False, no_color=False,
                    banner=True, install=False, parallel=False, max_workers=4,
@@ -18730,8 +18883,11 @@ def run_diagnostics(keys, verbose=False, as_json=False, no_color=False,
     _run_t0 = time.time()
 
     # 依赖预检: DHCP 完整检测需要 scapy (+Npcap)
-    if "dhcp" in keys and not SCAPY_AVAILABLE and not FORCE_NO_SCAPY:
-        ensure_scapy(auto_yes=install, mirror=pip_mirror)
+    # v1.27.3: 抽到 _precheck_dhcp_scapy —— 先等后台预加载收尾再判缺失;
+    # --json 下提示/安装输出改道 stderr, 否则 stdout 开头混入「scapy 未安装」
+    # 会破坏 --json 纯 JSON 契约 (2026-12-15 实测 json.loads 失败)。
+    _precheck_dhcp_scapy(keys, as_json=as_json, install=install,
+                         pip_mirror=pip_mirror)
 
     # v1.15.0 (审查 P1-12): --json 的 stdout 必须是**纯 JSON**
     # (README 承诺「以 JSON 输出完整结果 (便于脚本解析)」)。
@@ -19842,8 +19998,10 @@ def _wifi_recommended_channel(res):
 
 
 def _verdict_wifi(res):
-    n = res.get("network_count", 0)
     inter = res.get("overall_interference", "正常")
+    if inter == "未检测":
+        return "未检测到无线网络 (无线网卡未开启/未连接), 无法评估 WiFi 干扰"
+    n = res.get("network_count", 0)
     cur = res.get("current_channel")
     best_ch = _wifi_recommended_channel(res)
     s = f"发现 {n} 个 WiFi 网络, 干扰等级: {inter}"
@@ -20291,7 +20449,8 @@ def _metrics_bufferbloat(res):
     # bloat 变负, 指标卡会显示「延迟增加 -10 ms」配绿色评级「A」, 与
     # 「负载下链路不通」的事实相反。
     loaded_loss = res.get("loaded_loss_pct", 0) or 0
-    unusable = bool(load_warning) or loaded_loss >= BUFFERBLOAT_LOADED_LOSS_PCT
+    unusable = (bool(load_warning) or loaded_loss >= BUFFERBLOAT_LOADED_LOSS_PCT
+                or res.get("idle_ok") is False)
     th_bb = THRESHOLDS["bufferbloat"]["bloat_ms"]
     bb_warn, bb_err = th_bb["warn"], th_bb["err"]
 
@@ -20309,7 +20468,9 @@ def _metrics_bufferbloat(res):
                     "err" if unusable else
                     "err" if "F" in grade or "D" in grade else
                     "warn" if "C" in grade else "ok"))
-    if loaded_loss >= BUFFERBLOAT_LOADED_LOSS_PCT:
+    if res.get("idle_ok") is False:
+        out.append(("备注", "空闲基线未测到，无法评估 Bufferbloat", "err"))
+    elif loaded_loss >= BUFFERBLOAT_LOADED_LOSS_PCT:
         out.append(("备注", f"负载下丢包 {loaded_loss:.0f}%，延迟未测到", "err"))
     elif load_warning:
         out.append(("备注", "负载未建立，结果不可信", "err"))
@@ -20327,8 +20488,10 @@ def _issues_bufferbloat(res):
     if "error" in res:
         return []
     actions = {
+        "idle_baseline_failed": ("先确认到外网目标 (如 223.5.5.5) 的连通性后重测; "
+                                 "目标被 ICMP 过滤时换一个可达外网目标"),
         "load_not_established": ("检查外网连通性后重试；或手动打满带宽（如用 speedtest）"
-                                 "后观察网关延迟"),
+                                 "后观察外网延迟 (不是网关延迟)"),
         "loaded_unreachable": ("查链路在满载下是否丢包: 换网线/端口、查中间设备过载与"
                                "限速策略; 确认不是测速源自身的问题"),
         "bufferbloat_severe": ("① 路由器开启 QoS / SQM (智能队列管理) "
@@ -20766,6 +20929,8 @@ def _verdict_dhcp(res):
     method = res.get("method", "")
     if res.get("dhcp_conflict"):
         return f"发现 {n} 个 DHCP 服务器 - 检测到 DHCP 抢答"
+    if method == "static":
+        return "本机当前出口未启用 DHCP (静态 IP 配置), 无需检测 DHCP 服务器"
     if method == "ipconfig":
         # v1.26.6 (审查建议 9): 不写「正常」—— scapy 未安装时本轮根本没做
         # 完整检测, 说「正常」是把「没测」说成「测过且合格」。
@@ -21469,11 +21634,20 @@ def _metrics_proxy(res):
         hosts_val, hosts_lvl = f"{len(hosts['software_maps'])} 条指向本机{_sup_txt}", "ok"
     else:
         hosts_val, hosts_lvl = ("干净" + _sup_txt) if _sup else "干净", "ok"
+    vpn_txt, vpn_lvl = "无", "ok"
+    if vpns:
+        if res.get("vpn_affects_egress"):
+            vpn_txt, vpn_lvl = (f"{len(vpns)} 块 (占用默认路由: "
+                                f"{res.get('egress_interface') or '?'})"), "warn"
+        elif res.get("egress_interface"):
+            vpn_txt = f"{len(vpns)} 块 (出口 {res.get('egress_interface')}, 未走虚拟网卡)"
+        else:
+            vpn_txt = f"{len(vpns)} 块 (出口未确认)"
     out = [
         ("系统代理", sys_val, sys_lvl),
         ("代理可用性", avail[0], avail[1]),
         ("直连对照", direct, "ok" if direct == "通" else "warn" if direct == "不通" else "ok"),
-        ("VPN/虚拟网卡", f"{len(vpns)} 块" if vpns else "无", "warn" if vpns else "ok"),
+        ("VPN/虚拟网卡", vpn_txt, vpn_lvl),
         ("hosts 文件", hosts_val, hosts_lvl),
     ]
     return out

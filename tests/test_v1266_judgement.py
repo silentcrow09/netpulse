@@ -127,7 +127,8 @@ class TestDhcp(unittest.TestCase):
                 return fallback
 
         with mock.patch.object(np, "get_default_gateway", return_value=GW), \
-             mock.patch.object(np, "SCAPY_AVAILABLE", scapy_available):
+             mock.patch.object(np, "SCAPY_AVAILABLE", scapy_available), \
+             mock.patch.object(np, "_dhcp_status_on_egress", return_value="unknown"):
             return D().detect()
 
     def test_m3_conflict_enters_issues(self):
@@ -1390,6 +1391,8 @@ class TestReviewFixes(unittest.TestCase):
         """返修: 完整检测没收到 Offer 时不得是绿色「完成」。"""
         det = np.DHCPDetector()
         with mock.patch.object(np, "SCAPY_AVAILABLE", True), \
+             mock.patch.object(np, "_dhcp_status_on_egress",
+                               return_value="unknown"), \
              mock.patch.object(det, "detect_scapy", return_value=([], None)), \
              mock.patch.object(det, "detect_fallback", return_value=[]):
             res = det.detect()
@@ -1401,6 +1404,8 @@ class TestReviewFixes(unittest.TestCase):
         """返修: scapy 未安装时结论句不得写「正常」。"""
         det = np.DHCPDetector()
         with mock.patch.object(np, "SCAPY_AVAILABLE", False), \
+             mock.patch.object(np, "_dhcp_status_on_egress",
+                               return_value="unknown"), \
              mock.patch.object(det, "detect_fallback", return_value=[]):
             res = det.detect()
         self.assertNotIn("正常", res.get("summary", ""))
@@ -1410,6 +1415,8 @@ class TestReviewFixes(unittest.TestCase):
         """复验建议 9: 同一事实只报一次 (原先 errors + issues 各一条)。"""
         det = np.DHCPDetector()
         with mock.patch.object(np, "SCAPY_AVAILABLE", True), \
+             mock.patch.object(np, "_dhcp_status_on_egress",
+                               return_value="unknown"), \
              mock.patch.object(det, "detect_scapy", return_value=([], None)), \
              mock.patch.object(det, "detect_fallback", return_value=[]):
             res = det.detect()
@@ -1423,6 +1430,8 @@ class TestReviewFixes(unittest.TestCase):
         """复验 R-1: ipconfig 降级与 scapy+fallback 同口径 —— 徽章升「警告」。"""
         det = np.DHCPDetector()
         with mock.patch.object(np, "SCAPY_AVAILABLE", False), \
+             mock.patch.object(np, "_dhcp_status_on_egress",
+                               return_value="unknown"), \
              mock.patch.object(det, "detect_fallback", return_value=[]):
             res = det.detect()
         self.assertEqual(res.get("method"), "ipconfig")

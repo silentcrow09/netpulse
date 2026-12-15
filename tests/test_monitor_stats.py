@@ -194,28 +194,35 @@ class TestTcpStatsSnapshot(unittest.TestCase):
 
 
 class TestDefaultRouteIfMtu(unittest.TestCase):
-    """_default_route_if_mtu: 默认路由出口接口 MTU."""
+    """_default_route_if_mtu: 默认路由出口接口 MTU (v1.27.3 复用 _loopback_route_info)."""
 
     def test_single_object_json(self):
-        out = json.dumps({"InterfaceAlias": "以太网", "NlMtu": 1500})
-        with mock.patch("netpulse.run_ps", return_value=(0, out, "")):
+        route = {"alias": "以太网", "mtu": 1500}
+        with mock.patch("netpulse._loopback_route_info", return_value=route):
             self.assertEqual(N._default_route_if_mtu(), (1500, "以太网"))
 
-    def test_list_json_takes_first(self):
-        out = json.dumps([{"InterfaceAlias": "WLAN", "NlMtu": 1400}])
-        with mock.patch("netpulse.run_ps", return_value=(0, out, "")):
+    def test_alias_preserved(self):
+        route = {"alias": "WLAN", "mtu": 1400}
+        with mock.patch("netpulse._loopback_route_info", return_value=route):
             self.assertEqual(N._default_route_if_mtu(), (1400, "WLAN"))
 
     def test_empty_output_returns_none(self):
-        with mock.patch("netpulse.run_ps", return_value=(0, "", "")):
+        with mock.patch("netpulse._loopback_route_info", return_value=None):
             self.assertEqual(N._default_route_if_mtu(), (None, ""))
 
     def test_zero_mtu_treated_as_missing(self):
-        out = json.dumps({"InterfaceAlias": "VPN", "NlMtu": 0})
-        with mock.patch("netpulse.run_ps", return_value=(0, out, "")):
+        route = {"alias": "VPN", "mtu": 0}
+        with mock.patch("netpulse._loopback_route_info", return_value=route):
             mtu, name = N._default_route_if_mtu()
             self.assertIsNone(mtu)
             self.assertEqual(name, "VPN")
+
+    def test_does_not_call_get_netroute_directly(self):
+        """v1.27.3: 不得再自己 Get-NetRoute|Sort RouteMetric (会选到断开 WLAN)."""
+        import inspect
+        src = inspect.getsource(N._default_route_if_mtu)
+        self.assertNotIn("run_ps", src)
+        self.assertIn("_loopback_route_info", src)
 
 
 class TestMonitorEventsMtu(unittest.TestCase):

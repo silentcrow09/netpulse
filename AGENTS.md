@@ -202,6 +202,29 @@
   的元数口径已放行 5 元组，第 5 位必须是字符串。CLI 只取前 4 位，第 5 位是
   属性安全串（终端不显示）。
 
+## 其余模块判读约定（v1.27.3 实机审查收口）
+
+- **负载延迟测外网，不测网关**：Bufferbloat 与测速内联延迟采样统一用
+  `BUFFERBLOAT_TARGET`（`223.5.5.5`）—— ping 网关只走 LAN、不经过 WAN 排队，
+  本机会恒 0ms → 永远判「A 无 Bufferbloat」（2026-12-15 实机 0ms→0ms 判 A）。
+  空闲基线未测到（全丢包/无应答）判「无法判定」，出 `idle_baseline_failed` warning，
+  不得当「无缓冲膨胀」。
+- **默认路由出口唯一来源**：`_loopback_route_info()` 已含 `mtu`/`dhcp` 字段，
+  `_default_route_if_mtu()`（linkspeed 出口 / MTU 出口 / 盯障）、
+  `_dhcp_status_on_egress()`、Proxy 的出口判断都复用它。**禁止**任何模块再写
+  `Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric`——
+  本机断开 WLAN 的残留默认路由 metric=0 会压过有线，返回 (1500, 'WLAN')。
+- **静态 IP 不是 DHCP 故障**：`Get-NetIPInterface.Dhcp == 'Disabled'` 时 DHCP 模块
+  `method="static"`、无 issue、结论「静态 IP 配置，无需检测」，不得报
+  「未收到任何 Offer, 结果不完整」。
+- **WiFi 0 个 BSSID ≠ 正常**：无线关闭/未连接/扫描失败时 `overall_interference`
+  写「未检测」+ `wifi_not_scanned` info，summary/verdict 明说无法评估，不写「正常」。
+- **虚拟网卡警告看默认路由**：只有默认路由出口确实是虚拟/VPN 网卡时才 warning
+  「隧道链路」；默认路由走物理网卡时降为 info（「未占用出口」），`_metrics_proxy`
+  同步显示出口。
+- **`--json` 预检输出走 stderr**：`_precheck_dhcp_scapy()` 在 `as_json` 时禁止
+  交互且把提示/安装输出改道 stderr；缺 scapy 时 stdout 也必须可直接 `json.loads`。
+
 ## 两种计数口径并存（易踩坑）
 
 | 口径 | 来源 | 数量 | 用途 |

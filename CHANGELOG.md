@@ -7,6 +7,45 @@
 
 ## [Unreleased]
 
+## [1.27.3] - 2026-12-15
+
+### 修复（其余模块实机审查收口）
+
+- **Bufferbloat / 测速负载延迟测的是网关（永远 0ms 判 A）**: 两处都
+  `ping_host(get_default_gateway())` / `LatencyMonitor(网关)` —— 网关在 LAN 侧
+  本地应答，不经过 WAN 瓶颈队列，实机空闲 0ms → 负载 0ms（load 16.8MB）判
+  「A (优秀, 无 Bufferbloat)」，看不到任何 WAN 缓冲膨胀。现统一改用外网目标
+  `BUFFERBLOAT_TARGET = "223.5.5.5"`（与 MTU/盯障默认外网目标同址）；
+  Bufferbloat 新增空闲基线校验（全丢包/无应答 → 「无法判定 (空闲基线未测到)」+
+  `idle_baseline_failed` warning + 备注红），不再把「没测到」当「无缓冲膨胀」。
+- **默认路由出口仍有两套选路（M2）**: `_default_route_if_mtu()` 还在用
+  `Get-NetRoute | Sort RouteMetric`，实机返回 `(1500, 'WLAN')`（WLAN 已断开），
+  导致 linkspeed `egress_interface: "WLAN"`、MTU `egress_interface: ""`、盯障 MTU
+  同源受影响。现 `_loopback_route_info()` 一并带回 `mtu`/`dhcp`
+  （`Get-NetIPInterface`），`_default_route_if_mtu()` 改为直接复用，linkspeed/MTU/
+  盯障出口恢复为「以太网」。
+- **静态 IP 机器 DHCP 误报警告（M3）**: 以太网 `DHCP Enabled: No` 仍发 Discover、
+  收不到 Offer 就 warning「DHCP 完整检测未收到任何 Offer, 结果不完整」。新增
+  `_dhcp_status_on_egress()`（读 `Get-NetIPInterface.Dhcp`），Disabled 时
+  `method="static"`、无 issue、结论「本机当前出口未启用 DHCP (静态 IP 配置),
+  无需检测 DHCP 服务器」。
+- **WiFi 0 BSSID 判「干扰等级: 正常」（M4）**: WLAN 关闭（netsh: powered down）
+  或扫描失败时输出 0 个 BSSID 却写「干扰等级: 正常」且无提示。现
+  `overall_interference`/`env_interference` 写「未检测」+ `wifi_not_scanned` info，
+  summary/verdict 改为「未扫描到无线网络…无法评估干扰」，`_evidence_wifi` 不产证据。
+- **虚拟网卡一票 warning 隧道链路（M5）**: 只要存在 Up 的虚拟网卡（本机
+  VirtualBox Host-Only，无默认路由）就 warning「流量可能经 VPN 隧道, 各模块测得的是
+  隧道链路而非物理宽带」，实际默认路由走有线。现按默认路由出口判定：
+  占用出口才 warning，否则 info「未占用出口」；`_metrics_proxy` 同步展示出口，
+  结果新增 `egress_interface` / `vpn_affects_egress`。
+- **`--json` stdout 被依赖预检提示污染（M6）**: 缺 scapy 时 `ensure_scapy` 在
+  stdout 改道（原在依赖预检之后）之前打印「scapy 未安装」两行，`json.loads(stdout)`
+  直接失败。新增 `_precheck_dhcp_scapy()`：先 `_ensure_scapy()` 等预加载收尾；
+  `as_json` 时临时改道 stderr + `force_non_tty=True`；`ensure_scapy` 新增
+  `force_non_tty` / `message_stream` 参数。
+- **回归测试**: 新增 `tests/test_v1273_review_fixes.py`（14 例）+ 更新
+  `TestDefaultRouteIfMtu` / DHCP 现有用例，全量 **1544 passed**（原 1529）。
+
 ## [1.27.2] - 2026-12-15
 
 ### 修复

@@ -1189,7 +1189,8 @@ class TestLoopbackRouteSingleSource(unittest.TestCase):
     ADAPTER_JSON = ('{"gateway":"192.168.1.1","if_index":7,"alias":"以太网",'
                     '"desc":"Realtek PCIe GbE Family Controller",'
                     '"mac":"%s","local_ip":"%s","media_type":"802.3",'
-                    '"pppoe":false}' % (MY_MAC, MY_IP))
+                    '"pppoe":false,"mtu":1500,"dhcp":"Disabled"}'
+                    % (MY_MAC, MY_IP))
 
     def test_route_info_uses_primary_ip_and_requires_up_adapter(self):
         with mock.patch.object(np, "_get_local_ip_independent", return_value=MY_IP), \
@@ -1201,6 +1202,8 @@ class TestLoopbackRouteSingleSource(unittest.TestCase):
         self.assertEqual(route["if_index"], 7)
         self.assertEqual(route["mac"], MY_MAC)
         self.assertEqual(route["media_type"], "802.3")
+        self.assertEqual(route["mtu"], 1500)
+        self.assertEqual(route["dhcp"], "Disabled")
         self.assertFalse(route["pppoe"])
         script = ps.call_args.args[0]
         self.assertIn("$ip = '%s'" % MY_IP, script)
