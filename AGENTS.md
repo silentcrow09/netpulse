@@ -74,8 +74,16 @@
    - **选路单一来源**（v1.27.2）：`_loopback_route_info()` 复用
      `_get_local_ip_independent()`/`get_local_ip()` + `get_default_gateway()`，再按
      本机 IP 反查适配器且要求 `Status=Up`；`_loopback_scope_auto()` 复用同一 route。
-     **禁止**再用 `Get-NetRoute | Sort RouteMetric` 选路——断开网卡的残留默认路由
-     metric=0 会压过在用有线，导致 `sent=0`（2026-12-15 实机）。
+   **禁止**再用 `Get-NetRoute | Sort RouteMetric` 选路——断开网卡的残留默认路由
+   metric=0 会压过在用有线，导致 `sent=0`（2026-12-15 实机）。
+   - **虚拟隧道出口要报具体原因（v1.28.1）**：默认出口被 VPN/代理 TUN 接管时
+     （`singbox_tun`，`Get-NetAdapter.Virtual=true`、`MacAddress` 为空、默认路由
+     metric 0），`_loopback_route_info()` 仍返回 `None`、**不**自动改走物理默认路由
+     （口径不变：不猜、不绕过虚拟出口）；失败原因经 `reason_out={}` 带出
+     （`reason_out["msg"]`），`probe_loopback_v2` 原样写入 err/metrics.reason，
+     不得再落到「取不到默认路由出口 (本机是否有可用的默认网关?)」——该文案只留给
+     真取不到出口 IP/网关或未知失败（mock/降级）。`run_ps` 的适配器 JSON 需保留
+     `virtual=[bool]$a.Virtual` 字段（权威字段优先，别用描述关键字猜虚拟网卡）。
    - **失败要分清**（v1.27.2）：`sent=0` 报「二层注入失败（未发出任何帧）」，不得报
      「网关未回送」；`_loopback_resolve_gw_mac` 必须拒绝 `00-00-00-00-00-00` / 广播 /
      组播 MAC 并走 ARP 慢路径；发送失败立即退出线程不空转。

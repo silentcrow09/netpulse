@@ -7,6 +7,29 @@
 
 ## [Unreleased]
 
+## [1.28.1] - 2026-12-15
+
+### 修复（环回测速：虚拟隧道出口的报错文案）
+
+- **默认出口被 VPN/代理 TUN 接管时误报「取不到默认路由出口 (本机是否有可用的
+  默认网关?)」**: 实机挂着 sing-box TUN（`singbox_tun` ifIndex 66，`Virtual=true`，
+  `MediaType=IP`，`MacAddress` 为空，默认路由 metric 0 压过以太网 256）时，
+  `_loopback_route_info()` 因无 MAC 返回 `None`，`probe_loopback_v2` 只给通用
+  文案 —— 实际上默认网关存在（172.18.0.2），只是虚拟隧道网卡不能做二层注入，
+  现场被误导去查网关。
+  现 `_loopback_route_info(reason_out={})` 把失败原因带回（返回契约仍为
+  route dict 或 None，选路口径不变：**不**自动绕过虚拟出口改走物理口）；
+  PowerShell 查询补 `virtual=[bool]$a.Virtual`（权威字段），文案区分：
+  - 虚拟隧道网卡（无 MAC）：「默认出口是虚拟隧道网卡「singbox_tun」（无 MAC，
+    无法做二层注入）；请退出 VPN/代理（关闭 TUN 模式）后重测」
+  - 虚拟网卡（有 MAC）：「默认出口是虚拟网卡「X」（虚拟网卡无法做二层环回注入）；
+    请退出 VPN/代理（关闭 TUN 模式）后重测」
+  - 物理网卡无 MAC：「默认出口网卡「X」没有有效 MAC 地址，无法构造二层帧」
+  - 取不到出口 IP/网关：维持旧通用文案（mock/未知失败路径兜底一致）。
+  `probe_loopback_v2` 将具体原因写入 `error.message` 与 `metrics.reason`，报告层
+  `_verdict_loopback` 显示「本次未测试 — <具体原因>」。新增
+  `tests/test_v1281_loopback_tun.py` 8 例回归。
+
 ## [1.28.0] - 2026-12-15
 
 ### 新增（桌面应用壳：原生窗口 + 无黑框 + 单实例 + 窗口记忆）

@@ -3725,7 +3725,7 @@ def ensure_scapy(auto_yes=False, mirror=None, force_non_tty=False,
 # ============================================================
 
 APP_NAME = "NetPulse"
-APP_VERSION = "1.28.0"
+APP_VERSION = "1.28.1"
 # JSON 结果 Schema 版本 (对应 schema/netpulse-result-v{主.次}.json 文件)。
 # 唯一来源 — build_report / --json-schema / debug-bundle 三处统一消费。
 SCHEMA_VERSION = "1.2.0"
@@ -7863,7 +7863,10 @@ def _pcap_read(handle, timeout_ms=300):
 _WIRELESS_MEDIA_HINTS = ("802.11", "wireless", "wi-fi", "wifi")
 
 
-def _loopback_route_info():
+_LOOPBACK_ROUTE_NONE_MSG = "取不到默认路由出口 (本机是否有可用的默认网关?)"
+
+
+def _loopback_route_info(reason_out=None):
     """取默认路由出口信息。
 
     单一来源 (v1.27.2): 复用顶栏/其它模块同一套「主用 IP + 默认网关」
@@ -7877,12 +7880,26 @@ def _loopback_route_info():
     v1.27.3: 同时带回出口接口 MTU 与 DHCP 状态 (`Get-NetIPInterface.Dhcp`),
     供 `_default_route_if_mtu()` / `link speed` / 盯障 / DHCP 静态 IP 判定复用,
     不再各自 `Get-NetRoute | Sort RouteMetric`。
+    v1.28.1: 默认出口被 VPN/代理 TUN 网卡接管时 (如 sing-box 的 singbox_tun,
+    `Virtual=true`、无 MAC、MediaType=IP), 不得再报成「取不到默认路由出口 /
+    本机是否有可用的默认网关」 —— 传 `reason_out={}` 可拿到具体原因
+    (`reason_out["msg"]`), 由 `probe_loopback_v2` 原样报给用户; 仍返回 None
+    (选路口径不变: 不自动绕过虚拟出口改走物理口)。
     """
     local_ip = _get_local_ip_independent() or get_local_ip()
     local_safe = _safe_ip_literal(local_ip)
     gw_safe = _safe_ip_literal(get_default_gateway())
-    if not local_safe or not gw_safe:
+
+    def _why(msg):
+        if reason_out is not None:
+            try:
+                reason_out["msg"] = msg
+            except Exception:
+                pass
         return None
+
+    if not local_safe or not gw_safe:
+        return _why(_LOOPBACK_ROUTE_NONE_MSG)
     code, out, _ = run_ps(
         "$ip = '%s'; $gw = '%s'; "
         "$addr = Get-NetIPAddress -IPAddress $ip -AddressFamily IPv4 "
@@ -7900,25 +7917,39 @@ def _loopback_route_info():
         "[PSCustomObject]@{ gateway=$gw; if_index=$a.ifIndex; "
         "alias=$a.Name; desc=$a.InterfaceDescription; mac=$a.MacAddress; "
         "local_ip=$ip; media_type=$a.MediaType; pppoe=[bool]$pp; "
+        "virtual=[bool]$a.Virtual; "
         "mtu=$mtu; dhcp=$dhcp } | "
         "ConvertTo-Json -Compress" % (local_safe, gw_safe))
     if not out or not out.strip():
-        return None
+        return _why(_LOOPBACK_ROUTE_NONE_MSG)
     try:
         data = json.loads(out)
         if isinstance(data, list):
             data = data[0] if data else {}
         if not isinstance(data, dict):
-            return None
+            return _why(_LOOPBACK_ROUTE_NONE_MSG)
     except Exception:
-        return None
+        return _why(_LOOPBACK_ROUTE_NONE_MSG)
     gw = str(data.get("gateway") or "").strip()
     mac = str(data.get("mac") or "").strip()
     local_ip = str(data.get("local_ip") or "").strip()
+    alias = str(data.get("alias") or data.get("desc") or "?").strip()
+    is_virtual = bool(data.get("virtual"))
+    if is_virtual:
+        # 权威字段 Get-NetAdapter.Virtual: TUN/VPN 虚拟网卡不能做二层环回注入。
+        # 挂代理时默认路由被 TUN 接管 (metric 0) 是常见现场 (2026-12-15 实机:
+        # 172.18.0.1/172.18.0.2 → singbox_tun, MacAddress 为空)。
+        if not mac:
+            return _why("默认出口是虚拟隧道网卡「%s」（无 MAC，无法做二层注入）；"
+                        "请退出 VPN/代理（关闭 TUN 模式）后重测" % alias)
+        return _why("默认出口是虚拟网卡「%s」（虚拟网卡无法做二层环回注入）；"
+                    "请退出 VPN/代理（关闭 TUN 模式）后重测" % alias)
     if not gw or not mac or not local_ip:
-        return None
+        if not mac and gw and local_ip:
+            return _why("默认出口网卡「%s」没有有效 MAC 地址，无法构造二层帧" % alias)
+        return _why(_LOOPBACK_ROUTE_NONE_MSG)
     if not _safe_ip_literal(gw) or not _safe_ip_literal(local_ip):
-        return None
+        return _why(_LOOPBACK_ROUTE_NONE_MSG)
     try:
         mtu = int(data.get("mtu") or 0)
     except (TypeError, ValueError):
@@ -8554,9 +8585,13 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
         return _fail(_NPCAP_STATE["err"]
                      or "未检测到 Npcap (环回测速需要 Npcap 才能做二层注入)")
 
-    route = _loopback_route_info()
+    route_reason = {}
+    route = _loopback_route_info(route_reason)
     if not route:
-        return _fail("取不到默认路由出口 (本机是否有可用的默认网关?)")
+        # v1.28.1: 虚拟隧道出口 (VPN/代理 TUN) 等具体原因由选路层带回;
+        # 取不到原因时维持旧文案 (mock/未知失败路径)。
+        return _fail((route_reason or {}).get("msg")
+                     or _LOOPBACK_ROUTE_NONE_MSG)
 
     our_ip = route["local_ip"]
     gw_ip = route["gateway"]
