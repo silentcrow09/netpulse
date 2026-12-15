@@ -282,12 +282,22 @@ class TestLoopbackScope(unittest.TestCase):
         self.assertIn("运营商接入侧", html)
 
     def test_scope_auto_is_unknown_without_pppoe(self):
-        with mock.patch.object(np, "run_ps", return_value=(0, "unknown", "")):
+        with mock.patch.object(np, "_loopback_route_info",
+                               return_value={"pppoe": False}):
+            self.assertEqual(np._loopback_scope_auto(), "unknown")
+        with mock.patch.object(np, "_loopback_route_info", return_value=None):
             self.assertEqual(np._loopback_scope_auto(), "unknown")
 
     def test_scope_auto_detects_pppoe_session(self):
-        with mock.patch.object(np, "run_ps", return_value=(0, "access", "")):
+        with mock.patch.object(np, "_loopback_route_info",
+                               return_value={"pppoe": True}):
             self.assertEqual(np._loopback_scope_auto(), "access")
+
+    def test_scope_auto_reuses_given_route(self):
+        """v1.27.2: 探针传入已取到的 route, 不再自己重复查网卡 / 重复选路。"""
+        with mock.patch.object(np, "_loopback_route_info") as route_info:
+            self.assertEqual(np._loopback_scope_auto({"pppoe": True}), "access")
+        route_info.assert_not_called()
 
 
 class TestLoopbackReportSection(unittest.TestCase):
@@ -478,14 +488,34 @@ class TestLoopbackJudgement(unittest.TestCase):
             return np.probe_loopback_v2(duration_s=3)
 
     def test_wired_saturated_low_ratio_reports_bottleneck(self):
-        """有线 + 路径被打满 + 实测/协商远低于 80% → 报「这一段有瓶颈」。"""
+        """有线 + 网关回送受限 + 实测/协商远低于 80% → 报往返吞吐偏低。"""
         res = self._run()
-        self.assertTrue(res.issues, "打满的路径 + 低比值, 必须出发现项")
-        self.assertIn("终端到网关这一段有瓶颈", res.issues[0].title)
+        self.assertTrue(res.issues, "回送受限 + 低比值, 必须出发现项")
+        self.assertIn("终端↔网关往返吞吐仅 90.0 Mbps", res.issues[0].title)
         self.assertIn("90.0", res.issues[0].title)
         self.assertIn("1000", res.issues[0].title)
         self.assertTrue(res.metrics["saturated"])
+        self.assertTrue(res.metrics["return_limited"])
         self.assertEqual(res.metrics["ratio_pct"], 9.0)
+
+    def test_gateway_limited_does_not_blame_terminal_link(self):
+        """v1.27.2: 本机网卡无丢弃/错误时, 不得下「接入段带宽不足/网线故障」结论。"""
+        res, _m, _ns = _run_probe(_measure(mbps=90.0, offered=789.0, rr=0.12),
+                                  nic=[dict(_ZEROS), dict(_ZEROS)])
+        issue = [i for i in res.issues if i.id == "loopback.link_bottleneck"][0]
+        self.assertEqual(res.metrics["limiter"], "beyond_nic")
+        self.assertIn("不能仅凭这一数值判定网线/终端链路故障", issue.description)
+        self.assertIn("网关", issue.recommendations[0])
+        self.assertNotIn("换网线", issue.recommendations[0])
+        rows = {m[0]: m for m in np._metrics_loopback(res.metrics)}
+        self.assertNotIn("说明终端到网关这一段有瓶颈", rows["实测/协商"][3])
+        verdict = np._loopback_section(
+            {}, {"loopback": {"raw": res.metrics},
+                 "speedtest": {"raw": _speedtest_res(300.0)}})
+        self.assertIn("受限点在网关一侧", verdict)
+        self.assertIn("不能仅凭此判定接入段带宽不足", verdict)
+        self.assertNotIn("瓶颈在接入段或终端侧", verdict)
+        self.assertNotIn("优先查网线", verdict)
 
     def test_not_saturated_never_reports_bottleneck(self):
         """路径没被打满 → 测得值只是下限, 不得报瓶颈, 须标注未压满。"""
@@ -1151,6 +1181,166 @@ class TestLoopbackDirtyValues(unittest.TestCase):
         res["scope_label"] = "<img src=x onerror=alert(1)>"
         html = np._loopback_section({}, {"loopback": {"raw": res}})
         self.assertNotIn("<img src=x", html)
+
+
+class TestLoopbackRouteSingleSource(unittest.TestCase):
+    """v1.27.2 回归: 多默认路由 + 断开网卡时选错网卡导致 sent=0 (2026-12-15 实机)。"""
+
+    ADAPTER_JSON = ('{"gateway":"192.168.1.1","if_index":7,"alias":"以太网",'
+                    '"desc":"Realtek PCIe GbE Family Controller",'
+                    '"mac":"%s","local_ip":"%s","media_type":"802.3",'
+                    '"pppoe":false}' % (MY_MAC, MY_IP))
+
+    def test_route_info_uses_primary_ip_and_requires_up_adapter(self):
+        with mock.patch.object(np, "_get_local_ip_independent", return_value=MY_IP), \
+             mock.patch.object(np, "get_default_gateway", return_value=GW_IP), \
+             mock.patch.object(np, "run_ps",
+                               return_value=(0, self.ADAPTER_JSON, "")) as ps:
+            route = np._loopback_route_info()
+        self.assertEqual(route["desc"], "Realtek PCIe GbE Family Controller")
+        self.assertEqual(route["if_index"], 7)
+        self.assertEqual(route["mac"], MY_MAC)
+        self.assertEqual(route["media_type"], "802.3")
+        self.assertFalse(route["pppoe"])
+        script = ps.call_args.args[0]
+        self.assertIn("$ip = '%s'" % MY_IP, script)
+        self.assertIn("$gw = '%s'" % GW_IP, script)
+        self.assertIn("Status -ne 'Up'", script)
+        self.assertNotIn("Get-NetRoute", script)
+        self.assertNotIn("Sort-Object RouteMetric", script)
+
+    def test_route_info_rejects_down_adapter_and_missing_route(self):
+        with mock.patch.object(np, "_get_local_ip_independent", return_value=MY_IP), \
+             mock.patch.object(np, "get_default_gateway", return_value=GW_IP), \
+             mock.patch.object(np, "run_ps", return_value=(1, "", "")):
+            self.assertIsNone(np._loopback_route_info())
+        with mock.patch.object(np, "_get_local_ip_independent", return_value=None), \
+             mock.patch.object(np, "get_local_ip", return_value=None), \
+             mock.patch.object(np, "get_default_gateway", return_value=GW_IP):
+            self.assertIsNone(np._loopback_route_info())
+
+    def test_route_info_validates_ips_before_powershell(self):
+        with mock.patch.object(np, "_get_local_ip_independent",
+                               return_value="1.2.3.4'; calc"), \
+             mock.patch.object(np, "get_default_gateway", return_value=GW_IP), \
+             mock.patch.object(np, "run_ps") as ps:
+            self.assertIsNone(np._loopback_route_info())
+        ps.assert_not_called()
+
+
+class TestLoopbackMacValidation(unittest.TestCase):
+    def test_valid_mac_rejects_zero_broadcast_multicast(self):
+        self.assertEqual(np._loopback_valid_mac(MY_MAC), MY_MAC)
+        for bad in ("00-00-00-00-00-00", "FF-FF-FF-FF-FF-FF",
+                    "01-00-5E-00-00-01", "A2-82-29-52-55", "zz-zz-zz-zz-zz-zz", ""):
+            self.assertIsNone(np._loopback_valid_mac(bad), bad)
+
+    def test_resolve_skips_incomplete_zero_mac_and_uses_arp_slow_path(self):
+        with mock.patch.object(np, "run_ps",
+                               return_value=(0, "00-00-00-00-00-00\n", "")) as ps, \
+             mock.patch.object(np, "_pcap_open",
+                               return_value=(None, "x")) as po:
+            mac = np._loopback_resolve_gw_mac("以太网", MY_IP, MY_MAC, GW_IP)
+        self.assertEqual(mac, "")
+        script = ps.call_args.args[0]
+        self.assertIn("State -ne 'Incomplete'", script)
+        self.assertIn("00-00-00-00-00-00", script)
+        po.assert_called_once()   # 全零被拒后必须走 ARP 慢路径, 不能直接返回零 MAC
+
+    def test_resolve_rejects_invalid_gateway_ip(self):
+        with mock.patch.object(np, "run_ps") as ps:
+            self.assertEqual(np._loopback_resolve_gw_mac(
+                "以太网", MY_IP, MY_MAC, "1.1.1.1'; whoami"), "")
+        ps.assert_not_called()
+
+
+class _FailingSendPcap:
+    """pcap_sendpacket 恒失败 (网卡断开 / 驱动不支持注入)。"""
+    def __init__(self):
+        self.send_calls = 0
+
+    def open(self, dev_name, promisc=1, to_ms=100):
+        return object(), ""
+
+    def pcap_sendpacket(self, handle, buf, size):
+        self.send_calls += 1
+        return -1
+
+    def pcap_next_ex(self, handle, hdr, data):
+        return 0
+
+    def pcap_close(self, handle):
+        return 0
+
+
+class _NoReturnPcap(_FailingSendPcap):
+    """发送成功但网关不回送任何帧。"""
+    def pcap_sendpacket(self, handle, buf, size):
+        self.send_calls += 1
+        return 0
+
+
+class TestLoopbackMeasureFailures(unittest.TestCase):
+    """v1.27.2 回归: 『一帧没发出去』不得报成『网关不回送』, 且失败立即退出。"""
+
+    def test_send_failure_not_reported_as_gateway_no_return(self):
+        import time as _t
+        fake = _FailingSendPcap()
+        with mock.patch.object(np, "_npcap_dll", return_value=fake), \
+             mock.patch.object(np, "_pcap_open", side_effect=fake.open), \
+             mock.patch.object(np, "_pcap_set_filter", return_value=True):
+            t0 = _t.time()
+            out = np._loopback_measure(MY_IP, GW_IP, MY_MAC, GW_MAC, "以太网",
+                                       duration_s=3, threads=2)
+            used = _t.time() - t0
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["sent"], 0)
+        self.assertGreater(out["send_errors"], 0)
+        self.assertIn("二层注入失败", out["error"])
+        self.assertNotIn("网关未回送", out["error"])
+        # 发送失败必须立刻退出线程, 不得在整段 3 秒采样里忙等重试
+        self.assertLess(used, 1.5, "发送失败后仍空转整段采样时长: %.2fs" % used)
+        self.assertLess(fake.send_calls, 20, "失败后仍在高频重试发送")
+
+    def test_sent_but_no_return_reports_counts(self):
+        fake = _NoReturnPcap()
+        with mock.patch.object(np, "_npcap_dll", return_value=fake), \
+             mock.patch.object(np, "_pcap_open", side_effect=fake.open), \
+             mock.patch.object(np, "_pcap_set_filter", return_value=True):
+            out = np._loopback_measure(MY_IP, GW_IP, MY_MAC, GW_MAC, "以太网",
+                                       duration_s=3, threads=1)
+        self.assertFalse(out["ok"])
+        self.assertGreater(out["sent"], 0)
+        self.assertIn("网关未回送", out["error"])
+        self.assertIn("发送失败 0 次", out["error"])
+
+    def test_probe_failure_carries_diagnostics_and_actionable_hint(self):
+        out = {"ok": False, "sent": 0, "frames": 0,
+               "send_errors": 8, "send_rc": -1,
+               "error": "二层注入失败: 一帧都没发出去 (pcap_sendpacket 失败 8 次, 返回码 -1) —— x"}
+        res, _m, _ns = _run_probe(out)
+        self.assertIsNotNone(res.error)
+        self.assertIn(np.LOOPBACK_NOT_RUN_MARK, res.error.message)
+        self.assertIn("未发出任何帧", res.error.message)
+        self.assertIn("改用有线网卡", res.error.message)
+        self.assertEqual(res.metrics["sent"], 0)
+        self.assertEqual(res.metrics["send_errors"], 8)
+        self.assertEqual(res.metrics["interface"], "以太网")
+
+    def test_probe_rejects_invalid_own_mac_before_measure(self):
+        route = {"local_ip": MY_IP, "gateway": GW_IP, "mac": "00-00-00-00-00-00",
+                 "alias": "以太网", "desc": "Realtek PCIe GbE Family Controller",
+                 "if_index": 8}
+        with mock.patch.object(np, "_npcap_dll", return_value=object()), \
+             mock.patch.object(np, "_loopback_route_info", return_value=route), \
+             mock.patch.object(np, "_loopback_find_device",
+                               return_value="以太网") as fd, \
+             mock.patch.object(np, "_loopback_measure") as m2:
+            res = np.probe_loopback_v2(duration_s=3)
+        self.assertIsNotNone(res.error)
+        self.assertIn("无效的本机网卡 MAC", res.error.message)
+        fd.assert_not_called()
+        m2.assert_not_called()
 
 
 if __name__ == "__main__":

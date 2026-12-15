@@ -7,6 +7,44 @@
 
 ## [Unreleased]
 
+## [1.27.2] - 2026-12-15
+
+### 修复
+
+- **环回测速「没有数值」（2026-12-15 Simon 实机）**: 三处缺陷连锁导致 `loopback`
+  返回 `网关未回送源目同址报文`，实际 `sent=0`：
+  - **选路落到已断开网卡**: `_loopback_route_info()` 自己
+    `Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric`
+    只比 RouteMetric、不看网卡状态（本机 WLAN 已断开但残留默认路由 metric=0 压过
+    有线 256）。现改为复用顶栏/其它模块同一套主用 IP + 默认网关
+    （`_get_local_ip_independent()` / `get_local_ip()` + `get_default_gateway()`），
+    再按本机 IP 反查适配器并要求 `Status=Up`；同时带回 `media_type`（无线判定改用
+    适配器权威字段）与 `pppoe`。`_loopback_scope_auto()` 复用同一 route，不再自行
+    按 RouteMetric 取默认路由。
+  - **全零 MAC 被当合法值**: `Get-NetNeighbor` 对 Incomplete 条目返回
+    `00-00-00-00-00-00`，旧实现只校验能否解析成 6 字节就返回，跳过 ARP 慢路径。
+    现 `_loopback_valid_mac()` 拒绝全零 / 广播 / 组播 MAC，查询也排除 Incomplete 条目。
+  - **发送失败被报成网关不回送**: `pcap_sendpacket` 全部失败（`sent=0`）时走到
+    `frames<=0` 分支，报「网关未回送源目同址报文…不支持这种回程」。现区分：
+    `sent=0` 报「二层注入失败（未发出任何帧）」；已发未回才报「网关未回送（已发出
+    N 帧…）」；失败结果带 `sent/frames/send_errors/send_rc/interface/gateway/is_wireless`
+    诊断字段与「改用有线网卡」提示。
+  - **发送失败后空转整段采样时长**: `pcap_sendpacket` 失败仅 `break` 内层 for，外层
+    while 继续以单包粒度重试。现记录发送错误数/返回码后立即退出该发送线程；另修正
+    进度 `sent` 重复累加（`sum(sent) + n`）。线程 join 超时后不再 close 其正在使用的
+    pcap 句柄（避免释放后使用）。
+  - **判读口径（F6）**: `return_ratio < 0.7` 只说明网关只回送少数帧（`return_limited`，
+    保留 `saturated` 兼容字段），**不等于链路被打满**。实测千兆有线 offered 789 Mbps、
+    网关回送 12%、测得 95.8 Mbps 时，旧文案写「终端到网关这一段有瓶颈」并暗示查网线；
+    现改为「终端↔网关往返吞吐仅 X Mbps（协商 N，占 R%）」，`limiter=beyond_nic/unknown`
+    时明确「受限点在网关一侧（端口协商/回程转发/限速），不能仅凭此判定接入段带宽不足」，
+    章节对照结论同步改写；`local_tx/local_rx` 才指向网线/网口。
+  - **IP 白名单**: `_loopback_resolve_gw_mac` / `_loopback_route_info` 的 IP 插值统一
+    走 `_safe_ip_literal`（AGENTS 判级口径第 5 条）。
+- **回归测试**: 新增 12 例覆盖选路（拒绝 Get-NetRoute/要求 Status=Up/不校验非法 IP）、
+  MAC 校验（全零拒绝→走 ARP 慢路径）、发送失败不误报且不空转、失败诊断字段、网关受限
+  不归咎网线；全量 **1529 passed**（原 1517）。
+
 ## [1.27.1] - 2026-12-10
 
 ### 修复

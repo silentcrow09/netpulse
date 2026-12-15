@@ -53,7 +53,7 @@
    `address=` 原先没校验）。两者非法时一律退化成占位符（「接口名」/
    「DNS服务器地址」），**绝不带脏字符进命令**。这条命令是给用户复制后
    提权执行的，不是给人看的文字。
-6. **环回测速按判读类别说话**（v1.26.5）：类别唯一来源 `_loopback_verdict_kind(res)`，
+6. **环回测速按判读类别说话**（v1.26.5 / v1.27.2）：类别唯一来源 `_loopback_verdict_kind(res)`，
    五处渲染、徽章、提示项都从它取，文案表 `_loopback_kind_text`，**不要在各处再写
    一套条件**。`ceiling`（实测 ≥ 800 Mbps）才写「已达本工具测量上限」；
    `limited`（有线却没压满）写「未压满链路」，状态仍「完成」+ 中性徽章「未压满」+
@@ -64,6 +64,21 @@
    `_loopback_limiter(网卡计数差分)` 取（本机之后 / 本机发送侧 / 本机接收侧 /
    未知），文案表 `_LOOPBACK_LIMITER_TEXT` 探针与渲染层共用。没压满时先自动
    补测一次（发送端 8 个 Python 线程，CPU 被抢时施加负载会掉到 400 Mbps 门槛以下）。
+   - **回送受限 ≠ 链路被打满**（v1.27.2）：`return_ratio < LOOPBACK_SATURATED_RATIO`
+     只说明网关只回送了少数帧（字段 `return_limited`，旧名 `saturated` 保留兼容）。
+     网关同口路由回程常被 CPU/CoPP 限速（2026-12-15 实机：千兆有线 offered 789 Mbps、
+     网关只回送 12%、实测 95.8 Mbps）。`limiter` 为 `beyond_nic` / `unknown` 时
+     发现项与章节结论**不得**写「接入段带宽不足 / 瓶颈在接入段或终端侧 / 换网线」，
+     只能写「往返吞吐偏低，受限点在网关一侧（端口协商/回程转发/限速）」；只有
+     `local_tx` / `local_rx`（本机网卡有丢弃/错误计数）才指向网线/网口。
+   - **选路单一来源**（v1.27.2）：`_loopback_route_info()` 复用
+     `_get_local_ip_independent()`/`get_local_ip()` + `get_default_gateway()`，再按
+     本机 IP 反查适配器且要求 `Status=Up`；`_loopback_scope_auto()` 复用同一 route。
+     **禁止**再用 `Get-NetRoute | Sort RouteMetric` 选路——断开网卡的残留默认路由
+     metric=0 会压过在用有线，导致 `sent=0`（2026-12-15 实机）。
+   - **失败要分清**（v1.27.2）：`sent=0` 报「二层注入失败（未发出任何帧）」，不得报
+     「网关未回送」；`_loopback_resolve_gw_mac` 必须拒绝 `00-00-00-00-00-00` / 广播 /
+     组播 MAC 并走 ARP 慢路径；发送失败立即退出线程不空转。
 7. **`Get-NetAdapterStatistics` 没有 `SentPacketErrors` / `SentDiscardedPackets`**：
    `Select-Object` 选了不存在的属性名 PowerShell 不报错、取值为空，发送侧计数
    会静默恒为 0。正确属性名是 `OutboundPacketErrors` / `OutboundDiscardedPackets`

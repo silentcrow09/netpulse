@@ -3718,7 +3718,7 @@ def ensure_scapy(auto_yes=False, mirror=None):
 # ============================================================
 
 APP_NAME = "NetPulse"
-APP_VERSION = "1.27.1"
+APP_VERSION = "1.27.2"
 # JSON 结果 Schema 版本 (对应 schema/netpulse-result-v{主.次}.json 文件)。
 # 唯一来源 — build_report / --json-schema / debug-bundle 三处统一消费。
 SCHEMA_VERSION = "1.2.0"
@@ -7485,14 +7485,17 @@ LOOPBACK_SEND_THREADS = 8             # 二层注入并发线程 (实测 8 线�
 LOOPBACK_DEFAULT_DURATION = 5         # 默认采样秒数
 LOOPBACK_MIN_DURATION = 3
 LOOPBACK_MAX_DURATION = 30
-LOOPBACK_MIN_RATIO_PCT = 80.0         # 实测/协商 低于此值 = 终端到网关有瓶颈
+LOOPBACK_MIN_RATIO_PCT = 80.0         # 实测/协商 低于此值 = 往返吞吐明显低于协商速率
 LOOPBACK_CEILING_MBPS = 800.0         # 测得值 ≥ 此值 → 已达本工具测量上限
-# 回程完整度阈值: 送出去的大半没回来 = 路径被打满, 测得值≈路径能力;
-# 几乎全回来了 = 路径没被压满, 测得值只是下限 (受工具施加负载限制)。
+# 网关回送比例阈值: 回送低于此值 = 网关只回送少数帧 (回送受限); 回送接近全部 =
+# 这一轮没压到上限, 测得值只是下限。**回送受限 ≠ 链路被打满**: 网关同口路由
+# 回程常被 CPU/CoPP 限速 (2026-12-15 实机: 千兆有线 offered 789 Mbps、网关只
+# 回送 12%、实测 95.8 Mbps), 所以只能说明「受限点在终端↔网关往返路径上」,
+# 不能直接推出接入段带宽不足或网线故障。
 LOOPBACK_SATURATED_RATIO = 0.7
 # 施加负载下限: 施加不足这个量说明**工具本身**没能把链路压满 (例如无线网卡的
 # 二层注入很慢), 此时测得的低速率反映的是工具能力, 不是链路有瓶颈 —— 不许
-# 据此报「终端到网关有瓶颈」。实测: 有线可施加 ~900 Mbps, 无线只有 ~28 Mbps。
+# 据此报「往返吞吐偏低」。实测: 有线可施加 ~900 Mbps, 无线只有 ~28 Mbps。
 LOOPBACK_OFFER_MIN_MBPS = 400.0
 LOOPBACK_SCOPES = ("access", "unknown")
 LOOPBACK_NOT_RUN_MARK = "环回测速未执行"
@@ -7804,24 +7807,40 @@ def _pcap_read(handle, timeout_ms=300):
         return None
 
 
+_WIRELESS_MEDIA_HINTS = ("802.11", "wireless", "wi-fi", "wifi")
+
+
 def _loopback_route_info():
     """取默认路由出口信息。
 
-    返回 {"gateway", "if_index", "alias", "desc", "mac", "local_ip"}; 失败返回 None。
-    出口口判定沿用既有口径 (Get-NetRoute 按 RouteMetric 取最优), 与
-    `_default_route_if_mtu()` 一致, 不另立一套。
+    单一来源 (v1.27.2): 复用顶栏/其它模块同一套「主用 IP + 默认网关」
+    (`_get_local_ip_independent()` / `get_local_ip()` + `get_default_gateway()`),
+    再按本机 IP 反查所属适配器并要求 `Status=Up`。
+    旧实现自己 `Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort RouteMetric`
+    只比 RouteMetric、不看网卡状态: 本机 WLAN 已断开但残留默认路由 metric=0,
+    压过有线的 256 → 选到断开无线网卡, 二层注入 0 帧 (2026-12-15 实机)。
+    返回 {"gateway", "if_index", "alias", "desc", "mac", "local_ip",
+    "media_type", "pppoe"}; 失败返回 None。
     """
+    local_ip = _get_local_ip_independent() or get_local_ip()
+    local_safe = _safe_ip_literal(local_ip)
+    gw_safe = _safe_ip_literal(get_default_gateway())
+    if not local_safe or not gw_safe:
+        return None
     code, out, _ = run_ps(
-        "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | "
-        "Sort-Object RouteMetric | Select-Object -First 1; "
-        "if (-not $r) { exit 1 }; "
-        "$a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue; "
-        "$ip = (Get-NetIPAddress -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4 "
-        "-ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '169.254.*' } | "
-        "Select-Object -First 1).IPAddress; "
-        "[PSCustomObject]@{ gateway=$r.NextHop; if_index=$r.InterfaceIndex; "
-        "alias=$r.InterfaceAlias; desc=$a.InterfaceDescription; mac=$a.MacAddress; "
-        "local_ip=$ip } | ConvertTo-Json -Compress")
+        "$ip = '%s'; $gw = '%s'; "
+        "$addr = Get-NetIPAddress -IPAddress $ip -AddressFamily IPv4 "
+        "-ErrorAction SilentlyContinue | Select-Object -First 1; "
+        "if (-not $addr) { exit 1 }; "
+        "$a = Get-NetAdapter -InterfaceIndex $addr.InterfaceIndex "
+        "-ErrorAction SilentlyContinue; "
+        "if (-not $a -or $a.Status -ne 'Up') { exit 1 }; "
+        "$pp = ($a.InterfaceDescription -match 'PPPoE|Broadband|宽带') -or "
+        "($a.Name -match 'PPPoE|Broadband|宽带'); "
+        "[PSCustomObject]@{ gateway=$gw; if_index=$a.ifIndex; "
+        "alias=$a.Name; desc=$a.InterfaceDescription; mac=$a.MacAddress; "
+        "local_ip=$ip; media_type=$a.MediaType; pppoe=[bool]$pp } | "
+        "ConvertTo-Json -Compress" % (local_safe, gw_safe))
     if not out or not out.strip():
         return None
     try:
@@ -7837,6 +7856,8 @@ def _loopback_route_info():
     local_ip = str(data.get("local_ip") or "").strip()
     if not gw or not mac or not local_ip:
         return None
+    if not _safe_ip_literal(gw) or not _safe_ip_literal(local_ip):
+        return None
     return {
         "gateway": gw,
         "if_index": data.get("if_index"),
@@ -7844,7 +7865,35 @@ def _loopback_route_info():
         "desc": str(data.get("desc") or ""),
         "mac": mac,
         "local_ip": local_ip,
+        "media_type": str(data.get("media_type") or ""),
+        "pppoe": bool(data.get("pppoe")),
     }
+
+
+def _loopback_valid_mac(mac):
+    """校验并返回合法单播 MAC (原样串); 全零 / 广播 / 组播 / 非法一律 None。
+
+    `Get-NetNeighbor` 对 Incomplete 条目会给出 `00-00-00-00-00-00`, 旧实现只
+    校验能否按 6 字节解析 → 全零 MAC 被当合法值, 跳过 ARP 慢路径, 拿零 MAC
+    去设 BPF 过滤器必然收不到帧 (2026-12-15 实机)。
+    """
+    try:
+        b = _mac_bytes(mac)
+    except Exception:
+        return None
+    if len(b) != 6 or b == b"\x00" * 6 or (b[0] & 0x01):
+        return None
+    return str(mac).strip()
+
+
+def _loopback_is_wireless(route):
+    """出口是否无线: 优先适配器的权威字段 MediaType, 缺省才退回描述关键字
+    (兼容未带回 media_type 的旧/桩 route)。"""
+    mt = str((route or {}).get("media_type") or "").strip().lower()
+    if mt:
+        return any(k in mt for k in _WIRELESS_MEDIA_HINTS)
+    desc = str((route or {}).get("desc") or "")
+    return bool(re.search(r"wireless|wi-?fi|802\.11", desc, re.IGNORECASE))
 
 
 def _loopback_find_device(desc):
@@ -7867,18 +7916,23 @@ def _loopback_resolve_gw_mac(dev_name, our_ip, our_mac, gw_ip, timeout=3.0):
 
     返回 MAC 字符串; 失败返回 ""。
     """
-    # 快路径: 系统 ARP 缓存 (默认路由在跑时通常已有)
+    gw_safe = _safe_ip_literal(gw_ip)
+    our_ip_safe = _safe_ip_literal(our_ip)
+    our_mac_safe = _loopback_valid_mac(our_mac)
+    if not gw_safe or not our_ip_safe or not our_mac_safe:
+        return ""
+    # 快路径: 系统 ARP 缓存 (默认路由在跑时通常已有); 跳过 Incomplete 与
+    # 全零/广播条目 —— 旧实现把 Incomplete 的 00-00-00-00-00-00 当合法值返回,
+    # 慢路径 ARP 根本没走 (2026-12-15 实机)。
     code, out, _ = run_ps(
         "Get-NetNeighbor -IPAddress '%s' -ErrorAction SilentlyContinue | "
-        "Where-Object { $_.LinkLayerAddress -and $_.LinkLayerAddress -ne '' } | "
-        "Select-Object -First 1 -ExpandProperty LinkLayerAddress" % gw_ip)
+        "Where-Object { $_.State -ne 'Incomplete' -and $_.LinkLayerAddress -and "
+        "$_.LinkLayerAddress -notin @('00-00-00-00-00-00','FF-FF-FF-FF-FF-FF') } | "
+        "Select-Object -First 1 -ExpandProperty LinkLayerAddress" % gw_safe)
     if out and out.strip():
-        mac = out.strip().splitlines()[0].strip()
-        try:
-            _mac_bytes(mac)
+        mac = _loopback_valid_mac(out.strip().splitlines()[0].strip())
+        if mac:
             return mac
-        except Exception:
-            pass
     # 慢路径: 自己发 ARP 请求 (网关不回 ICMP 也能用)
     handle, err = _pcap_open(dev_name, promisc=1, to_ms=200)
     if not handle:
@@ -7886,17 +7940,17 @@ def _loopback_resolve_gw_mac(dev_name, our_ip, our_mac, gw_ip, timeout=3.0):
     dll = _npcap_dll()
     try:
         if not _pcap_set_filter(handle, "arp and ether dst %s"
-                                % _mac_text(_mac_bytes(our_mac))):
+                                % _mac_text(_mac_bytes(our_mac_safe))):
             _pcap_set_filter(handle, "arp")
-        frame = _arp_request_frame(our_ip, our_mac, gw_ip)
+        frame = _arp_request_frame(our_ip_safe, our_mac_safe, gw_safe)
         _pcap_send(handle, frame)
         deadline = time.time() + timeout
         while time.time() < deadline:
             raw = _pcap_read(handle, timeout_ms=200)
             if not raw:
                 continue
-            mac = _parse_arp_reply(raw, gw_ip)
-            if mac:
+            mac = _parse_arp_reply(raw, gw_safe)
+            if mac and _loopback_valid_mac(mac):
                 return mac
     finally:
         try:
@@ -7992,6 +8046,8 @@ def _loopback_measure(our_ip, gw_ip, our_mac, gw_mac, dev_name,
     time.sleep(0.2)                       # 等抓包线程进入循环再开始发
 
     sent = [0] * threads
+    send_errs = [0] * threads
+    send_rcs = [0] * threads
     deadline = [time.time() + duration_s]
 
     def _send_loop(idx):
@@ -8001,17 +8057,30 @@ def _loopback_measure(our_ip, gw_ip, our_mac, gw_mac, dev_name,
         dll2 = _npcap_dll()
         buf = (ctypes.c_ubyte * len(frame)).from_buffer_copy(frame)
         n = 0
+        errs = 0
+        rc_last = 0
         end = deadline[0]
         while time.time() < end:
+            batch_ok = True
             for _ in range(64):
                 try:
-                    if dll2.pcap_sendpacket(h, buf, len(frame)) != 0:
-                        break
+                    rc = dll2.pcap_sendpacket(h, buf, len(frame))
                 except Exception:
+                    rc = -1
+                if rc != 0:
+                    # 发送失败 (网卡断开/驱动不支持/权限不足): 记下返回码并立即退出
+                    # 本线程, 不再在整段采样时长里以单包粒度忙等重试。
+                    errs += 1
+                    rc_last = rc
+                    batch_ok = False
                     break
                 n += 1
             sent[idx] = n
-            _LOOPBACK_PROGRESS["sent"] = sum(sent) + n
+            send_errs[idx] = errs
+            send_rcs[idx] = rc_last
+            _LOOPBACK_PROGRESS["sent"] = sum(sent)
+            if not batch_ok:
+                break
 
     if callback:
         callback("环回测速中 (采样 %d 秒)..." % duration_s)
@@ -8034,44 +8103,66 @@ def _loopback_measure(our_ip, gw_ip, our_mac, gw_mac, dev_name,
     stop_flag["stop"] = True
     cap_thread.join(timeout=2.0)
 
-    for h in send_handles:
+    # 仍有线程没退出 (卡在 pcap_sendpacket) 时不要 close 它正在用的句柄, 避免
+    # 释放后使用; 宁可留到进程退出, 也不能让后台线程踩已关闭的 pcap 句柄。
+    for idx, h in enumerate(send_handles):
+        if idx < len(send_threads) and send_threads[idx].is_alive():
+            continue
         try:
             dll.pcap_close(h)
         except Exception:
             pass
-    try:
-        dll.pcap_close(cap)
-    except Exception:
-        pass
+    if not cap_thread.is_alive():
+        try:
+            dll.pcap_close(cap)
+        except Exception:
+            pass
 
     frames = max(0, end_frames - base_frames)
     total_sent = sum(sent)
+    total_send_errs = sum(send_errs)
+    last_rc = next((r for r in send_rcs if r), 0)
+    seconds = round(elapsed, 2)
     if interrupted:
         # 采样未完成: 报「未检测」, 但把已采到的帧数/时长交回去 (spec: 已采数据
         # 不丢弃) —— 现场要知道「打了一半」还是「一个包都没回来」。
         return {"ok": False, "interrupted": True, "sent": total_sent,
-                "frames": frames, "seconds": round(elapsed, 2),
+                "frames": frames, "seconds": seconds,
+                "send_errors": total_send_errs, "send_rc": last_rc,
                 "partial_mbps": round(frames * payload_len * 8 / 1e6 / elapsed, 1)
                 if elapsed > 0 else 0.0,
                 "error": "采样未完成: %s (已采 %d 帧 / %.1f 秒, 不作为测得值)"
                          % (interrupted, frames, elapsed)}
+    if total_sent <= 0:
+        # 一帧都没发出去 ≠ 网关不回送: 网卡断开 / 驱动不支持注入 / 无权限,
+        # 无线网卡上实测 pcap_sendpacket 直接失败 (2026-12-15 实机 sent=0)。
+        return {"ok": False, "sent": 0, "frames": 0, "seconds": seconds,
+                "send_errors": total_send_errs, "send_rc": last_rc,
+                "error": ("二层注入失败: 一帧都没发出去 (pcap_sendpacket 失败 %d 次, "
+                          "返回码 %d) —— 该网卡/驱动不支持 Npcap 二层注入 (无线网卡"
+                          "常见) 或网卡已断开" % (total_send_errs, last_rc))}
     if frames <= 0:
-        return {"ok": False, "sent": total_sent,
-                "error": "网关未回送源目同址报文, 无法环回 (该网关/链路不支持这种回程)"}
+        return {"ok": False, "sent": total_sent, "frames": 0,
+                "seconds": seconds, "send_errors": total_send_errs,
+                "send_rc": last_rc,
+                "error": ("网关未回送源目同址报文, 无法环回 (已发出 %d 帧, "
+                          "发送失败 %d 次; 该网关/链路不支持这种回程)"
+                          % (total_sent, total_send_errs))}
     if elapsed <= 0:
         elapsed = 0.001
     payload_bytes = frames * payload_len
     mbps = payload_bytes * 8 / 1e6 / elapsed
     # 施加负载 (offered): 驱动排队成功即算, 是上界不是实发量。
-    # 与实测值对比可判断「是路径到顶了, 还是工具没压满」。
+    # 与实测值对比可判断「是网关回程受限, 还是工具没压满」。
     offered_mbps = (total_sent * payload_len * 8 / 1e6 / elapsed) if total_sent else 0.0
     return {
         "ok": True,
         "mbps": round(mbps, 1),
         "frames": frames,
         "bytes": payload_bytes,
-        "seconds": round(elapsed, 2),
+        "seconds": seconds,
         "sent": total_sent,
+        "send_errors": total_send_errs,
         "offered_mbps": round(offered_mbps, 1),
         "return_ratio": round(frames / total_sent, 3) if total_sent else 0.0,
         "payload_len": payload_len,
@@ -8120,27 +8211,22 @@ def _loopback_negotiated_mbps(desc, alias):
     return 0.0
 
 
-def _loopback_scope_auto():
+def _loopback_scope_auto(route=None):
     """自动判定对端类型: access (在运营商接入侧) / unknown。
 
     判据: 本机处于 PPPoE/宽带拨号会话, 且默认路由走该适配器 —— 此时
     默认网关即 BRAS/BNG。家用路由器 / 专线静态路由无法自动区分, 一律
     unknown (只报数, 不拿局域网段速率去比签约带宽)。
 
-    注: 结果**不做缓存** —— 缓存会让「同一进程内先跑 lan 后跑 loopback」
-    两处判定拿到不同步的值, 且测试里 mock 过的结果会污染后续用例。
+    与环回测速/报告共用 `_loopback_route_info()` 选出的出口 (v1.27.2: 不再
+    自己 `Get-NetRoute | Sort RouteMetric` —— 老写法会落到断开的 WLAN 上,
+    把 PPPoE 会话误判成 unknown)。结果**不做缓存**。
     """
-    code, out, _ = run_ps(
-        "$pp = Get-NetAdapter -ErrorAction SilentlyContinue | "
-        "Where-Object { $_.InterfaceDescription -match 'PPPoE|Broadband|宽带' -or "
-        "$_.Name -match 'PPPoE|Broadband|宽带' }; "
-        "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | "
-        "Sort-Object RouteMetric | Select-Object -First 1; "
-        "if ($pp -and $r) { "
-        "$hit = $pp | Where-Object { $_.ifIndex -eq $r.InterfaceIndex }; "
-        "if ($hit) { 'access' } else { 'unknown' } } else { 'unknown' }")
-    val = (out or "").strip().lower()
-    return "access" if val == "access" else "unknown"
+    if route is None:
+        route = _loopback_route_info()
+    if not route:
+        return "unknown"
+    return "access" if route.get("pppoe") else "unknown"
 
 
 # Get-NetAdapterStatistics 的**真实**属性名 (2026-11-30 在本机逐个核对)。注意没有
@@ -8237,22 +8323,24 @@ _LOOPBACK_LIMITER_TEXT = {
     "beyond_nic": {
         "where": "本机网卡之后 (网关一侧)",
         "check": "网关/交换机端口",
-        "desc_fmt": ("环回速率明显低于网卡协商速率。采样期间本机网卡收发无丢弃、"
-                     "无错误, 而网关只回送了 %d%% 的报文 —— 更可能是网关一侧的问题"
-                     "(本机所接端口的协商速率或网关的回程转发能力), 其次才是线缆。"),
-        "hint_fmt": ("本机网卡收发无丢弃无错误, 网关只回送了 %d%%: 更可能是网关端口"
-                     "协商速率或回程转发能力, 其次才是线缆"),
-        "recs": ["在网关/交换机上查看本机所接端口: 协商速率是否千兆、"
-                 "有无 CRC 错误与丢包计数",
-                 "查看网关 CPU 占用; 网关回程转发能力不足也会压低环回速率",
-                 "以上无异常再换网线与水晶头复核"],
+        "desc_fmt": ("终端↔网关往返吞吐偏低。采样期间本机网卡收发无丢弃、无错误, "
+                     "而网关只回送了 %d%% 的报文 —— 受限点不在本机网卡, 在网关一侧"
+                     "(本机所接端口的协商速率、回程转发能力或回程限速策略)。"
+                     "环回流量走网关同口路由回程, 网关 CPU/限速会压低该值; "
+                     "不能仅凭这一数值判定网线/终端链路故障。"),
+        "hint_fmt": ("本机网卡收发无丢弃无错误, 网关只回送了 %d%%: 受限点在网关一侧"
+                     "(端口协商/回程转发/限速), 不能仅凭此判定线缆故障"),
+        "recs": ["在网关/交换机上核对本机所接端口的协商速率与错误计数 (是否千兆)",
+                 "查看网关 CPU 占用以及同口路由/回程是否有限速策略 "
+                 "(环回流量经网关回程, 可能被限速)",
+                 "以上均正常再换网线与水晶头复测, 并用另一台有线终端对照"],
     },
     "local_tx": {
         "where": "本机网卡发送侧",
         "check": "网线/网口",
-        "desc_fmt": ("环回速率明显低于网卡协商速率。采样期间本机网卡发送侧丢弃 "
+        "desc_fmt": ("终端↔网关往返吞吐偏低。采样期间本机网卡发送侧丢弃 "
                      "%d 帧、错误 %d 帧 —— 实际上线的负载低于工具施加值, "
-                     "先查本机网卡与驱动, 再查网线/网口。"),
+                     "受限点在本机网卡发送侧, 先查本机网卡与驱动, 再查网线/网口。"),
         "hint_fmt": ("采样期间本机网卡发送丢弃 %d 帧、错误 %d 帧, 实际上线的负载低于"
                      "施加值; 先查本机网卡与驱动, 再查网线/网口"),
         "recs": ["检查网卡高级属性: 关闭节能以太网/Green Ethernet/EEE, "
@@ -8263,26 +8351,25 @@ _LOOPBACK_LIMITER_TEXT = {
     "local_rx": {
         "where": "本机网卡接收侧",
         "check": "网线/网口",
-        "desc_fmt": ("环回速率明显低于网卡协商速率。采样期间本机网卡接收侧丢弃 "
+        "desc_fmt": ("终端↔网关往返吞吐偏低。采样期间本机网卡接收侧丢弃 "
                      "%d 帧、错误 %d 帧 —— 接收方向的链路质量有问题, "
                      "优先查网线、水晶头与网口。"),
         "hint_fmt": ("采样期间本机网卡接收丢弃 %d 帧、错误 %d 帧; 接收方向链路质量"
                      "有问题, 优先查网线、水晶头与网口"),
         "recs": ["检查网线与水晶头, 换一根网线试",
                  "确认路由器 LAN 口是千兆而不是百兆",
-                 "网关/路由器本身的包转发能力不足也会压低环回速率"],
+                 "网关/路由器本身的包转发能力不足也会压低回环速率"],
     },
     "unknown": {
         "where": "未能区分 (未取到网卡计数)",
         "check": "网线/网口/网关",
-        "desc_fmt": ("环回速率明显低于网卡协商速率, 说明问题在「终端 ↔ 网关」"
-                     "这一段 (网线/水晶头/网口协商掉档/网关转发能力), "
-                     "不是运营商接入段的问题。本工具取不到本机网卡计数, "
-                     "无法进一步区分是线缆还是网关。"),
-        "hint_fmt": "未取到本机网卡计数, 无法区分是线缆、网口还是网关转发受限",
-        "recs": ["检查网线与水晶头, 换一个插口试",
-                 "确认路由器 LAN 口是千兆而不是百兆",
-                 "网关/路由器本身的包转发能力不足也会压低环回速率"],
+        "desc_fmt": ("终端↔网关往返吞吐偏低, 但本工具取不到本机网卡计数, "
+                     "无法进一步区分是网线/网口、还是网关端口协商/回程限速; "
+                     "不能仅凭这一数值判定接入段带宽不足。"),
+        "hint_fmt": "未取到本机网卡计数, 无法区分是线缆、网口还是网关回程受限",
+        "recs": ["在网关/交换机上核对该端口协商速率与错误计数",
+                 "检查网线与水晶头, 换一个插口试",
+                 "网关回程转发/限速能力不足也会压低回环速率"],
     },
 }
 
@@ -8299,13 +8386,17 @@ def _loopback_load_limited(out):
 
 
 def _loopback_bottleneck_issue(mbps, negotiated, ratio, return_ratio, nic, limiter):
-    """瓶颈发现项 (五条件成立时才由调用方创建; 说明与建议按归因取)。"""
+    """往返吞吐偏低发现项 (五条件成立时才由调用方创建; 说明与建议按归因取)。
+
+    文案只说「往返吞吐偏低」与「受限点在哪一侧」, 不承诺链路被打满 / 接入段
+    带宽不足 —— 网关同口路由回程可能被 CPU/限速压低 (v1.27.2)。
+    """
     t = _LOOPBACK_LIMITER_TEXT.get(limiter) or _LOOPBACK_LIMITER_TEXT["unknown"]
     args = _loopback_limiter_args(limiter, return_ratio, nic)
     return Issue(
         id="loopback.link_bottleneck",
         severity=Severity.MEDIUM,
-        title="终端到网关这一段有瓶颈 (实测 %.1f Mbps / 协商 %.0f Mbps, 仅 %.0f%%)"
+        title="终端↔网关往返吞吐仅 %.1f Mbps (协商 %.0f Mbps, 占 %.0f%%)"
               % (mbps, negotiated, ratio),
         description=t["desc_fmt"] % args,
         confidence=0.85,
@@ -8402,13 +8493,19 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
 
     our_ip = route["local_ip"]
     gw_ip = route["gateway"]
-    our_mac = route["mac"]
+    our_mac = _loopback_valid_mac(route.get("mac"))
+    if not our_mac:
+        return _fail("取到无效的本机网卡 MAC (接口 %s), 无法构造二层帧"
+                     % (route.get("alias") or route.get("desc") or "?"))
     desc = route["desc"]
+    # 无线接入的注入能力不稳 (实测只能施加 ~28 Mbps), 环回数字不可用于判定;
+    # 优先用适配器权威字段 MediaType, 缺省才退回描述关键字 (v1.27.2)。
+    is_wireless = _loopback_is_wireless(route)
 
     dev_name = _loopback_find_device(desc)
     if not dev_name:
         return _fail("未找到可注入的二层网卡 (适配器「%s」不在 Npcap 设备列表里)"
-                     % (route["alias"] or desc or "?"))
+                     % (route.get("alias") or desc or "?"))
 
     gw_mac = _loopback_resolve_gw_mac(dev_name, our_ip, our_mac, gw_ip)
     if not gw_mac:
@@ -8416,7 +8513,7 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
 
     scope = scope if scope in LOOPBACK_SCOPES else "unknown"
     if scope == "unknown":
-        scope = _loopback_scope_auto()
+        scope = _loopback_scope_auto(route)
 
     # ── 对端 (P2 · 默认网关) 身份 ──
     # 层 1: 网关 MAC → OUI 厂商 → 厂商角色倾向 (免权限)。
@@ -8449,9 +8546,6 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
                          "厂商); 设备型号需二层通告 (LLDP/CDP) 才有")
     scope_label = _loopback_peer_label(scope, peer)
 
-    # 无线接入的注入能力不稳 (实测只能施加 ~28 Mbps), 环回数字不可用于判定
-    is_wireless = bool(re.search(r"wireless|wi-?fi|802\.11", desc or "",
-                                 re.IGNORECASE))
     # 网卡驱动计数: 采样前后各读一次, 差分用来区分「丢帧在本机网卡之后」还是
     # 「本机收发侧有丢弃/错误」(v1.26.5 归因)。读不到 → nic=None, 归因降级为
     # unknown, 发现项用保守文案 —— 不猜。
@@ -8489,25 +8583,45 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
     limiter = _loopback_limiter(nic)
 
     if not out.get("ok"):
+        diag = {
+            "interface": route.get("alias") or desc,
+            "if_index": route.get("if_index"),
+            "gateway": gw_ip,
+            "is_wireless": is_wireless,
+            "sent": out.get("sent"),
+            "frames": out.get("frames"),
+            "send_errors": out.get("send_errors"),
+            "send_rc": out.get("send_rc"),
+        }
         if out.get("interrupted"):
             # 采样被打断: 报「未检测」(带 LOOPBACK_NOT_RUN_MARK → 状态归一为
             # 未检测), 已采到的帧数/时长/速率照样交回去, 不丢弃。
-            return _fail(out.get("error") or "采样未完成", extra={
+            diag.update({
                 "partial": True,
                 "partial_frames": out.get("frames"),
                 "partial_seconds": out.get("seconds"),
                 "partial_mbps": out.get("partial_mbps"),
             })
-        return _fail(out.get("error") or "环回测量失败")
+            return _fail(out.get("error") or "采样未完成", extra=diag)
+        reason = out.get("error") or "环回测量失败"
+        # 失败原因必须可执行: 区分「一帧都没发出去」与「发了没回来」。
+        if out.get("sent") == 0:
+            reason += ("；本次未发出任何帧: 请改用有线网卡, 或确认该网卡/驱动"
+                       "支持 Npcap 二层注入")
+        elif is_wireless:
+            reason += " (当前出口是无线网卡, 二层注入能力受限, 建议改用有线网卡复测)"
+        return _fail(reason, extra=diag)
 
     mbps = float(out.get("mbps") or 0)
-    negotiated = _loopback_negotiated_mbps(desc, route["alias"])
+    negotiated = _loopback_negotiated_mbps(desc, route.get("alias"))
     at_ceiling = mbps >= LOOPBACK_CEILING_MBPS
     offered = float(out.get("offered_mbps") or 0)
     return_ratio = float(out.get("return_ratio") or 0)
-    # 路径被打满 = 送出去的大半没回来 → 测得值≈路径能力, 可以拿来判链路
-    # 未打满 = 路径还有余量 → 测得值只是下限, 不能据此说链路有瓶颈
-    saturated = return_ratio < LOOPBACK_SATURATED_RATIO
+    # 回送受限 = 网关只回送了少数帧 (return_ratio 低)。**不等于链路被打满**:
+    # 网关同口路由回程常被 CPU/CoPP 限速 (2026-12-15 实机: 千兆有线 offered
+    # 789 Mbps、只回送 12%、实测 95.8 Mbps)。回送够高 = 工具没压到上限,
+    # 测得值只是下限, 不能据此说链路有瓶颈/正常。
+    return_limited = return_ratio < LOOPBACK_SATURATED_RATIO
     # 施加负载不足 → 工具没能把链路压满, 测得值是下限而非路径能力
     # (与补测前的预判 _loopback_load_limited 同一口径, 同一处算, 不写两份)
     load_limited = _loopback_load_limited(out)
@@ -8527,15 +8641,16 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
                         "通告 (LLDP/CDP) —— 以管理员身份执行 LAN 设备扫描模块可采集。",
             recommendations=["以管理员身份运行并执行 LAN 设备扫描模块 (需安装 Npcap)",
                              "或设 NP_NO_ONLINE_OUI=0 允许在线补查网关厂商"]))
-    # 出发现项的四个条件必须同时成立 (spec 2.1):
-    #   ① 实测/协商 < 80%  ② 路径被打满  ③ 有线接入  ④ 施加负载够 (≥400 Mbps)
+    # 出发现项的条件必须同时成立 (spec 2.1):
+    #   ① 实测/协商 < 80%  ② 回送受限 (return_ratio 低于阈值)  ③ 有线接入
+    #   ④ 施加负载够 (≥400 Mbps)
     # 另外撞到工具上限 (at_ceiling) 也不报: 那时的实测值是**下限**, 真实能力
     # 可能远高于 800 Mbps, 拿它比 2.5G 协商速率必然得出「只有 32%」的假瓶颈。
-    # 漏掉 ④/⑤ 就会自相矛盾: 施加负载不足或撞上限时测得值不可判读, 章节结论
+    # 漏掉 ②/④/⑤ 就会自相矛盾: 施加负载不足或撞上限时测得值不可判读, 章节结论
     # 已写「无法判定瓶颈在哪一侧」, 而「主要发现」却指着接入段说瓶颈 ——
     # 装维照着去换网线。
     if (negotiated and ratio and ratio < LOOPBACK_MIN_RATIO_PCT
-            and saturated and not is_wireless and not load_limited
+            and return_limited and not is_wireless and not load_limited
             and not at_ceiling):
         issues.append(_loopback_bottleneck_issue(mbps, negotiated, ratio,
                                                  return_ratio, nic, limiter))
@@ -8568,7 +8683,7 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
     metrics = {
         "gateway": gw_ip,
         "gateway_mac": gw_mac,
-        "interface": route["alias"] or desc,
+        "interface": route.get("alias") or desc,
         "scope": scope,
         "scope_label": scope_label,
         # v1.27.0: 对端身份明细 (来源、厂商、角色倾向、自报型号)。
@@ -8580,7 +8695,11 @@ def probe_loopback_v2(duration_s=None, scope=None, callback=None):
         "at_ceiling": at_ceiling,
         "offered_mbps": offered,
         "load_limited": load_limited,
-        "saturated": saturated,
+        # v1.27.2: 语义是「网关只回送少数帧 (回送受限)」, 不是「链路被打满」;
+        # 仍保留旧字段名 saturated 以兼容已存报告/旧消费者。
+        "return_limited": return_limited,
+        "saturated": return_limited,
+        "send_errors": out.get("send_errors"),
         "is_wireless": is_wireless,
         "nic": nic,
         "limiter": limiter,
@@ -19916,7 +20035,7 @@ def _loopback_verdict_kind(res):
       wireless    无线接入, 注入能力受限, 仅供参考
       ceiling     实测 ≥ 800 Mbps, 已达工具上限
       consistent  实测/协商 ≥ 80%, 测得值与网卡协商速率相符
-      bottleneck  探针已报「终端到网关这一段有瓶颈」(五条件成立)
+      bottleneck  探针已报往返吞吐偏低 (五条件成立, 受限点按 limiter 归因)
       limited     有线却没压满链路, 测得值是下限
       measured    其余: 有测量依据, 无协商速率可对照
 
@@ -20040,13 +20159,13 @@ def _metrics_loopback(res):
         out.append(("网卡协商速率", "%.0f Mbps" % neg, "ok"))
     ratio = _loopback_num(res.get("ratio_pct"))
     # 实测/协商 只在测得值可对照时才有判断意义 (与出发现项的条件一致): 否则
-    # tooltip 说「说明这一段有瓶颈」, 而同页章节结论说「无法判定瓶颈在哪一侧」——
-    # 一页两套说法。
+    # tooltip 说「这一段有瓶颈」, 而同页章节结论说「无法判定瓶颈在哪一侧」——
+    # 一页两套说法。v1.27.2: 回送受限不等于链路被打满, 低比值只提示核对受限位置。
     if neg and ratio and kind in LOOPBACK_JUDGEABLE_KINDS:
         ok = ratio >= LOOPBACK_MIN_RATIO_PCT
         out.append(("实测/协商", "%.0f%%" % ratio, "ok" if ok else "warn",
                     "测得值与网卡协商速率相符" if ok else
-                    "低于 %.0f%% 说明终端到网关这一段有瓶颈"
+                    "低于 %.0f%%: 往返吞吐未达协商速率, 按受限位置核对 (不代表接入段带宽不足)"
                     % int(LOOPBACK_MIN_RATIO_PCT)))
     out.append(("测速区间", "终端 → 网关 (流量不出接入网)", "ok"))
     peer = res.get("peer") or {}
@@ -24449,13 +24568,22 @@ def _loopback_section(report, by_key):
             # 关系词要说准: 接入侧明显低于使用侧时, 说「接近」是错的 (那是
             # 「接入侧更慢」, 结论仍是接入段有瓶颈, 但理由不能写成「接近」)
             rel = "低于" if lbv < spd_dl else "与"
-            # 「优先查什么」按归因取 (v1.26.5): 本机网卡收发无错误时不该先让人去
-            # 换网线 —— 实测受限点在网关一侧, 装维照旧文案会白跑一趟。
+            # 「优先查什么」与「受限点归因」按 _loopback_limiter 取 (v1.26.5/v1.27.2):
+            # 本机网卡收发无错误时不能说「瓶颈在接入段或终端侧」—— 环回走网关同口
+            # 路由回程, 网关 CPU/限速会压低该值, 只能指向网关端口/回程能力。
             view = _loopback_limiter_view(lb) if kind == "bottleneck" else None
             check = view[2] if view else "网线/网口/网关"
+            limiter = lb.get("limiter") if kind == "bottleneck" else ""
+            if limiter == "beyond_nic":
+                cause = ("受限点在网关一侧 (本机网卡无丢弃/错误), "
+                         "不能仅凭此判定接入段带宽不足")
+            elif limiter == "unknown":
+                cause = "受限点未确定 (未取到网卡计数), 不能仅凭此判定接入段带宽不足"
+            else:
+                cause = "瓶颈在接入段或终端侧"
             verdict = ("接入侧 <b>%.1f Mbps</b> %s使用侧 <b>%.1f Mbps</b> → "
-                       "瓶颈在接入段或终端侧, 优先查%s"
-                       % (lbv, rel, spd_dl, check))
+                       "%s, 优先查%s"
+                       % (lbv, rel, spd_dl, cause, check))
     else:
         verdict = "本次未测公网测速, 无法做接入侧/使用侧对照"
 
