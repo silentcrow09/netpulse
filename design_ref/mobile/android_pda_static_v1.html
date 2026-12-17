@@ -1,0 +1,1135 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NetPulse Mobile · PDA 静态数据稿 v1</title>
+<style>
+  :root{
+    --navy:#0B2545; --navy-2:#0A3B6E; --blue:#1A6FD4;
+    --ink:#13202F; --ink2:#4A5668; --ink3:#8B95A6;
+    --line:#E7ECF4; --line2:#EFF2F7; --bg:#F5F7FA; --card:#FFFFFF;
+    --ok:#1B6E44; --ok-bg:#E8F4EC;
+    --warn:#9A5B00; --warn-bg:#FCF2E0;
+    --bad:#B3261E; --bad-bg:#FBEAE8;
+    --amber-bar:#B45309;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{-webkit-font-smoothing:antialiased;text-size-adjust:100%}
+  body{font-family:"Inter","Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;background:#E9EDF3;color:var(--ink);font-size:14px;line-height:1.45}
+  .n{font-variant-numeric:tabular-nums;font-feature-settings:"tnum"}
+  .ic{display:block;flex:none}
+
+  /* ───────── board ───────── */
+  .mast{background:linear-gradient(180deg,#0B2545 0%,#0A2E57 100%);color:#fff}
+  .mast-in{max-width:1240px;margin:0 auto;padding:26px 32px 24px;display:flex;align-items:flex-end;gap:16px}
+  .mast .mark{width:44px;height:44px;flex:none;border-radius:12px}
+  .mast h1{font-size:22px;font-weight:700;letter-spacing:.4px;line-height:1.2}
+  .mast h1 span{font-weight:400;opacity:.65;margin-left:8px;font-size:15px}
+  .mast .sub{margin-top:5px;font-size:12.5px;opacity:.68;letter-spacing:.3px}
+  .mast .meta{margin-left:auto;text-align:right;font-size:12px;line-height:1.7;opacity:.8}
+  .mast .meta b{font-weight:600;opacity:1}
+  .standards{max-width:1240px;margin:0 auto;padding:14px 32px 0;display:flex;flex-wrap:wrap;gap:8px}
+  .std{display:inline-flex;align-items:center;gap:8px;background:#fff;border:1px solid var(--line);border-radius:999px;padding:5px 12px 5px 7px;font-size:11.5px;color:var(--ink2)}
+  .std i{width:16px;height:16px;border-radius:50%;display:block}
+  .std b{color:var(--ink);font-weight:600}
+  .wrap{max-width:1240px;margin:0 auto;padding:22px 32px 56px}
+  .grid{display:flex;flex-wrap:wrap;gap:34px 22px}
+  .screen{width:360px}
+  .cap{width:360px;margin:11px auto 0;padding:0 4px}
+  .cap .t{font-size:13.5px;font-weight:700;color:var(--ink);letter-spacing:.2px;display:flex;align-items:center;gap:7px}
+  .cap .t .no{font-size:10.5px;font-weight:700;color:#fff;background:var(--navy);border-radius:5px;padding:1px 5px;letter-spacing:.4px}
+  .cap .t em{font-style:normal;font-weight:600;font-size:10.5px;color:var(--ink2);background:#fff;border:1px solid var(--line);padding:1px 7px;border-radius:999px;margin-left:auto}
+  .cap p{font-size:12px;color:var(--ink2);line-height:1.65;margin-top:5px}
+
+  /* ───────── phone shell ───────── */
+  .phone{position:relative;width:360px;height:760px;background:var(--bg);border-radius:30px;overflow:hidden;display:flex;flex-direction:column;box-shadow:0 0 0 1px #C6D0DF,0 24px 46px -24px rgba(8,27,51,.5)}
+  .sb{height:24px;display:flex;align-items:center;justify-content:space-between;padding:0 18px;flex:none;font-size:11px;font-weight:600;letter-spacing:.2px}
+  .sb .r{display:flex;align-items:center;gap:5px}
+  .sb.dark{background:var(--navy);color:#fff}
+  .sb.light{background:#fff;color:var(--ink)}
+  .ab{height:52px;display:flex;align-items:center;gap:4px;padding:0 6px;background:#fff;flex:none;border-bottom:1px solid var(--line)}
+  .ab h1{font-size:17px;font-weight:600;letter-spacing:.2px;flex:1;padding-left:2px}
+  .ab .ib{width:40px;height:40px;display:flex;align-items:center;justify-content:center;border-radius:12px;color:var(--ink)}
+  .ab .ta{height:40px;padding:0 11px;display:flex;align-items:center;gap:5px;font-size:13px;font-weight:600;color:var(--blue);white-space:nowrap}
+  .ab .sp{flex:1}
+  .content{flex:1;min-height:0;overflow:hidden;padding:12px 16px 0}
+  .cta{flex:none;background:#fff;border-top:1px solid var(--line);padding:9px 16px 11px;display:flex;gap:10px;align-items:center}
+  .btn{height:48px;border-radius:14px;font-size:15px;font-weight:600;letter-spacing:.2px;display:flex;align-items:center;justify-content:center;gap:6px}
+  .btn.pri{background:var(--navy);color:#fff;flex:1}
+  .btn.ghost{background:#fff;color:var(--navy);border:1px solid #C8D3E2;flex:0 0 112px}
+  .btn.dang{background:#fff;color:var(--bad);border:1px solid #E5BFBB;flex:1}
+  .btn.blue{background:var(--blue);color:#fff;flex:1}
+
+  /* ───────── shared app atoms ───────── */
+  .card{background:var(--card);border-radius:14px;box-shadow:0 0 0 1px var(--line);padding:12px 14px}
+  .stack>*+*{margin-top:10px}
+  .pill{display:inline-flex;align-items:center;gap:3px;font-size:10.5px;font-weight:600;padding:2px 8px;border-radius:999px;white-space:nowrap;line-height:1.5}
+  .pill.ok{background:var(--ok-bg);color:var(--ok)}
+  .pill.warn{background:var(--warn-bg);color:var(--warn)}
+  .pill.bad{background:var(--bad-bg);color:var(--bad)}
+  .pill.blue{background:#EAF2FD;color:#155CB5}
+  .pill.gray{background:#EEF1F6;color:var(--ink2)}
+  .badge{display:inline-flex;align-items:center;gap:4px;font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;letter-spacing:.3px;line-height:1.4}
+  .badge.warn{background:var(--warn-bg);color:var(--warn)}
+  .badge.bad{background:var(--bad-bg);color:var(--bad)}
+  .badge.ok{background:var(--ok-bg);color:var(--ok)}
+  .k{font-size:10.5px;font-weight:700;letter-spacing:1px;color:var(--ink3)}
+  .sect{display:flex;align-items:center;gap:8px;margin:14px 2px 7px}
+  .sect b{font-size:12px;font-weight:700;color:var(--ink2);letter-spacing:.4px}
+  .sect span{font-size:11px;color:var(--ink3);margin-left:auto}
+  .dot{display:inline-block;width:6px;height:6px;border-radius:50%;flex:none}
+  .dot.ok{background:var(--ok)} .dot.warn{background:var(--amber-bar)} .dot.bad{background:var(--bad)} .dot.gray{background:#B6C0CF}
+
+  /* ───────── S1 工作台 ───────── */
+  .hero{background:var(--navy);color:#fff;padding:8px 16px 24px;flex:none}
+  .hero-top{display:flex;align-items:center;gap:9px;height:30px}
+  .hero-top .mk{width:26px;height:26px;border-radius:7px;display:block}
+  .hero-top .bt{display:flex;align-items:center;gap:6px;font-size:16px;font-weight:700;letter-spacing:.3px}
+  .hero-top .bt i{font-style:normal;font-size:9.5px;font-weight:600;letter-spacing:.5px;background:rgba(255,255,255,.16);padding:2px 6px;border-radius:5px;color:#DCE7F6}
+  .hero-top .hic{width:22px;height:22px;margin-left:auto;opacity:.82}
+  .netcard{margin-top:12px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);border-radius:14px;padding:10px 12px}
+  .netrow{display:flex;align-items:center;gap:10px}
+  .netrow .wico{width:34px;height:34px;border-radius:10px;background:rgba(255,255,255,.12);display:flex;align-items:center;justify-content:center;flex:none}
+  .netinfo{flex:1;min-width:0;line-height:1.35}
+  .netinfo > b{display:block;font-size:14.5px;font-weight:600;letter-spacing:.2px}
+  .netinfo > .nisub{display:block;font-size:11px;color:rgba(255,255,255,.66);margin-top:2px;white-space:nowrap}
+  .switch{font-size:11px;font-weight:600;color:#DCE7F6;border:1px solid rgba(255,255,255,.3);border-radius:999px;padding:4px 10px;white-space:nowrap}
+  .netfoot{display:flex;gap:12px;margin-top:9px;padding-top:8px;border-top:1px solid rgba(255,255,255,.1);font-size:10.5px;color:rgba(255,255,255,.62)}
+  .netfoot span{white-space:nowrap}
+  .sheet{flex:1;min-height:0;display:flex;flex-direction:column;background:var(--bg);border-radius:20px 20px 0 0;margin-top:-15px;padding:12px 16px 0;position:relative}
+  .wo{padding:11px 12px;border-left:3px solid var(--blue)}
+  .worow{display:flex;align-items:center;gap:7px}
+  .worow .rescan{margin-left:auto;display:flex;align-items:center;gap:3px;font-size:11.5px;font-weight:600;color:var(--blue)}
+  .wotitle{font-size:15px;font-weight:600;margin-top:6px;letter-spacing:.1px}
+  .wosub{font-size:11.5px;color:var(--ink2);margin-top:2px}
+  .wosub b{font-weight:700;color:var(--ink)}
+  .act{display:flex;align-items:center;gap:12px;padding:13px 12px}
+  .ictile{width:44px;height:44px;border-radius:12px;background:#E8EEF7;color:var(--navy);display:flex;align-items:center;justify-content:center;flex:none}
+  .ictile.sm{width:34px;height:34px;border-radius:10px}
+  .actb{flex:1;min-width:0}
+  .actt{font-size:15.5px;font-weight:600;display:flex;align-items:center;gap:4px}
+  .actt .chev{margin-left:auto;color:var(--ink3);width:18px;height:18px}
+  .acts{font-size:11.5px;color:var(--ink2);margin-top:1px}
+  .last{font-size:10.5px;color:var(--ink2);margin-top:6px;display:flex;align-items:center;gap:5px}
+  .slim{display:flex;align-items:center;gap:10px;padding:11px 12px}
+  .slimb{flex:1;min-width:0;line-height:1.35}
+  .slimb b{font-size:13.5px;font-weight:600;display:block}
+  .slimb span{font-size:10.5px;color:var(--ink2);display:block;margin-top:1px}
+  .slim .chev{color:var(--ink3);width:18px;height:18px}
+  .hrow{display:flex;align-items:baseline;margin:14px 2px 7px}
+  .hrow b{font-size:12.5px;font-weight:700;color:var(--ink2);letter-spacing:.3px}
+  .hrow .more{margin-left:auto;font-size:11.5px;color:var(--blue);font-weight:600}
+  .list{padding:0 12px}
+  .lrow{display:flex;align-items:center;gap:10px;padding:10px 0}
+  .lrow+.lrow{border-top:1px solid var(--line2)}
+  .lrow .lic{width:30px;height:30px;border-radius:9px;background:#F1F4F9;color:var(--ink2);display:flex;align-items:center;justify-content:center;flex:none}
+  .lrow .lb{flex:1;min-width:0;line-height:1.35}
+  .lrow .lb b{display:block;font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .lrow .lb span{display:block;font-size:10.5px;color:var(--ink3);margin-top:1px}
+  .tabbar{flex:none;height:56px;background:#fff;border-top:1px solid var(--line);display:flex;padding-bottom:2px}
+  .tab{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:10.5px;font-weight:600;color:var(--ink3)}
+  .tab.on{color:var(--navy)}
+  .tab svg{width:22px;height:22px}
+
+  /* ───────── S2 WiFi 体检 ───────── */
+  .verdict{padding:13px 14px 12px}
+  .vrow{display:flex;align-items:center;gap:8px}
+  .vrow .vmeta{margin-left:auto;font-size:11px;color:var(--ink3);font-weight:600}
+  .verdict h2{font-size:20px;font-weight:700;line-height:1.3;letter-spacing:.1px;margin-top:8px}
+  .verdict p{font-size:11.5px;color:var(--ink2);line-height:1.5;margin-top:5px}
+  .vconn{margin-top:10px;padding-top:9px;border-top:1px solid var(--line2)}
+  .cgrid{display:grid;grid-template-columns:repeat(4,1fr);margin-top:8px}
+  .cgrid>div{border-left:1px solid var(--line2);padding-left:9px}
+  .cgrid>div:first-child{border-left:0;padding-left:0}
+  .cgrid b{display:block;font-size:16px;font-weight:700;line-height:1.2;letter-spacing:-.2px}
+  .cgrid b small{font-size:10px;font-weight:600;color:var(--ink3);margin-left:2px;letter-spacing:0}
+  .cgrid span{display:block;font-size:10px;color:var(--ink3);margin-top:3px}
+  .ctop{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--ink2)}
+  .ctop b{font-weight:600;color:var(--ink)}
+  .ctop .r{margin-left:auto;font-size:10.5px;color:var(--ink3)}
+  .chart{padding:11px 12px 10px}
+  .ctitle{display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700;color:var(--ink)}
+  .ctitle .lg{margin-left:auto;display:flex;gap:10px;font-size:9.5px;font-weight:500;color:var(--ink2)}
+  .lg i{display:inline-block;width:7px;height:7px;border-radius:2px;margin-right:3px;vertical-align:0}
+  .bars{display:flex;align-items:flex-end;height:98px;margin-top:7px;padding:0 1px}
+  .bcol{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%}
+  .bcol .cnt{font-size:9px;color:var(--ink3);margin-bottom:2px;line-height:1}
+  .bcol .bar{width:13px;border-radius:3px 3px 1px 1px;background:#CBD8EA}
+  .bcol.cur .bar{background:var(--amber-bar)}
+  .bcol.cur .cnt{color:var(--amber-bar);font-weight:700}
+  .bcol.rec .bar{background:var(--ok)}
+  .bcol.rec .cnt{color:var(--ok);font-weight:700}
+  .bcol .ch{font-size:9px;color:var(--ink3);margin-top:4px;line-height:1}
+  .bcol.cur .ch{color:var(--amber-bar);font-weight:700}
+  .bcol.rec .ch{color:var(--ok);font-weight:700}
+  .chint{margin-top:7px;background:#F3F6FA;border-radius:8px;padding:5px 9px;font-size:10.5px;color:var(--ink2);line-height:1.45}
+  .chint b{font-weight:600;color:var(--ink)}
+  .aprow{display:flex;align-items:center;gap:8px;padding:6px 0}
+  .aprow+.aprow{border-top:1px solid var(--line2)}
+  .aprow .apn{flex:1;min-width:0;line-height:1.3}
+  .aprow .apn b{display:block;font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .aprow .apn span{font-size:10px;color:var(--ink3)}
+  .sbar{display:flex;align-items:flex-end;gap:2px;height:14px;flex:none}
+  .sbar i{width:3px;border-radius:1px;background:#D5DDE9;display:block}
+  .sbar i:nth-child(1){height:4px}.sbar i:nth-child(2){height:7px}.sbar i:nth-child(3){height:10px}.sbar i:nth-child(4){height:14px}
+  .sbar i.f{background:var(--navy)}
+  .aprow .rssi{width:58px;text-align:right;font-size:11.5px;font-weight:600;flex:none}
+
+  /* ───────── S3 选套餐 ───────── */
+  .steps{display:flex;align-items:center;gap:6px;padding:2px 2px 0}
+  .step{display:flex;align-items:center;gap:6px;font-size:11.5px;font-weight:600;color:var(--ink3)}
+  .step i{width:20px;height:20px;border-radius:50%;background:#E6EAF1;color:var(--ink2);font-style:normal;font-size:10.5px;font-weight:700;display:flex;align-items:center;justify-content:center}
+  .step.on{color:var(--ink)}
+  .step.on i{background:var(--navy);color:#fff}
+  .stepline{flex:1;height:1px;background:#D8DFEA}
+  .ctx{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--ink2);margin-top:10px;background:#fff;border:1px solid var(--line);border-radius:10px;padding:7px 10px}
+  .ctx b{font-weight:600;color:var(--ink)}
+  .ctx .pill{margin-left:auto}
+  .chips{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+  .chip{height:44px;border-radius:12px;border:1px solid #D3DBE7;background:#fff;display:flex;align-items:center;justify-content:center;gap:4px;font-size:15px;font-weight:700;letter-spacing:.2px;color:var(--ink)}
+  .chip small{font-size:10.5px;font-weight:600;color:inherit;opacity:.7}
+  .chip.on{background:var(--navy);border-color:var(--navy);color:#fff}
+  .hint{font-size:10.5px;color:var(--ink3);line-height:1.55;margin-top:7px;padding:0 2px}
+  .hint b{color:var(--ink2);font-weight:600}
+  .opt{display:flex;align-items:center;gap:10px;background:#fff;border:1px solid var(--line);border-radius:13px;padding:10px 12px}
+  .opt+.opt{margin-top:8px}
+  .opt .radio{width:18px;height:18px;border-radius:50%;border:2px solid #BFC9D8;flex:none;display:flex;align-items:center;justify-content:center}
+  .opt.on{border-color:var(--navy);box-shadow:inset 0 0 0 1px var(--navy);background:#FBFCFE}
+  .opt.on .radio{border-color:var(--navy)}
+  .opt.on .radio::after{content:"";width:8px;height:8px;border-radius:50%;background:var(--navy)}
+  .opt.off{background:#FAFBFD}
+  .optb{flex:1;min-width:0;line-height:1.35}
+  .optb .ot{display:flex;align-items:center;gap:6px;font-size:13.5px;font-weight:600}
+  .optb .ot .pill{margin-left:auto}
+  .optb .os{display:block;font-size:10.5px;color:var(--ink2);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .tip{display:flex;gap:8px;background:#EEF5FE;border-radius:12px;padding:9px 11px;font-size:11px;color:#1D3F6E;line-height:1.55;margin-top:12px}
+  .tip svg{color:#1A6FD4;margin-top:1px}
+  .tip b{font-weight:600}
+
+  /* ───────── S4 测速中 ───────── */
+  .medrow{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--ink2)}
+  .medrow b{font-size:12px;font-weight:600;color:var(--ink)}
+  .medrow .pill{margin-left:auto}
+  .gaugewrap{position:relative;display:flex;justify-content:center;margin-top:12px}
+  .gaugewrap svg.g{width:252px;height:143px;display:block}
+  .gval{position:absolute;left:0;right:0;bottom:5px;text-align:center}
+  .gval .num{font-size:34px;font-weight:700;letter-spacing:-1px;line-height:1}
+  .gval .num small{font-size:12px;font-weight:600;letter-spacing:0;margin-left:2px;color:var(--ink2)}
+  .gval .lab{font-size:11.5px;color:var(--ink2);margin-top:4px;font-weight:600;letter-spacing:.3px}
+  .phase{margin-top:10px;text-align:center}
+  .phase .pt{font-size:11px;color:var(--ink2)}
+  .phase .pt b{font-weight:600;color:var(--ink)}
+  .pbar{height:4px;border-radius:2px;background:#E3E8F1;margin:7px 34px 0;overflow:hidden}
+  .pbar i{display:block;height:100%;width:62%;background:var(--navy);border-radius:2px}
+  .m3{display:grid;grid-template-columns:repeat(3,1fr);margin-top:12px;background:#fff;border-radius:14px;box-shadow:0 0 0 1px var(--line);padding:10px 0}
+  .m3>div{text-align:center;border-left:1px solid var(--line2)}
+  .m3>div:first-child{border-left:0}
+  .m3 b{display:block;font-size:16px;font-weight:700;line-height:1.2}
+  .m3 b small{font-size:10px;font-weight:600;color:var(--ink3);margin-left:2px}
+  .m3 span{display:block;font-size:10px;color:var(--ink3);margin-top:3px}
+  .rt{padding:11px 12px 8px;margin-top:10px}
+  .rt svg{width:100%;height:auto;display:block;margin-top:6px}
+  .footnote{display:flex;gap:6px;align-items:flex-start;font-size:10.5px;color:var(--ink3);line-height:1.55;margin-top:10px;padding:0 2px}
+
+  /* ───────── S5 结论 ───────── */
+  .reshead{display:flex;align-items:center;gap:8px}
+  .reshead .rmeta{margin-left:auto;font-size:10.5px;color:var(--ink3);font-weight:600}
+  .bignum{display:flex;align-items:baseline;gap:5px;margin-top:11px}
+  .bignum b{font-size:36px;font-weight:700;letter-spacing:-1px;line-height:1}
+  .bignum span{font-size:12.5px;font-weight:600;color:var(--ink2)}
+  .bignum em{margin-left:auto;font-style:normal;font-size:11px;color:var(--ink2);text-align:right;line-height:1.45}
+  .bignum em b{font-size:11.5px;font-weight:700;color:var(--bad);letter-spacing:0;display:block}
+  .meter{position:relative;height:8px;border-radius:4px;background:#E9EDF3;margin-top:12px}
+  .meter i{position:absolute;left:0;top:0;bottom:0;width:85.7%;border-radius:4px;background:var(--bad)}
+  .meter .tick{position:absolute;left:90%;top:-3px;bottom:-3px;width:2px;background:var(--ink);border-radius:1px}
+  .meter .tlab{position:absolute;left:90%;top:-17px;transform:translateX(-50%);font-size:9.5px;font-weight:700;color:var(--ink);white-space:nowrap}
+  .mcap{font-size:10.5px;color:var(--ink2);margin-top:11px;line-height:1.5}
+  .m2{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+  .mc{background:#fff;border-radius:13px;box-shadow:0 0 0 1px var(--line);padding:9px 11px}
+  .mc .l{display:flex;align-items:center;font-size:10.5px;color:var(--ink3);font-weight:600;letter-spacing:.3px}
+  .mc .l .pill{margin-left:auto}
+  .mc b{display:block;font-size:17px;font-weight:700;margin-top:4px;line-height:1.2}
+  .mc b small{font-size:10px;font-weight:600;color:var(--ink3);margin-left:2px}
+  .mc span{display:block;font-size:10px;color:var(--ink2);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .attrib{margin-top:10px;background:#FFFBF3;border:1px solid #F0DFBE;border-left:3px solid var(--amber-bar);border-radius:12px;padding:10px 12px}
+  .attrib b{display:block;font-size:12.5px;font-weight:700;color:#6B3F00}
+  .attrib p{font-size:11px;color:#5B4A2C;line-height:1.58;margin-top:4px}
+  .attrib a{display:inline-block;font-size:11px;font-weight:600;color:var(--blue);margin-top:5px;text-decoration:none}
+  .metaline{display:flex;gap:10px;font-size:10px;color:var(--ink3);margin-top:9px;padding:0 2px}
+
+  /* ───────── S6 报告 ───────── */
+  .doc{background:#fff;border-radius:6px;overflow:hidden;box-shadow:0 0 0 1px var(--line),0 8px 20px -14px rgba(11,37,69,.35)}
+  .docmast{background:var(--navy);color:#fff;padding:9px 12px;display:flex;align-items:center;gap:7px}
+  .docmast .dkk{width:20px;height:20px;border-radius:5px;display:block}
+  .docmast b{font-size:12px;font-weight:600;letter-spacing:.3px}
+  .docmast span{margin-left:auto;font-size:9px;opacity:.7;letter-spacing:.4px}
+  .docbody{padding:11px 12px 10px}
+  .dg{display:grid;grid-template-columns:1fr 1fr;gap:7px 10px}
+  .dg>div span{display:block;font-size:9.5px;color:var(--ink3);letter-spacing:.4px}
+  .dg>div b{display:block;font-size:11.5px;font-weight:600;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .dsec{font-size:9.5px;font-weight:700;letter-spacing:1.2px;color:var(--navy-2);margin:11px 0 5px;padding-bottom:4px;border-bottom:1px solid var(--line)}
+  .dconcl{font-size:12.5px;font-weight:600;line-height:1.5}
+  .dsub{font-size:10.5px;color:var(--ink2);line-height:1.5;margin-top:3px}
+  .dtable{margin-top:2px}
+  .dtr{display:flex;align-items:center;font-size:11px;padding:5.5px 0;border-bottom:1px solid var(--line2)}
+  .dtr:last-child{border-bottom:0}
+  .dtr .dl{color:var(--ink2);flex:1}
+  .dtr .dv{font-weight:600;text-align:right}
+  .dtr .ds{width:60px;text-align:right;font-size:10px;font-weight:600;color:var(--ink3)}
+  .dtr .ds.bad{color:var(--bad)}
+  .dtr .ds.warn{color:var(--warn)}
+  .dtr .ds.ok{color:var(--ok)}
+  .dnote{font-size:10.5px;color:var(--ink2);line-height:1.55;background:#F6F8FB;border-radius:6px;padding:6px 8px;margin-top:4px}
+  .dfoot{font-size:9px;color:var(--ink3);line-height:1.55;margin-top:9px;padding-top:6px;border-top:1px solid var(--line2)}
+
+  /* ───────── S7 盯障 ───────── */
+  .mon{background:var(--navy);color:#fff;border-radius:14px;padding:12px 14px}
+  .mon .r1{display:flex;align-items:baseline;gap:8px}
+  .mon .r1 b{font-size:26px;font-weight:700;letter-spacing:-.5px;line-height:1}
+  .mon .r1 span{font-size:11px;opacity:.65}
+  .mon .r1 em{margin-left:auto;font-style:normal;font-size:11px;opacity:.72}
+  .mon .mtrack{height:4px;border-radius:2px;background:rgba(255,255,255,.2);margin-top:10px;overflow:hidden}
+  .mon .mtrack i{display:block;height:100%;width:42%;background:#fff;border-radius:2px}
+  .mon .r3{font-size:10.5px;opacity:.62;margin-top:8px}
+  .notice{display:flex;align-items:center;gap:7px;background:#EAF2FD;color:#1D3F6E;border-radius:10px;padding:7px 10px;font-size:10.5px;margin-top:9px;line-height:1.45}
+  .monchart{margin-top:10px;padding:11px 12px 8px}
+  .monchart svg{width:100%;height:auto;display:block;margin-top:5px}
+  .ev{margin-top:10px}
+  .evrow{display:flex;gap:9px;padding:9px 0}
+  .evrow+.evrow{border-top:1px solid var(--line2)}
+  .evrow .et{width:7px;height:7px;border-radius:50%;margin-top:4px;flex:none}
+  .evb{flex:1;min-width:0}
+  .evb .eh{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600}
+  .evb .eh .pill{margin-left:auto}
+  .evb .es{font-size:10.5px;color:var(--ink2);margin-top:2px;line-height:1.45}
+  .evhead{display:flex;align-items:baseline;margin:12px 2px 0}
+  .evhead b{font-size:12.5px;font-weight:700;color:var(--ink2)}
+  .evhead span{margin-left:auto;font-size:10.5px;color:var(--ink3)}
+
+  /* ───────── S8 我的 ───────── */
+  .dev{display:flex;align-items:center;gap:11px}
+  .dev .dt{width:42px;height:42px;border-radius:12px;background:#E8EEF7;color:var(--navy);display:flex;align-items:center;justify-content:center;flex:none}
+  .dev .db{flex:1;min-width:0;line-height:1.35}
+  .dev .db b{font-size:14.5px;font-weight:600;display:block}
+  .dev .db span{font-size:10.5px;color:var(--ink2);display:block;margin-top:2px}
+  .dev .ver{font-size:10.5px;font-weight:700;color:var(--ink2);background:#F1F4F9;padding:3px 8px;border-radius:999px;flex:none}
+  .devfoot{display:flex;align-items:center;gap:6px;font-size:10.5px;color:var(--ink3);margin-top:8px;padding-top:8px;border-top:1px solid var(--line2)}
+  .grp{background:#fff;border-radius:14px;box-shadow:0 0 0 1px var(--line);padding:0 13px}
+  .grow{display:flex;align-items:center;gap:9px;padding:8px 0;font-size:12.5px}
+  .grow+.grow{border-top:1px solid var(--line2)}
+  .grow .gn{flex:1;min-width:0;line-height:1.35}
+  .grow .gn b{font-weight:600;display:block;font-size:12.5px}
+  .grow .gn span{font-size:10px;color:var(--ink3);display:block;margin-top:1px}
+  .grow .st{font-size:11px;font-weight:600;color:var(--ink2);white-space:nowrap}
+  .grow .st.ok{color:var(--ok)}
+  .grow .st.warn{color:var(--warn)}
+  .grow .go{font-size:11px;font-weight:600;color:var(--blue);white-space:nowrap}
+  .grow .val{font-size:11.5px;color:var(--ink3);white-space:nowrap}
+  .warnstrip{display:flex;gap:7px;align-items:flex-start;background:#FFFBF3;border:1px solid #F0DFBE;border-radius:10px;padding:8px 10px;font-size:10.5px;color:#5B4A2C;line-height:1.5;margin-top:8px}
+  .warnstrip svg{color:var(--amber-bar);margin-top:1px}
+  .about{font-size:10.5px;color:var(--ink3);line-height:1.6;margin-top:9px;padding:0 3px}
+
+  /* ───────── spec sheet ───────── */
+  .spec{margin-top:46px;background:#fff;border-radius:18px;box-shadow:0 0 0 1px var(--line);padding:22px 24px 24px}
+  .spec h3{font-size:15px;font-weight:700;letter-spacing:.3px;display:flex;align-items:center;gap:8px}
+  .spec h3 i{display:inline-block;width:4px;height:14px;background:var(--navy);border-radius:2px}
+  .specgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:22px 26px;margin-top:16px}
+  .spec h4{font-size:11px;font-weight:700;letter-spacing:1px;color:var(--ink3);margin-bottom:9px}
+  .sw{display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--ink2);margin-bottom:6px}
+  .sw i{width:18px;height:18px;border-radius:5px;flex:none;box-shadow:inset 0 0 0 1px rgba(11,37,69,.12)}
+  .sw b{color:var(--ink);font-weight:600;margin-left:auto;font-size:10.5px;color:var(--ink3);font-family:Consolas,monospace}
+  .ts{display:flex;align-items:baseline;gap:10px;padding:4px 0;border-bottom:1px dashed var(--line2)}
+  .ts span{font-size:10px;color:var(--ink3);margin-left:auto;white-space:nowrap}
+  .rules{font-size:11.5px;color:var(--ink2);line-height:1.7;padding-left:16px}
+  .rules li{margin-bottom:2px}
+  .rulebox{display:flex;gap:8px;font-size:11.5px;color:var(--ink2);line-height:1.6;margin-bottom:7px}
+  .rulebox b{display:inline-block;min-width:56px;font-weight:600;color:var(--ink)}
+</style>
+</head>
+<body>
+
+<!-- ══════════ icon sprite ══════════ -->
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none">
+  <symbol id="i-mark" viewBox="0 0 256 256">
+    <rect x="8" y="8" width="240" height="240" rx="56" fill="#0B2545"/>
+    <path d="M74.3 181.7A76 76 0 1 1 181.7 181.7" fill="none" stroke="#FFFFFF" stroke-opacity=".18" stroke-width="16" stroke-linecap="round"/>
+    <path d="M74.3 181.7A76 76 0 1 1 181.7 181.7" fill="none" stroke="#22C55E" stroke-width="16" stroke-linecap="round" stroke-dasharray="268 358"/>
+    <circle cx="198" cy="99" r="11" fill="#FFFFFF"/>
+    <path d="M100 130l20 20 38-44" fill="none" stroke="#FFFFFF" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="i-wifi" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 9.2a14.5 14.5 0 0 1 18.8 0"/><path d="M5.6 12.6a10 10 0 0 1 12.8 0"/><path d="M8.8 16a5.2 5.2 0 0 1 6.4 0"/><circle cx="12" cy="19" r="1.15" fill="currentColor" stroke="none"/></g></symbol>
+  <symbol id="i-speed" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 17.5a9 9 0 1 1 15.6 0"/><path d="M12 14.2l3.6-3.6"/><circle cx="12" cy="14.4" r="1.35" fill="currentColor" stroke="none"/></g></symbol>
+  <symbol id="i-pulse" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12.5h4l2.4-6 4.2 12 2.6-6h5.8"/></g></symbol>
+  <symbol id="i-doc" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3.5h7l4 4v13H7z"/><path d="M14 3.5v4h4"/><path d="M10 12h5M10 15.5h5"/></g></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7.5h9M18.5 7.5H20M4 16.5h1.5M11 16.5h9"/><circle cx="15.8" cy="7.5" r="2.2"/><circle cx="8.2" cy="16.5" r="2.2"/></g></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></g></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></g></symbol>
+  <symbol id="i-scan" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16"/><path d="M4 12h16"/></g></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19.5 11a7.7 7.7 0 1 0-2.2 6.1"/><path d="M19.5 5.5V11h-5.4"/></g></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V4M8 7.5L12 3.5l4 4"/><path d="M5 13v5.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V13"/></g></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.8"/><path d="M12 11v5.2"/><circle cx="12" cy="7.9" r=".9" fill="currentColor" stroke="none"/></g></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 16.5V11a6 6 0 1 1 12 0v5.5l1.8 2H4.2z"/><path d="M10 21a2.1 2.1 0 0 0 4 0"/></g></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.6l4.4 4.4L19 7.4"/></g></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5l8.6 14.5H3.4z"/><path d="M12 10v4.2"/><circle cx="12" cy="16.7" r=".85" fill="currentColor" stroke="none"/></g></symbol>
+  <symbol id="i-pda" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="3" width="10" height="18" rx="2.2"/><path d="M10.8 17.5h2.4"/><path d="M9.5 6.5h5"/></g></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8.2" r="3.6"/><path d="M5 20a7 7 0 0 1 14 0"/></g></symbol>
+  <symbol id="i-sig" viewBox="0 0 16 12"><g fill="currentColor"><rect x="0" y="8" width="2.6" height="4" rx=".5"/><rect x="4.2" y="5.6" width="2.6" height="6.4" rx=".5"/><rect x="8.4" y="3" width="2.6" height="9" rx=".5"/><rect x="12.6" y=".5" width="2.6" height="11.5" rx=".5"/></g></symbol>
+  <symbol id="i-bat" viewBox="0 0 26 12"><g fill="none" stroke="currentColor" stroke-width="1.2"><rect x="1" y="1.2" width="21" height="9.6" rx="2.4"/><rect x="2.8" y="3" width="15.5" height="6" rx="1.2" fill="currentColor" stroke="none"/></g><rect x="23.4" y="4" width="1.8" height="4" rx=".8" fill="currentColor"/></symbol>
+</svg>
+
+<!-- ══════════ board header ══════════ -->
+<header class="mast">
+  <div class="mast-in">
+    <svg class="mark" viewBox="0 0 256 256"><use href="#i-mark"/></svg>
+    <div>
+      <h1>NetPulse Mobile<span>PDA 安卓客户端 · 静态数据稿 v1</span></h1>
+      <div class="sub">结论先行 · 现场体检 / 测速达标 / 报告 · 沿用桌面色板与判级口径 v1.28.2</div>
+    </div>
+    <div class="meta"><b>2026-12-17</b><br>360 × 760 dp · 基准 720×1280 · 全静态 mock 数据</div>
+  </div>
+</header>
+<div class="standards">
+  <span class="std"><i style="background:#0B2545"></i><b>主操作</b> #0B2545</span>
+  <span class="std"><i style="background:#1A6FD4"></i><b>链接</b> #1A6FD4</span>
+  <span class="std"><i style="background:#1B6E44"></i><b>达标</b> #1B6E44</span>
+  <span class="std"><i style="background:#B3261E"></i><b>未达标</b> #B3261E</span>
+  <span class="std"><i style="background:#B45309"></i><b>提醒</b> #B45309</span>
+  <span class="std"><i style="background:#F5F7FA;box-shadow:inset 0 0 0 1px #E7ECF4"></i><b>页面底</b> #F5F7FA</span>
+  <span class="std"><b>触控 ≥ 48dp</b> · 左右边距 16dp · 卡片圆角 14dp</span>
+</div>
+
+<main class="wrap">
+<div class="grid">
+
+  <!-- ══════════ S1 工作台 ══════════ -->
+  <div class="screen">
+    <div class="phone">
+      <div class="sb dark">
+        <span class="n">09:41</span>
+        <span class="r">
+          <svg class="ic" width="14" height="11" viewBox="0 0 16 12" style="color:#fff"><use href="#i-sig"/></svg>
+          <svg class="ic" width="13" height="13" viewBox="0 0 24 24"><use href="#i-wifi"/></svg>
+          <svg class="ic" width="24" height="11" viewBox="0 0 26 12" style="color:#fff"><use href="#i-bat"/></svg>
+        </span>
+      </div>
+      <div class="hero">
+        <div class="hero-top">
+          <svg class="mk" viewBox="0 0 256 256"><use href="#i-mark"/></svg>
+          <span class="bt">NetPulse <i>现场版</i></span>
+          <svg class="ic hic" viewBox="0 0 24 24"><use href="#i-sliders"/></svg>
+        </div>
+        <div class="netcard">
+          <div class="netrow">
+            <span class="wico"><svg class="ic" width="20" height="20" viewBox="0 0 24 24"><use href="#i-wifi"/></svg></span>
+            <div class="netinfo">
+              <b>ChinaNet-8A2C</b>
+              <span class="nisub">WiFi 5G · 信道 149 · <span class="n">-58</span> dBm</span>
+            </div>
+            <span class="switch">切换</span>
+          </div>
+          <div class="netfoot">
+            <span>网关 <span class="n">192.168.1.1</span></span>
+            <span>出口 <span class="n">203.0.113.44</span></span>
+            <span>未接网线</span>
+          </div>
+        </div>
+      </div>
+      <div class="sheet">
+        <div class="card wo">
+          <div class="worow">
+            <span class="k">当前工单</span>
+            <span class="pill ok">已扫码</span>
+            <span class="rescan"><svg class="ic" width="15" height="15" viewBox="0 0 24 24"><use href="#i-scan"/></svg>重扫</span>
+          </div>
+          <div class="wotitle">张先生 · 良渚街道 · 逸景湾</div>
+          <div class="wosub">宽带账号 <span class="n">0571****8821</span> · 套餐 <b>500M</b></div>
+        </div>
+
+        <div class="stack" style="margin-top:10px">
+          <div class="card act">
+            <div class="ictile"><svg class="ic" width="24" height="24" viewBox="0 0 24 24"><use href="#i-wifi"/></svg></div>
+            <div class="actb">
+              <div class="actt">WiFi 现场体检 <svg class="ic chev" viewBox="0 0 24 24"><use href="#i-chev"/></svg></div>
+              <div class="acts">信道拥堵 · 信号强度 · AP 干扰</div>
+              <div class="last"><i class="dot warn"></i>上次 10:05 · 2.4G 信道 6 拥堵（8 个 AP）</div>
+            </div>
+          </div>
+          <div class="card act">
+            <div class="ictile"><svg class="ic" width="24" height="24" viewBox="0 0 24 24"><use href="#i-speed"/></svg></div>
+            <div class="actb">
+              <div class="actt">测速达标判定 <svg class="ic chev" viewBox="0 0 24 24"><use href="#i-chev"/></svg></div>
+              <div class="acts">选套餐档位 → 测速 → 直接判达标</div>
+              <div class="last"><i class="dot bad"></i>上次 10:12 · 428.6 / 500 Mbps 未达标</div>
+            </div>
+          </div>
+          <div class="card slim">
+            <div class="ictile sm"><svg class="ic" width="20" height="20" viewBox="0 0 24 24"><use href="#i-pulse"/></svg></div>
+            <div class="slimb"><b>持续盯障</b><span>30 分钟抓偶发掉线 · 前台服务常驻</span></div>
+            <span class="pill gray">二期</span>
+            <svg class="ic chev" viewBox="0 0 24 24"><use href="#i-chev"/></svg>
+          </div>
+        </div>
+
+        <div class="hrow"><b>最近报告</b><span class="more">全部 ›</span></div>
+        <div class="card list">
+          <div class="lrow">
+            <span class="lic"><svg class="ic" width="17" height="17" viewBox="0 0 24 24"><use href="#i-doc"/></svg></span>
+            <span class="lb"><b>宽带现场检测报告 · 张先生</b><span>12-17 10:12 · WiFi 5G · 500M</span></span>
+            <span class="pill bad">未达标</span>
+          </div>
+          <div class="lrow">
+            <span class="lic"><svg class="ic" width="17" height="17" viewBox="0 0 24 24"><use href="#i-wifi"/></svg></span>
+            <span class="lb"><b>WiFi 现场体检 · 良渚街道</b><span>12-17 10:05 · 2.4 GHz · 14 个 AP</span></span>
+            <span class="pill warn">建议优化</span>
+          </div>
+        </div>
+      </div>
+      <div class="tabbar">
+        <div class="tab on"><svg viewBox="0 0 24 24"><use href="#i-speed"/></svg>工作台</div>
+        <div class="tab"><svg viewBox="0 0 24 24"><use href="#i-doc"/></svg>报告</div>
+        <div class="tab"><svg viewBox="0 0 24 24"><use href="#i-user"/></svg>我的</div>
+      </div>
+    </div>
+    <div class="cap">
+      <div class="t"><span class="no">S1</span>工作台 · 首页<em>一期</em></div>
+      <p>入口只留两个主操作：WiFi 体检 / 测速达标。工单靠扫码头带入，每张卡片回显「上次结论」，打开就知道下一步点哪。</p>
+    </div>
+  </div>
+
+  <!-- ══════════ S2 WiFi 现场体检 ══════════ -->
+  <div class="screen">
+    <div class="phone">
+      <div class="sb light">
+        <span class="n">09:43</span>
+        <span class="r">
+          <svg class="ic" width="14" height="11" viewBox="0 0 16 12" style="color:#13202F"><use href="#i-sig"/></svg>
+          <svg class="ic" width="13" height="13" viewBox="0 0 24 24"><use href="#i-wifi"/></svg>
+          <svg class="ic" width="24" height="11" viewBox="0 0 26 12" style="color:#13202F"><use href="#i-bat"/></svg>
+        </span>
+      </div>
+      <div class="ab" style="border-bottom-color:#fff">
+        <span class="ib"><svg class="ic" width="22" height="22" viewBox="0 0 24 24"><use href="#i-back"/></svg></span>
+        <h1>WiFi 现场体检</h1>
+        <span class="ta"><svg class="ic" width="16" height="16" viewBox="0 0 24 24"><use href="#i-refresh"/></svg>重扫</span>
+      </div>
+      <div class="content">
+        <div class="card verdict">
+          <div class="vrow">
+            <span class="badge warn"><svg class="ic" width="12" height="12" viewBox="0 0 24 24"><use href="#i-warn"/></svg>建议优化</span>
+            <span class="vmeta">2.4 GHz · 14 个 AP</span>
+          </div>
+          <h2>信号良好，但信道 6 有 8 个 AP 争抢</h2>
+          <p>改到信道 11 可避开 6 个同邻频 AP · 5G 频段空闲优先连</p>
+          <div class="vconn">
+            <div class="ctop">
+              <b>当前连接</b>
+              <span class="r">ChinaNet-8A2C · 2.4 GHz</span>
+            </div>
+            <div class="cgrid">
+              <div><b class="n">-58<small>dBm</small></b><span>信号 · 良好</span></div>
+              <div><b class="n">6</b><span>信道</span></div>
+              <div><b class="n">144<small>Mbps</small></b><span>协商速率</span></div>
+              <div><b class="n">20<small>MHz</small></b><span>频宽</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card chart" style="margin-top:10px">
+          <div class="ctitle">2.4 GHz 信道拥堵
+            <span class="lg"><span><i style="background:#B45309"></i>当前 6</span><span><i style="background:#1B6E44"></i>建议 11</span><span><i style="background:#CBD8EA"></i>其他</span></span>
+          </div>
+          <div class="bars">
+            <div class="bcol"><span class="cnt">4</span><div class="bar" style="height:30px"></div><span class="ch">1</span></div>
+            <div class="bcol"><span class="cnt">5</span><div class="bar" style="height:38px"></div><span class="ch">2</span></div>
+            <div class="bcol"><span class="cnt">5</span><div class="bar" style="height:38px"></div><span class="ch">3</span></div>
+            <div class="bcol"><span class="cnt">6</span><div class="bar" style="height:45px"></div><span class="ch">4</span></div>
+            <div class="bcol"><span class="cnt">7</span><div class="bar" style="height:52px"></div><span class="ch">5</span></div>
+            <div class="bcol cur"><span class="cnt">8</span><div class="bar" style="height:60px"></div><span class="ch">6</span></div>
+            <div class="bcol"><span class="cnt">6</span><div class="bar" style="height:45px"></div><span class="ch">7</span></div>
+            <div class="bcol"><span class="cnt">5</span><div class="bar" style="height:38px"></div><span class="ch">8</span></div>
+            <div class="bcol"><span class="cnt">4</span><div class="bar" style="height:30px"></div><span class="ch">9</span></div>
+            <div class="bcol"><span class="cnt">3</span><div class="bar" style="height:22px"></div><span class="ch">10</span></div>
+            <div class="bcol rec"><span class="cnt">2</span><div class="bar" style="height:15px"></div><span class="ch">11</span></div>
+            <div class="bcol"><span class="cnt">1</span><div class="bar" style="height:8px"></div><span class="ch">12</span></div>
+            <div class="bcol"><span class="cnt">1</span><div class="bar" style="height:8px"></div><span class="ch">13</span></div>
+          </div>
+          <div class="chint"><b>加权：</b>同频 1 · 邻频 0.5 · 1/6/11 互不重叠 · 5G 仅 3 个 AP</div>
+        </div>
+
+        <div class="sect" style="margin-top:10px"><b>周边 AP · 按信号强度</b><span>显示 3 / 14</span></div>
+        <div class="card" style="padding:2px 14px">
+          <div class="aprow">
+            <span class="apn"><b>TP-LINK_8A2C</b><span>信道 6 · 20 MHz</span></span>
+            <span class="sbar"><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i></span>
+            <span class="rssi n">-54 dBm</span>
+            <span class="pill bad">同频</span>
+          </div>
+          <div class="aprow">
+            <span class="apn"><b>HUAWEI-4E2A</b><span>信道 6 · 20 MHz</span></span>
+            <span class="sbar"><i class="f"></i><i class="f"></i><i></i><i></i></span>
+            <span class="rssi n">-67 dBm</span>
+            <span class="pill warn">同频</span>
+          </div>
+          <div class="aprow">
+            <span class="apn"><b>CMCC-7F10</b><span>信道 11 · 20 MHz</span></span>
+            <span class="sbar"><i class="f"></i><i class="f"></i><i></i><i></i></span>
+            <span class="rssi n">-71 dBm</span>
+            <span class="pill gray">邻频</span>
+          </div>
+        </div>
+      </div>
+      <div class="cta">
+        <div class="btn ghost">重新扫描</div>
+        <div class="btn pri">生成体检报告</div>
+      </div>
+    </div>
+    <div class="cap">
+      <div class="t"><span class="no">S2</span>WiFi 现场体检 · 结果<em>一期</em></div>
+      <p>结论先行：一句话说清「信号好但信道堵」并直接给改法。再按 当前连接 → 信道拥堵图 → AP 清单 三级下钻。</p>
+    </div>
+  </div>
+
+  <!-- ══════════ S3 测速 · 选套餐 ══════════ -->
+  <div class="screen">
+    <div class="phone">
+      <div class="sb light">
+        <span class="n">10:11</span>
+        <span class="r">
+          <svg class="ic" width="14" height="11" viewBox="0 0 16 12" style="color:#13202F"><use href="#i-sig"/></svg>
+          <svg class="ic" width="13" height="13" viewBox="0 0 24 24"><use href="#i-wifi"/></svg>
+          <svg class="ic" width="24" height="11" viewBox="0 0 26 12" style="color:#13202F"><use href="#i-bat"/></svg>
+        </span>
+      </div>
+      <div class="ab" style="border-bottom-color:#fff">
+        <span class="ib"><svg class="ic" width="22" height="22" viewBox="0 0 24 24"><use href="#i-back"/></svg></span>
+        <h1>测速达标判定</h1>
+      </div>
+      <div class="content">
+        <div class="steps">
+          <span class="step on"><i>1</i>选套餐</span><span class="stepline"></span>
+          <span class="step"><i>2</i>测速</span><span class="stepline"></span>
+          <span class="step"><i>3</i>结论</span>
+        </div>
+        <div class="ctx">
+          <svg class="ic" width="15" height="15" viewBox="0 0 24 24" style="color:#4A5668"><use href="#i-doc"/></svg>
+          <span>工单带入：<b>张先生 · 良渚街道</b></span>
+          <span class="pill ok">已扫码</span>
+        </div>
+
+        <div class="sect" style="margin-top:14px"><b>签约带宽档位</b><span>已从工单带入，可改</span></div>
+        <div class="chips">
+          <div class="chip">100<small>M</small></div>
+          <div class="chip">200<small>M</small></div>
+          <div class="chip">300<small>M</small></div>
+          <div class="chip on"><svg class="ic" width="14" height="14" viewBox="0 0 24 24"><use href="#i-check"/></svg>500<small>M</small></div>
+          <div class="chip">1000<small>M</small></div>
+          <div class="chip">2000<small>M</small></div>
+        </div>
+        <div class="hint"><b>判定口径</b>：实测下行 ≥ 90% 签约带宽记为达标（示例口径，与桌面版共用一份阈值表）。</div>
+
+        <div class="sect" style="margin-top:16px"><b>接入方式</b><span>按结果可信度排序</span></div>
+        <div class="opt on">
+          <span class="radio"></span>
+          <div class="optb">
+            <div class="ot">WiFi · 5G<span class="pill warn">空口</span></div>
+            <span class="os">ChinaNet-8A2C · -58 dBm · 协商 866 Mbps</span>
+          </div>
+        </div>
+        <div class="opt off">
+          <span class="radio"></span>
+          <div class="optb">
+            <div class="ot">有线网口<span class="pill ok">推荐</span></div>
+            <span class="os">未检测到 · 插 USB-C 转 RJ45 后自动优先</span>
+          </div>
+        </div>
+        <div class="opt off">
+          <span class="radio"></span>
+          <div class="optb">
+            <div class="ot">蜂窝数据<span class="pill gray">仅参考</span></div>
+            <span class="os">4G · 仅作外网对照，不计入达标</span>
+          </div>
+        </div>
+
+        <div class="tip">
+          <svg class="ic" width="15" height="15" viewBox="0 0 24 24"><use href="#i-info"/></svg>
+          <span><b>为什么先看有线：</b>WiFi 测速会被空口和位置压低。只有有线不达标，才能定性为宽带侧问题。</span>
+        </div>
+      </div>
+      <div class="cta">
+        <div class="btn pri">开始测速 · 约 30 秒</div>
+      </div>
+    </div>
+    <div class="cap">
+      <div class="t"><span class="no">S3</span>测速达标 · 选套餐<em>一期</em></div>
+      <p>套餐档位从工单带入可改；接入方式按可信度排序（有线 ＞ WiFi ＞ 蜂窝），WiFi 必须挂「空口」提示。</p>
+    </div>
+  </div>
+
+  <!-- ══════════ S4 测速 · 进行中 ══════════ -->
+  <div class="screen">
+    <div class="phone">
+      <div class="sb light">
+        <span class="n">10:12</span>
+        <span class="r">
+          <svg class="ic" width="14" height="11" viewBox="0 0 16 12" style="color:#13202F"><use href="#i-sig"/></svg>
+          <svg class="ic" width="13" height="13" viewBox="0 0 24 24"><use href="#i-wifi"/></svg>
+          <svg class="ic" width="24" height="11" viewBox="0 0 26 12" style="color:#13202F"><use href="#i-bat"/></svg>
+        </span>
+      </div>
+      <div class="ab" style="border-bottom-color:#fff">
+        <span class="ib"><svg class="ic" width="22" height="22" viewBox="0 0 24 24"><use href="#i-back"/></svg></span>
+        <h1>测速中</h1>
+        <span class="ta">取消</span>
+      </div>
+      <div class="content">
+        <div class="medrow">
+          <span class="pill blue">WiFi 5G</span>
+          <b>ChinaNet-8A2C</b>
+          <span class="n">-58 dBm</span>
+          <span class="pill gray">500M 档</span>
+        </div>
+
+        <div class="gaugewrap">
+          <svg class="g" viewBox="0 0 240 136">
+            <path d="M 28 118 A 92 92 0 0 1 212 118" fill="none" stroke="#E3E8F1" stroke-width="16" stroke-linecap="round"/>
+            <path d="M 28 118 A 92 92 0 0 1 212 118" fill="none" stroke="#0B2545" stroke-width="16" stroke-linecap="round" stroke-dasharray="179 290"/>
+            <circle cx="212" cy="118" r="0" fill="none"/>
+          </svg>
+          <div class="gval">
+            <div class="num n">428.6<small>Mbps</small></div>
+            <div class="lab">↓ 下载速率</div>
+          </div>
+        </div>
+
+        <div class="phase">
+          <div class="pt"><b>下载测试</b> · 节点 杭州电信（自动）· 进度 62%</div>
+          <div class="pbar"><i></i></div>
+        </div>
+
+        <div class="m3">
+          <div><b class="n">48.2<small>Mbps</small></b><span>上行（待测）</span></div>
+          <div><b class="n">12<small>ms</small></b><span>空闲延迟</span></div>
+          <div><b class="n">1.8<small>ms</small></b><span>抖动</span></div>
+        </div>
+
+        <div class="card rt">
+          <div class="ctitle">实时速率
+            <span class="lg"><span><i style="background:#1A6FD4"></i>下行</span><span><i style="background:#D97706"></i>上行</span></span>
+          </div>
+          <svg viewBox="0 0 320 100">
+            <g stroke="#EEF1F6" stroke-width="1">
+              <line x1="0" y1="10" x2="320" y2="10"/>
+              <line x1="0" y1="49" x2="320" y2="49"/>
+              <line x1="0" y1="88" x2="320" y2="88"/>
+            </g>
+            <g font-size="8" fill="#8B95A6">
+              <text x="0" y="7">500</text>
+              <text x="0" y="46">250</text>
+              <text x="0" y="98">0</text>
+              <text x="302" y="98">30s</text>
+            </g>
+            <polygon points="0,84 15,70 30,56 45,44 60,34 80,26 100,22 130,20 160,21 190,20 220,21 250,20 280,20 300,21 300,88 0,88" fill="#1A6FD4" opacity=".08"/>
+            <polyline points="0,84 15,70 30,56 45,44 60,34 80,26 100,22 130,20 160,21 190,20 220,21 250,20 280,20 300,21" fill="none" stroke="#1A6FD4" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+            <polyline points="0,85 20,83 50,81 100,80 150,81 200,80 250,81 300,80" fill="none" stroke="#D97706" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+          </svg>
+        </div>
+
+        <div class="footnote">
+          <svg class="ic" width="14" height="14" viewBox="0 0 24 24" style="margin-top:1px"><use href="#i-info"/></svg>
+          <span>测速期间保持屏幕常亮；切换 WiFi / 开启 VPN 会自动中止本次测量。</span>
+        </div>
+      </div>
+      <div class="cta">
+        <div class="btn dang">停止测速</div>
+      </div>
+    </div>
+    <div class="cap">
+      <div class="t"><span class="no">S4</span>测速达标 · 进行中<em>一期</em></div>
+      <p>一个仪表 + 一条实时曲线；阶段、节点、进度常驻可见。测速中切网即中止，避免把两次结果混成一次。</p>
+    </div>
+  </div>
+
+  <!-- ══════════ S5 测速 · 结论 ══════════ -->
+  <div class="screen">
+    <div class="phone">
+      <div class="sb light">
+        <span class="n">10:12</span>
+        <span class="r">
+          <svg class="ic" width="14" height="11" viewBox="0 0 16 12" style="color:#13202F"><use href="#i-sig"/></svg>
+          <svg class="ic" width="13" height="13" viewBox="0 0 24 24"><use href="#i-wifi"/></svg>
+          <svg class="ic" width="24" height="11" viewBox="0 0 26 12" style="color:#13202F"><use href="#i-bat"/></svg>
+        </span>
+      </div>
+      <div class="ab" style="border-bottom-color:#fff">
+        <span class="ib"><svg class="ic" width="22" height="22" viewBox="0 0 24 24"><use href="#i-back"/></svg></span>
+        <h1>达标判定</h1>
+        <span class="ta"><svg class="ic" width="18" height="18" viewBox="0 0 24 24"><use href="#i-share"/></svg></span>
+      </div>
+      <div class="content">
+        <div class="card" style="padding:14px 14px 13px;border-top:3px solid var(--bad)">
+          <div class="reshead">
+            <span class="badge bad"><svg class="ic" width="12" height="12" viewBox="0 0 24 24"><use href="#i-warn"/></svg>未达标</span>
+            <span class="rmeta">500M 档 · 达标线 450 Mbps</span>
+          </div>
+          <div class="bignum">
+            <b class="n">428.6</b><span>Mbps ↓</span>
+            <em><b>差 21.4 Mbps</b>达成率 85.7%</em>
+          </div>
+          <div class="meter">
+            <i></i>
+            <span class="tlab">90%</span>
+            <span class="tick"></span>
+          </div>
+          <div class="mcap">签约 <b>500M</b> · 实测 <b>428.6 Mbps</b> · 当前经 <b>WiFi 5G 空口</b> 测得</div>
+        </div>
+
+        <div class="m2">
+          <div class="mc">
+            <div class="l">上行速率<span class="pill ok">正常</span></div>
+            <b class="n">48.2<small>Mbps</small></b>
+            <span>签约 50M · 达成 96.4%</span>
+          </div>
+          <div class="mc">
+            <div class="l">延迟 / 抖动</div>
+            <b class="n">14<small>ms</small> / 2.1<small>ms</small></b>
+            <span>空闲 12 ms · 轻度波动</span>
+          </div>
+          <div class="mc">
+            <div class="l">Bufferbloat<span class="pill ok">A</span></div>
+            <b class="n">22<small>ms</small></b>
+            <span>负载下延迟（空闲 12 ms）</span>
+          </div>
+          <div class="mc">
+            <div class="l">测量环境</div>
+            <b style="font-size:14px;padding-top:3px">WiFi 5G</b>
+            <span>协商 866 Mbps · -58 dBm</span>
+          </div>
+        </div>
+
+        <div class="attrib">
+          <b>先别把结论定成「宽带不达标」</b>
+          <p>本次走 WiFi 5G 空口测量（协商 866 Mbps，信号 -58 dBm），空口损耗可能压低结果。建议靠近路由器，或插网线 / OTG 网口复测后再判定宽带侧。</p>
+          <a>有线复测怎么做 ›</a>
+        </div>
+
+        <div class="metaline">
+          <span>节点 杭州电信</span><span>·</span><span>时间 12-17 10:12:41</span><span>·</span><span>耗时 31.4 s</span>
+        </div>
+      </div>
+      <div class="cta">
+        <div class="btn ghost">复测</div>
+        <div class="btn pri">生成报告</div>
+      </div>
+    </div>
+    <div class="cap">
+      <div class="t"><span class="no">S5</span>测速达标 · 结论<em>一期</em></div>
+      <p>未达标必须先给归因：WiFi 测量不下「宽带不达标」的定性，引导有线复测 —— 这是 fail-closed 在移动端的落法。</p>
+    </div>
+  </div>
+
+  <!-- ══════════ S6 报告 ══════════ -->
+  <div class="screen">
+    <div class="phone">
+      <div class="sb light">
+        <span class="n">10:13</span>
+        <span class="r">
+          <svg class="ic" width="14" height="11" viewBox="0 0 16 12" style="color:#13202F"><use href="#i-sig"/></svg>
+          <svg class="ic" width="13" height="13" viewBox="0 0 24 24"><use href="#i-wifi"/></svg>
+          <svg class="ic" width="24" height="11" viewBox="0 0 26 12" style="color:#13202F"><use href="#i-bat"/></svg>
+        </span>
+      </div>
+      <div class="ab" style="border-bottom-color:#fff">
+        <span class="ib"><svg class="ic" width="22" height="22" viewBox="0 0 24 24"><use href="#i-back"/></svg></span>
+        <h1>检测报告</h1>
+        <span class="ta"><svg class="ic" width="18" height="18" viewBox="0 0 24 24"><use href="#i-share"/></svg></span>
+      </div>
+      <div class="content">
+        <div class="doc">
+          <div class="docmast">
+            <svg class="dkk" viewBox="0 0 256 256"><use href="#i-mark"/></svg>
+            <b>NetPulse 宽带现场检测报告</b>
+            <span class="n">NP-20261217-1012</span>
+          </div>
+          <div class="docbody">
+            <div class="dg">
+              <div><span>客户</span><b>张先生</b></div>
+              <div><span>签约套餐</span><b>500M</b></div>
+              <div><span>地址</span><b>良渚街道 · 逸景湾 3-2-501</b></div>
+              <div><span>检测时间</span><b class="n">2026-12-17 10:12</b></div>
+              <div><span>接入方式</span><b>WiFi 5G（空口）</b></div>
+              <div><span>检测人员</span><b>装维 0291</b></div>
+            </div>
+
+            <div class="dsec">现场结论</div>
+            <div class="dconcl">WiFi 侧实测 428.6 Mbps，未达 500M 档 90% 门槛；建议有线复测确认宽带侧。</div>
+            <div class="dsub">2.4G 信道 6 有 8 个 AP 争抢，建议把路由器 2.4G 信道改为 11；5G 频段较空闲，建议优先连接。</div>
+
+            <div class="dsec">关键结果</div>
+            <div class="dtable">
+              <div class="dtr"><span class="dl">下行速率</span><span class="dv n">428.6 Mbps</span><span class="ds bad">未达标</span></div>
+              <div class="dtr"><span class="dl">上行速率</span><span class="dv n">48.2 Mbps</span><span class="ds ok">正常</span></div>
+              <div class="dtr"><span class="dl">延迟 / 抖动</span><span class="dv n">14 ms / 2.1 ms</span><span class="ds ok">正常</span></div>
+              <div class="dtr"><span class="dl">Bufferbloat</span><span class="dv">A 级（22 ms）</span><span class="ds ok">优秀</span></div>
+              <div class="dtr"><span class="dl">WiFi 信号</span><span class="dv n">-58 dBm</span><span class="ds ok">良好</span></div>
+              <div class="dtr"><span class="dl">信道拥堵</span><span class="dv">2.4G 信道 6 · 8 AP</span><span class="ds warn">建议优化</span></div>
+            </div>
+
+            <div class="dsec">现场备注</div>
+            <div class="dnote">客户反映晚间刷视频偶发卡顿；光猫已重启，已告知有线复测方法。</div>
+            <div class="dfoot">数据为现场实测快照 · 测速节点 杭州电信 · 由 NetPulse Mobile 生成 · 2026-12-17 10:12</div>
+          </div>
+        </div>
+      </div>
+      <div class="cta">
+        <div class="btn ghost">保存 PDF</div>
+        <div class="btn pri">分享 / 交工单</div>
+      </div>
+    </div>
+    <div class="cap">
+      <div class="t"><span class="no">S6</span>检测报告 · 一页摘要<em>一期</em></div>
+      <p>复用桌面「结论 + 关键指标」口径，版式压成单列一页；底部只留 保存 PDF / 分享 两个出口（微信、企业微信、工单回传）。</p>
+    </div>
+  </div>
+
+  <!-- ══════════ S7 持续盯障 ══════════ -->
+  <div class="screen">
+    <div class="phone">
+      <div class="sb light">
+        <span class="n">10:48</span>
+        <span class="r">
+          <svg class="ic" width="14" height="11" viewBox="0 0 16 12" style="color:#13202F"><use href="#i-sig"/></svg>
+          <svg class="ic" width="13" height="13" viewBox="0 0 24 24"><use href="#i-wifi"/></svg>
+          <svg class="ic" width="24" height="11" viewBox="0 0 26 12" style="color:#13202F"><use href="#i-bat"/></svg>
+        </span>
+      </div>
+      <div class="ab" style="border-bottom-color:#fff">
+        <span class="ib"><svg class="ic" width="22" height="22" viewBox="0 0 24 24"><use href="#i-back"/></svg></span>
+        <h1>持续盯障</h1>
+        <span class="ta" style="color:#8B95A6">暂停</span>
+      </div>
+      <div class="content">
+        <div class="mon">
+          <div class="r1">
+            <b class="n">12:47</b><span>/ 30:00</span>
+            <em>剩余 17:13</em>
+          </div>
+          <div class="mtrack"><i></i></div>
+          <div class="r3">网关 192.168.1.1 · 外网 223.5.5.5 · 1s 采样 · 丢包 0.6%</div>
+        </div>
+
+        <div class="notice">
+          <svg class="ic" width="15" height="15" viewBox="0 0 24 24"><use href="#i-bell"/></svg>
+          <span>前台服务运行中：请勿划掉通知，否则监测会立即停止。</span>
+        </div>
+
+        <div class="card monchart">
+          <div class="ctitle">延迟时序（ms）
+            <span class="lg"><span><i style="background:#0B2545"></i>网关</span><span><i style="background:#D97706"></i>外网</span></span>
+          </div>
+          <svg viewBox="0 0 320 118">
+            <g stroke="#EEF1F6" stroke-width="1">
+              <line x1="0" y1="12" x2="320" y2="12"/>
+              <line x1="0" y1="54" x2="320" y2="54"/>
+              <line x1="0" y1="96" x2="320" y2="96"/>
+            </g>
+            <rect x="150" y="4" width="34" height="98" fill="#B3261E" opacity=".08"/>
+            <line x1="150" y1="4" x2="150" y2="102" stroke="#B3261E" stroke-width="1" stroke-dasharray="3 3" opacity=".55"/>
+            <line x1="184" y1="4" x2="184" y2="102" stroke="#B3261E" stroke-width="1" stroke-dasharray="3 3" opacity=".55"/>
+            <g font-size="8" fill="#8B95A6">
+              <text x="0" y="10">200</text>
+              <text x="0" y="52">100</text>
+              <text x="0" y="106">0</text>
+              <text x="2" y="116">0</text>
+              <text x="74" y="116">5</text>
+              <text x="150" y="116">10</text>
+              <text x="226" y="116">15</text>
+              <text x="298" y="116">分</text>
+            </g>
+            <polyline points="0,92 20,91 40,92 60,92 80,91 100,92 120,92 140,91 160,92 180,92 200,91 220,92 240,92 260,91 280,92 300,92" fill="none" stroke="#0B2545" stroke-width="1.8" stroke-linejoin="round"/>
+            <polyline points="0,90 15,90 30,88 45,90 60,90 72,32 82,26 92,38 104,88 120,90 135,89 150,90" fill="none" stroke="#D97706" stroke-width="1.8" stroke-linejoin="round"/>
+            <polyline points="184,90 200,88 215,90 230,90 245,86 260,90 280,89 300,90" fill="none" stroke="#D97706" stroke-width="1.8" stroke-linejoin="round"/>
+          </svg>
+        </div>
+
+        <div class="evhead"><b>事件 · 2 段</b><span>点击可查看前后 30s 采样</span></div>
+        <div class="card" style="padding:2px 13px;margin-top:6px">
+          <div class="evrow">
+            <span class="et" style="background:#B3261E"></span>
+            <div class="evb">
+              <div class="eh">10:32:15 外网中断 4.2 s<span class="pill bad">运营商侧</span></div>
+              <div class="es">网关同时刻丢包 0 次 · 已恢复</div>
+            </div>
+          </div>
+          <div class="evrow">
+            <span class="et" style="background:#B45309"></span>
+            <div class="evb">
+              <div class="eh">10:48:03 抖动集中 62 s<span class="pill warn">外网侧</span></div>
+              <div class="es">丢包 5 次 · p95 148 ms · 网关正常</div>
+            </div>
+          </div>
+        </div>
+        <div class="footnote">
+          <svg class="ic" width="14" height="14" viewBox="0 0 24 24" style="margin-top:1px"><use href="#i-info"/></svg>
+          <span>只采延迟 / 丢包 / 解析三类信号；TCP 重传率、网卡错误计数在安卓上拿不到，本页不展示这两项。</span>
+        </div>
+      </div>
+      <div class="cta">
+        <div class="btn pri">结束并出报告</div>
+      </div>
+    </div>
+    <div class="cap">
+      <div class="t"><span class="no">S7</span>持续盯障 · 进行中<em>二期</em></div>
+      <p>前台服务 + 常驻通知；只做 ping / TCP / DNS 采样。重传率、网卡错误计数在安卓上拿不到，这一屏不出现。</p>
+    </div>
+  </div>
+
+  <!-- ══════════ S8 我的 ══════════ -->
+  <div class="screen">
+    <div class="phone">
+      <div class="sb light">
+        <span class="n">10:50</span>
+        <span class="r">
+          <svg class="ic" width="14" height="11" viewBox="0 0 16 12" style="color:#13202F"><use href="#i-sig"/></svg>
+          <svg class="ic" width="13" height="13" viewBox="0 0 24 24"><use href="#i-wifi"/></svg>
+          <svg class="ic" width="24" height="11" viewBox="0 0 26 12" style="color:#13202F"><use href="#i-bat"/></svg>
+        </span>
+      </div>
+      <div class="ab" style="border-bottom-color:#fff">
+        <h1 style="padding-left:12px">我的</h1>
+      </div>
+      <div class="content">
+        <div class="card">
+          <div class="dev">
+            <span class="dt"><svg class="ic" width="22" height="22" viewBox="0 0 24 24"><use href="#i-pda"/></svg></span>
+            <div class="db"><b>现场 PDA · 03 号机</b><span>Android 11 · 720×1280 · 360dp</span></div>
+            <span class="ver n">0.1.0</span>
+          </div>
+          <div class="devfoot">
+            <svg class="ic" width="13" height="13" viewBox="0 0 24 24"><use href="#i-info"/></svg>
+            诊断口径与桌面版 v1.28.2 同源 · 阈值表同一份
+          </div>
+        </div>
+
+        <div class="sect" style="margin-top:10px"><b>权限自检</b><span>装维前先过这一屏</span></div>
+        <div class="grp">
+          <div class="grow">
+            <i class="dot ok"></i>
+            <span class="gn"><b>附近 WiFi / 定位</b><span>扫描与读取 SSID 必须</span></span>
+            <span class="st ok">已授权</span>
+          </div>
+          <div class="grow">
+            <i class="dot ok"></i>
+            <span class="gn"><b>通知</b><span>盯障常驻通知需要</span></span>
+            <span class="st ok">已授权</span>
+          </div>
+          <div class="grow">
+            <i class="dot warn"></i>
+            <span class="gn"><b>电池优化白名单</b><span>未加入 · 盯障可能被系统停掉</span></span>
+            <span class="go">去设置 ›</span>
+          </div>
+          <div class="grow">
+            <i class="dot ok"></i>
+            <span class="gn"><b>扫码头</b><span>键盘楔入模式 · 扫完即入焦点框</span></span>
+            <span class="st ok">可用</span>
+          </div>
+        </div>
+        <div class="warnstrip">
+          <svg class="ic" width="14" height="14" viewBox="0 0 24 24"><use href="#i-warn"/></svg>
+          <span>电池白名单没配时，盯障超过 10 分钟可能被系统停止 —— 这一项必须处理完再上门。</span>
+        </div>
+
+        <div class="sect" style="margin-top:11px"><b>默认设置</b></div>
+        <div class="grp">
+          <div class="grow"><span class="gn"><b>默认套餐档位</b></span><span class="val">500M</span><svg class="ic" width="16" height="16" viewBox="0 0 24 24" style="color:#B6C0CF"><use href="#i-chev"/></svg></div>
+          <div class="grow"><span class="gn"><b>测速节点</b></span><span class="val">杭州电信（自动）</span><svg class="ic" width="16" height="16" viewBox="0 0 24 24" style="color:#B6C0CF"><use href="#i-chev"/></svg></div>
+          <div class="grow"><span class="gn"><b>报告保存</b></span><span class="val">本机 · 分享后保留</span><svg class="ic" width="16" height="16" viewBox="0 0 24 24" style="color:#B6C0CF"><use href="#i-chev"/></svg></div>
+          <div class="grow"><span class="gn"><b>更新</b></span><span class="val">内网分发地址已配置</span><svg class="ic" width="16" height="16" viewBox="0 0 24 24" style="color:#B6C0CF"><use href="#i-chev"/></svg></div>
+        </div>
+
+        <div class="about">NetPulse Mobile 0.1.0（构建 20261217）· 不采集、不上传客户信息，报告仅保存在本机；对外分享由你手动发起。</div>
+      </div>
+      <div class="tabbar">
+        <div class="tab"><svg viewBox="0 0 24 24"><use href="#i-speed"/></svg>工作台</div>
+        <div class="tab"><svg viewBox="0 0 24 24"><use href="#i-doc"/></svg>报告</div>
+        <div class="tab on"><svg viewBox="0 0 24 24"><use href="#i-user"/></svg>我的</div>
+      </div>
+    </div>
+    <div class="cap">
+      <div class="t"><span class="no">S8</span>我的 · 设备与权限自检<em>一期</em></div>
+      <p>PDA 特有：把权限与电池白名单自检放到明面。扫码头按键盘楔入处理，不绑定单一厂商 SDK；更新走内网分发。</p>
+    </div>
+  </div>
+
+</div><!-- /grid -->
+
+<!-- ══════════ spec sheet ══════════ -->
+<section class="spec">
+  <h3><i></i>排版 · 组件规范</h3>
+  <div class="specgrid">
+    <div>
+      <h4>色板（沿用桌面色谱）</h4>
+      <div class="sw"><i style="background:#0B2545"></i>主操作 / 报头<b>#0B2545</b></div>
+      <div class="sw"><i style="background:#1A6FD4"></i>链接 / 选中态<b>#1A6FD4</b></div>
+      <div class="sw"><i style="background:#1B6E44"></i>达标 / 正常<b>#1B6E44</b></div>
+      <div class="sw"><i style="background:#B3261E"></i>未达标 / 中断<b>#B3261E</b></div>
+      <div class="sw"><i style="background:#B45309"></i>提醒 / 建议优化<b>#B45309</b></div>
+      <div class="sw"><i style="background:#13202F"></i>正文主色<b>#13202F</b></div>
+      <div class="sw"><i style="background:#4A5668"></i>正文次色<b>#4A5668</b></div>
+      <div class="sw"><i style="background:#8B95A6"></i>辅助说明<b>#8B95A6</b></div>
+      <div class="sw"><i style="background:#E7ECF4"></i>描边 / 分隔<b>#E7ECF4</b></div>
+      <div class="sw"><i style="background:#F5F7FA"></i>页面底<b>#F5F7FA</b></div>
+    </div>
+    <div>
+      <h4>字号阶梯（sp，默认字重 400）</h4>
+      <div class="ts"><b style="font-size:38px;font-weight:700;letter-spacing:-1px" class="n">428.6</b><span>仪表主值 38 / 700 · tabular</span></div>
+      <div class="ts"><b style="font-size:20px;font-weight:700">结论标题</b><span>结论 20 / 700 · 行高 1.32</span></div>
+      <div class="ts"><b style="font-size:17px;font-weight:600">页面标题</b><span>导航标题 17 / 600</span></div>
+      <div class="ts"><b style="font-size:15.5px;font-weight:600">卡片标题</b><span>卡片标题 15.5 / 600</span></div>
+      <div class="ts"><span style="font-size:13px;color:#13202F">正文说明文字示例</span><span>正文 13 / 400</span></div>
+      <div class="ts"><span style="font-size:11.5px;color:#4A5668">辅助说明 / 指标标签</span><span>辅助 11.5 / 400</span></div>
+      <div class="ts"><span style="font-size:10.5px;font-weight:700;letter-spacing:1px;color:#8B95A6">分组标签</span><span>标签 10.5 / 700 · 字距 1</span></div>
+    </div>
+    <div>
+      <h4>布局与触控</h4>
+      <div class="rulebox"><b>页面左右</b>16 dp，卡片内边距 12–14 dp</div>
+      <div class="rulebox"><b>卡片</b>圆角 14 dp（报告纸 6 dp），1 px 描边 + 极轻阴影</div>
+      <div class="rulebox"><b>触控</b>最小 48×48 dp，主按钮高 48 dp</div>
+      <div class="rulebox"><b>固定栏</b>状态栏 24 · 导航 52 · 底部操作 68 · Tab 56</div>
+      <div class="rulebox"><b>结论卡</b>永远在首屏第一位，不藏在折叠区</div>
+      <div class="rulebox"><b>数字</b>一律 tabular-nums，单位小一号且弱化</div>
+      <div class="rulebox"><b>颜色</b>达标/未达标必须配文字与图标，不单靠颜色</div>
+      <div class="rulebox"><b>失败态</b>写「未测到」不写「不合格」（测不出 ≠ 链路坏）</div>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<script>
+(function(){
+  if(!/[?&]qa=1/.test(location.search)) return;
+  var only=(location.search.match(/[?&]only=(\d+)/)||[])[1];
+  if(only){
+    document.querySelectorAll('.screen').forEach(function(s,i){ if(String(i+1)!==only) s.style.display='none'; });
+    document.querySelectorAll('.mast,.standards,.spec').forEach(function(e){ e.style.display='none'; });
+    document.querySelector('.wrap').style.padding='16px 15px';
+  }
+  document.querySelectorAll('.phone').forEach(function(p,i){
+    if(only && String(i+1)!==only) return;
+    var over=0, box=p.querySelector('.content');
+    if(box) over=Math.max(over, box.scrollHeight-box.clientHeight);
+    var sheet=p.querySelector('.sheet');
+    if(sheet) over=Math.max(over, sheet.scrollHeight-sheet.clientHeight);
+    if(over>1){
+      p.style.boxShadow='0 0 0 3px #E11D48';
+      var t=document.createElement('div');
+      t.textContent='OVERFLOW +'+over+'px';
+      t.style.cssText='position:absolute;top:28px;right:6px;background:#E11D48;color:#fff;font:700 10px/1 monospace;padding:4px 6px;border-radius:4px;z-index:99';
+      p.appendChild(t);
+    }
+  });
+})();
+</script>
+</body>
+</html>
