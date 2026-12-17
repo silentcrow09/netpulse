@@ -8,7 +8,7 @@
 design_ref/
 ├── README.md              本文件
 ├── gui/gui_design_v1.html      ← GUI 设计稿 (v1.21.0, 方案A 已选型)
-├── mobile/android_pda_static_v1.html  ← PDA 安卓静态数据稿 v1 (2026-12-17, 仅设计稿未实现; 方案见 docs/mobile-pda-plan.md)
+├── mobile/android_static_v1.html      ← 安卓手机静态数据稿 v1 (2026-12-17, 仅设计稿未实现; 方案见 docs/mobile-android-plan.md)
 ├── logo/                       ← 品牌图标选型稿 (2026-11-16, C 方案已定案)
 │   ├── C_verdict-gauge.svg     ← 选中稿 (运行时几何见 tests/_make_favicon.py)
 │   ├── logo_proposals.html     ← 四套方案对比页 (自包含, 零外链)
