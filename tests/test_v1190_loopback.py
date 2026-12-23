@@ -475,7 +475,11 @@ class TestLoopbackJudgement(unittest.TestCase):
         measure = {"ok": True, "mbps": mbps, "frames": 89000,
                    "bytes": 124600000, "seconds": 5.0,
                    "offered_mbps": offered, "return_ratio": return_ratio}
-        with mock.patch.object(np, "_loopback_route_info", return_value=route), \
+        # v1.29.0: 补 mock Npcap 门 — 判据测试只测判决链, 门后的采集全在
+        # mock 里; 模块级 _run_probe 一直有这个 mock, _run 此前漏了,
+        # POSIX 上门早退 (wpcap 不存在) 会把判据测试误伤成门错误
+        with mock.patch.object(np, "_npcap_dll", return_value=object()), \
+             mock.patch.object(np, "_loopback_route_info", return_value=route), \
              mock.patch.object(np, "_loopback_find_device",
                                return_value="以太网"), \
              mock.patch.object(np, "_loopback_resolve_gw_mac",

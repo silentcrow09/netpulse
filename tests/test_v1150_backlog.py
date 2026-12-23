@@ -117,7 +117,10 @@ class TestDnsServersContinuation(unittest.TestCase):
     )
 
     def test_continuation_lines_are_collected(self):
-        with mock.patch.object(N, "run_cmd",
+        # v1.29.0: 钉 Windows 语义 — get_dns_servers 在 POSIX 走 resolvectl/
+        # resolv.conf 分支, ipconfig 续行解析是 Windows 专属路径
+        with mock.patch.object(N.os, "name", "nt"), \
+             mock.patch.object(N, "run_cmd",
                                return_value=(0, self.IPCONFIG_ALL, "")):
             servers = N.get_dns_servers()
         self.assertIn("223.5.5.5", servers)
@@ -125,7 +128,8 @@ class TestDnsServersContinuation(unittest.TestCase):
         self.assertIn("114.114.114.114", servers, "续行里的第 3 个 DNS 必须被收集")
 
     def test_block_ends_at_next_section(self):
-        with mock.patch.object(N, "run_cmd",
+        with mock.patch.object(N.os, "name", "nt"), \
+             mock.patch.object(N, "run_cmd",
                                return_value=(0, self.IPCONFIG_ALL, "")):
             servers = N.get_dns_servers()
         self.assertNotIn("192.168.1.1", servers, "网关不属于 DNS 列表")

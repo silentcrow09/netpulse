@@ -4975,7 +4975,25 @@ def get_default_gateway():
          _pick_best_gateway 选与本机 IP 同子网的 (避免 VPN/虚拟适配器干扰)
       2. Fallback: WMI Win32_NetworkAdapterConfiguration.DefaultIPGateway,
          同样多候选时按子网优先选
+
+    POSIX (v1.29.0): `ip route show default` 的 "default via <ip> dev ..."
+    逐行取 via, 多默认路由 (多网卡/VPN) 同样走 _pick_best_gateway 选优。
     """
+    if os.name == "posix":
+        code, out, _ = run_cmd("ip route show default", timeout=5)
+        candidates = []
+        for line in out.split("\n"):
+            parts = line.split()
+            if not parts or parts[0] != "default":
+                continue
+            try:
+                i = parts.index("via")
+                ipaddress.IPv4Address(parts[i + 1])
+                candidates.append(parts[i + 1])
+            except (ValueError, IndexError):
+                continue    # 无 via 的链路路由 (default dev eth0) 不入候选
+        return _pick_best_gateway(candidates)
+
     # 1) route print
     code, out, _ = run_cmd("route print 0.0.0.0")
     candidates = []
@@ -5028,7 +5046,7 @@ def get_local_ip():
 
     # 方法2: 通过 ipconfig 找与网关同子网的 IP (用真实 prefix length, 不用 /24)
     gateway = get_default_gateway()
-    if gateway:
+    if gateway and os.name == "nt":   # POSIX 由 UDP socket 主路径覆盖 (v1.29.0)
         try:
             gw_addr = ipaddress.IPv4Address(gateway)
             code, out, _ = run_cmd("ipconfig")
@@ -5059,16 +5077,17 @@ def get_local_ip():
     if primary_ip:
         return primary_ip
 
-    # 方法3: PowerShell
-    code, out, _ = run_ps(
-        "(Get-WmiObject Win32_NetworkAdapterConfiguration "
-        "-Filter 'IPEnabled=True').IPAddress"
-    )
-    if out:
-        for line in out.strip().split("\n"):
-            line = line.strip().strip('"').strip("{").strip("}")
-            if line and not line.startswith("127.") and "." in line:
-                return line
+    # 方法3: PowerShell (仅 Windows; POSIX 已由 UDP socket 覆盖, v1.29.0)
+    if os.name == "nt":
+        code, out, _ = run_ps(
+            "(Get-WmiObject Win32_NetworkAdapterConfiguration "
+            "-Filter 'IPEnabled=True').IPAddress"
+        )
+        if out:
+            for line in out.strip().split("\n"):
+                line = line.strip().strip('"').strip("{").strip("}")
+                if line and not line.startswith("127.") and "." in line:
+                    return line
     return "127.0.0.1"
 
 
@@ -5081,10 +5100,13 @@ def get_dns_servers():
                                           119.29.29.29
     旧版只认带标签的那一行 → 第 2/3 个 DNS 全丢, DNS 诊断里「系统 DNS 列表」
     比实际少一半, 装维据此判断「只有 1 个 DNS 配了」就会漏看主备配置。
+
+    POSIX (v1.29.0): systemd-resolved 的 resolvectl 优先 (真实上游, 含全局
+    与每链路); 不可用回 /etc/resolv.conf 的 nameserver 行 (跳过 127.x 的
+    本地 stub, 它只是 resolved/ dnsmasq 的转发口)。口径与 Windows 一致:
+    只收 IPv4, 去重保序。
     """
-    code, out, _ = run_cmd("ipconfig /all")
     dns_servers = []
-    in_dns_block = False
 
     def _add(ip):
         ip = (ip or "").strip()
@@ -5095,6 +5117,27 @@ def get_dns_servers():
         except Exception:
             return
         dns_servers.append(ip)
+
+    if os.name == "posix":
+        code, out, _ = run_cmd("resolvectl status", timeout=5)
+        for m in re.finditer(r"DNS Servers:\s*(.+)", out or ""):
+            for tok in m.group(1).split():
+                _add(tok)
+        if not dns_servers:
+            try:
+                with open("/etc/resolv.conf", "r", encoding="utf-8",
+                          errors="replace") as f:
+                    for line in f:
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[0] == "nameserver" \
+                                and not parts[1].startswith("127."):
+                            _add(parts[1])
+            except OSError:
+                pass
+        return dns_servers
+
+    code, out, _ = run_cmd("ipconfig /all")
+    in_dns_block = False
 
     for raw in out.split("\n"):
         line = raw.rstrip()
@@ -5138,6 +5181,24 @@ def _get_local_subnet(local_ip):
         ipaddress.IPv4Address(local_ip)  # 必须是合法 IPv4
     except Exception:
         return None
+    if os.name == "posix":
+        # POSIX (v1.29.0): `ip -o -4 addr` 第 4 列形如 "192.168.1.100/24",
+        # 直接取该 IP 的真实 prefix length (无需 root)
+        code, out, _ = run_cmd(["ip", "-o", "-4", "addr"], timeout=5)
+        for line in (out or "").split("\n"):
+            parts = line.split()
+            if len(parts) >= 4 and "/" in parts[3] \
+                    and parts[3].split("/")[0] == local_ip:
+                try:
+                    prefix = int(parts[3].split("/")[1])
+                    if 0 <= prefix <= 32:
+                        net = ipaddress.IPv4Network(
+                            f"{local_ip}/{prefix}", strict=False)
+                        _LOCAL_SUBNET_CACHE[local_ip] = net
+                        return net
+                except Exception:
+                    continue
+        # 未命中 (IP 不在本地接口上) → 落到下面的通用 /24 回退
     # 用 PowerShell 取真实 prefix length (比解析 ipconfig 文本更稳)
     try:
         code, out, _ = run_ps(
@@ -5372,6 +5433,15 @@ def parse_ping_output(output):
             m = re.search(r"(?:[Tt]ime|时间)[=<]\s*(\d+)\s*ms", line)
             if m:
                 result["rtts"].append(int(m.group(1)))
+            else:
+                # Linux iputils (v1.29.0): "time=12.3 ms" 带小数 — Windows
+                # 整数正则不吃小数, 这里只兜底小数形态, Windows 输出不受影响
+                m2 = re.search(r"time[=<]\s*([\d.]+)\s*ms", line)
+                if m2:
+                    try:
+                        result["rtts"].append(float(m2.group(1)))
+                    except ValueError:
+                        pass
         # 提取首个 TTL (用于环路检测, 避免单独再 ping 一次)
         if result["ttl"] is None:
             tm = re.search(r"TTL[=:]\s*(\d+)", line, re.IGNORECASE)
@@ -5390,6 +5460,20 @@ def parse_ping_output(output):
         result["sent"] = int(m.group(1))
         result["received"] = int(m.group(2))
         result["loss_pct"] = float(m.group(4))
+    # Linux iputils 统计行 (v1.29.0):
+    #   "3 packets transmitted, 3 received, 0% packet loss, time 2003ms"
+    #   "5 packets transmitted, 4 received, +1 errors, 20% packet loss"
+    if result["sent"] == 0:
+        m = re.search(
+            r"(\d+) packets transmitted, (\d+)(?: packets)? received,"
+            r"(?: \+\d+ errors?,)?(?: \+\d+ duplicates?,)?"
+            r" (\d+(?:\.\d+)?)% packet loss",
+            flat
+        )
+        if m:
+            result["sent"] = int(m.group(1))
+            result["received"] = int(m.group(2))
+            result["loss_pct"] = float(m.group(3))
     # 解析 RTT 统计
     m = re.search(
         r"(?:Min\S*|最短)\s*[=:：]\s*(\d+)\s*ms"
@@ -5401,10 +5485,23 @@ def parse_ping_output(output):
         result["min_ms"] = int(m.group(1))
         result["max_ms"] = int(m.group(2))
         result["avg_ms"] = int(m.group(3))
-    elif result["rtts"]:
-        result["min_ms"] = min(result["rtts"])
-        result["max_ms"] = max(result["rtts"])
-        result["avg_ms"] = round(sum(result["rtts"]) / len(result["rtts"]), 1)
+    else:
+        # Linux iputils RTT 统计 (v1.29.0):
+        #   "rtt min/avg/max/mdev = 11.2/12.4/13.5/0.9 ms" (新版)
+        #   "round-trip min/avg/max = 11.2/12.4/13.5 ms" (老版)
+        m = re.search(
+            r"(?:rtt|round-trip) min/avg/max(?:/[a-z]+)?\s*=\s*"
+            r"([\d.]+)/([\d.]+)/([\d.]+)",
+            output
+        )
+        if m:
+            result["min_ms"] = round(float(m.group(1)), 1)
+            result["avg_ms"] = round(float(m.group(2)), 1)
+            result["max_ms"] = round(float(m.group(3)), 1)
+        elif result["rtts"]:
+            result["min_ms"] = min(result["rtts"])
+            result["max_ms"] = max(result["rtts"])
+            result["avg_ms"] = round(sum(result["rtts"]) / len(result["rtts"]), 1)
     # 从 RTT 推断 sent/received (如果统计行未匹配)
     if result["sent"] == 0 and result["rtts"]:
         result["sent"] = len(result["rtts"])
@@ -5430,7 +5527,14 @@ def ping_host(host, count=20, packet_size=64, timeout=30, wait_ms=3000):
     """
     # 进程超时比理论最大值稍宽, 防 stdout 被截断造成 parse 失真
     proc_timeout = max(timeout, (count * wait_ms // 1000) + 10)
-    cmd = f"ping -n {count} -l {packet_size} -w {wait_ms} {host}"
+    if os.name == "posix":
+        # POSIX iputils ping (v1.29.0): -c 次数 / -s 字节数 / -W 单包超时秒。
+        # 包间隔保持默认 1s (非 root 不能 -i <0.2s, 不碰以免权限差异);
+        # Linux 总耗时 ≈ count×1s, proc_timeout 按 wait_ms 推算仍有富余。
+        cmd = (f"ping -c {count} -s {packet_size} "
+               f"-W {max(1, round(wait_ms / 1000))} {host}")
+    else:
+        cmd = f"ping -n {count} -l {packet_size} -w {wait_ms} {host}"
     code, out, _ = run_cmd(cmd, timeout=proc_timeout)
     return parse_ping_output(out)
 
