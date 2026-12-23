@@ -164,6 +164,7 @@ jobs:
             - `NetPulse.exe` — 64 位单文件可执行版本（Windows x64）
             - `NetPulse_x86.exe` — 32 位单文件可执行版本（老机器 / 32 位 Windows；不含 Ookla 对照测速，其余功能一致）
             - `NetPulse*.zip` — 同上，ZIP 压缩版（解压后与 .exe 等价）
+            - `NetPulse-linux-x64` — Linux x64 单文件版本（GUI 以浏览器窗口打开；不含 Ookla 对照测速时自动用内置 HTTP 测速，其余功能一致）
             - `.sha256.txt` — 哈希校验文件
 
             ### 校验方法
@@ -174,3 +175,65 @@ jobs:
             ```
 
             完整变更见 [CHANGELOG.md](./CHANGELOG.md)。
+
+  build-linux:
+    # Linux x64 发布产物 (v1.29.0): 与 Windows job 同 tag 发布, 资源合并进
+    # 同一个 Release。不含 pywebview — 运行时 GUI 三级降级链自动走
+    # Chromium --app / 默认浏览器; 需要原生 GTK 壳的用户用源码运行。
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 设置 Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: 安装构建依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pyinstaller>=6.10" scapy
+
+      - name: 下载 Ookla Speedtest CLI (linux64)
+        run: |
+          # speedtest/ 被 .gitignore 忽略, 打包进 _MEIPASS 供运行时五级查找
+          # 链命中 (查找键为 speedtest, 无 .exe — v1.29.0 平台化)
+          mkdir -p speedtest
+          curl -fsSL -o /tmp/ookla.tgz \
+            "https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux64.tgz"
+          tar -xzf /tmp/ookla.tgz -C speedtest ./speedtest
+          test -x speedtest/speedtest
+          echo "speedtest 就绪: $(wc -c < speedtest/speedtest) bytes"
+
+      - name: PyInstaller 打包 (linux x64)
+        run: |
+          python -m PyInstaller --onefile --clean -y \
+            --name NetPulse-linux-x64 \
+            --distpath dist \
+            --workpath build/pyi-linux \
+            --specpath build/pyi-linux \
+            --add-data "netpulse.ico:." \
+            --add-data "speedtest/speedtest:speedtest" \
+            netpulse.py
+
+      - name: 校验产物
+        run: |
+          test -x dist/NetPulse-linux-x64
+          ./dist/NetPulse-linux-x64 --list --no-update-check > /dev/null
+          echo "NetPulse-linux-x64 大小: $(du -h dist/NetPulse-linux-x64 | cut -f1)"
+
+      - name: 计算 SHA256
+        run: |
+          chmod +x dist/NetPulse-linux-x64
+          hash=$(sha256sum dist/NetPulse-linux-x64 | awk '{print $1}')
+          echo "$hash  NetPulse-linux-x64" > dist/NetPulse-linux-x64.sha256.txt
+          echo "linux hash: $hash"
+
+      - name: 创建 Release 并上传 (Linux 资源)
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: false
+          files: |
+            dist/NetPulse-linux-x64
+            dist/NetPulse-linux-x64.sha256.txt
