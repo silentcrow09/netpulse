@@ -656,6 +656,8 @@ VPN_IFACE_KEYWORDS = (
     "cisco anyconnect", "forticl", "forticlient", "globalprotect",
     "tap-windows", "vpn-adapter", "openvpn", "pptp", "l2tp", "ikev2",
     "sing-box", "v2ray", "clash", "mihomo",
+    # POSIX 接口名 (v1.29.0): wg0/wg1 (WireGuard), zt* (ZeroTier), ppp* (拨号)
+    "wg", "zt", "ppp",
 )
 
 # 软件虚拟化平台网卡关键字 —— 同样不是物理插口 (没有网线, 不能让装维去
@@ -664,6 +666,8 @@ VPN_IFACE_KEYWORDS = (
 SW_BRIDGE_KEYWORDS = (
     "vethernet", "hyper-v", "virtualbox", "vmware", "docker", "wsl",
     "isatap", "teredo", "6in4", "tunnel", "隧道",
+    # POSIX 接口名 (v1.29.0): virbr*/veth*/br-*/lxc* (虚拟网桥/veth 对/容器)
+    "virbr", "veth", "br-", "lxc", "vmnet",
 )
 
 # 全部虚拟/隧道接口关键字 (单一来源) —— 上两组之并
@@ -704,8 +708,21 @@ def _iface_alias_by_ip():
     VPN/虚拟接口关键字永远不命中 —— VPN 占位路由因此被当成真实默认路由,
     装维照着去查并不存在的「路由配置错误」, 或让客户去停正在使用的 VPN。
     本函数把 IP 映射回接口别名, 供两处判定共用。
+
+    POSIX (v1.29.0): `ip -o -4 addr` 给出 IP 与接口名 (别名=dev 名)。
     """
     mapping = {}
+    if os.name == "posix":
+        code, out, _ = run_cmd(["ip", "-o", "-4", "addr"],
+                               shell=False, timeout=5)
+        for line in (out or "").split("\n"):
+            parts = line.split()
+            # ['2:', 'eth0', 'inet', '172.25.131.131/24', 'brd', ...]
+            if len(parts) >= 4 and parts[2] == "inet" and "/" in parts[3]:
+                ip = parts[3].split("/")[0]
+                if ip and parts[1]:
+                    mapping.setdefault(ip, parts[1])
+        return mapping
     try:
         code, out, _ = run_ps(
             "Get-NetIPAddress -AddressFamily IPv4 | "
@@ -4136,7 +4153,8 @@ class LatencyMonitor:
     # 超时/失败行 (双语): 盯障模式的丢包判定就靠这些
     _LOSS_RE = re.compile(
         r"请求超时|timed out|无法访问|unreachable|一般故障|general failure|"
-        r"传输失败|transmit failed|找不到主机|could not find host", re.I)
+        r"传输失败|transmit failed|找不到主机|could not find host|"
+        r"no answer yet", re.I)   # Linux iputils -O 逐包超时行 (v1.29.0)
 
     def __init__(self, target):
         self.target = target
@@ -4152,10 +4170,18 @@ class LatencyMonitor:
 
     def start(self):
         try:
+            if os.name == "posix":
+                # iputils: 不带 -c 即持续 ping (Windows -t 语义; 注意 Linux
+                # 的 -t 是 TTL!); -O 逐包上报 "no answer yet" 让丢包流不空洞
+                args = ["ping", "-O", "-W", "2", self.target]
+                enc = "utf-8"
+            else:
+                args = ["ping", "-t", "-w", "2000", self.target]
+                enc = "gbk"
             self._proc = subprocess.Popen(
-                ["ping", "-t", "-w", "2000", self.target],
+                args,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True, encoding="gbk", errors="replace",
+                text=True, encoding=enc, errors="replace",
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except Exception:
             return False
@@ -4967,6 +4993,214 @@ def _pick_best_gateway(candidates, local_ip=None):
     return candidates[0]
 
 
+# ── POSIX 网络采集适配层 (v1.29.0 P1 batch 2) ─────────────────────────
+# 策略: Linux 命令输出经适配器归一成 Windows 解析器已认识的文本形态,
+# 各模块内联解析器零改动 —— 判定口径单一来源, 不分叉两套解析。
+
+
+def _ip_neigh_to_arp_lines(out):
+    """`ip neigh show` → arp -a 行形态 ('<ip>  <mac-横线>  <dynamic|static>')。
+
+    type 语义映射: PERMANENT → static (Windows 的静态 ARP), 其余
+    (REACHABLE/STALE/DELAY/PROBE) → dynamic。INCOMPLETE/FAILED 无 MAC,
+    不产条目 (arp -a 同样给不出可用 MAC)。IPv6 行 (fe80:: 等) 天然被下游
+    \\d+\\.\\d+ 正则过滤, 无需在此特判。
+    """
+    lines = []
+    for line in (out or "").split("\n"):
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mac = None
+        for i, tok in enumerate(parts):
+            if tok == "lladdr" and i + 1 < len(parts):
+                mac = parts[i + 1]
+                break
+        if not mac:
+            continue
+        state = (parts[-1] or "").upper()
+        arp_type = "static" if state == "PERMANENT" else "dynamic"
+        lines.append(f"{parts[0]}  {mac.replace(':', '-')}  {arp_type}")
+    return "\n".join(lines)
+
+
+def _arp_table_raw():
+    """跨平台 ARP 表采集: 返回 (rc, 归一文本)。
+
+    4 个消费点共用 (DHCP ipconfig 降级 / 环路检测 / ARPAnalyzer / LAN 扫描):
+    POSIX 走 `ip neigh show` + 行适配, Windows 原文 `arp -a`。
+    """
+    if os.name == "posix":
+        code, out, se = run_cmd("ip neigh show", timeout=5)
+        if code != 0:
+            return code, "", se
+        return code, _ip_neigh_to_arp_lines(out), ""
+    return run_cmd("arp -a", timeout=5)
+
+
+def _ip_route_to_route_print(out):
+    """`ip route show` → route print IPv4 五列行 (dest/mask/gateway/interface/metric)。
+
+    gateway 无 via 时为 "On-link" (与 Windows 英文输出一致); Interface 列由
+    调用方负责替换成接口 IP (Windows route print 的语义), 适配层保持 dev 名。
+    """
+    lines = []
+    for line in (out or "").split("\n"):
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "default":
+            dest, mask = "0.0.0.0", "0.0.0.0"
+        else:
+            try:
+                net = ipaddress.ip_network(parts[0], strict=False)
+            except ValueError:
+                continue
+            if net.version != 4:
+                continue
+            dest, mask = str(net.network_address), str(net.netmask)
+        gw, iface, metric = "On-link", "", "0"
+        for i, tok in enumerate(parts):
+            if tok == "via" and i + 1 < len(parts):
+                gw = parts[i + 1]
+            elif tok == "dev" and i + 1 < len(parts):
+                iface = parts[i + 1]
+            elif tok == "metric" and i + 1 < len(parts):
+                metric = parts[i + 1]
+        lines.append(f"{dest}  {mask}  {gw}  {iface}  {metric}")
+    return "\n".join(lines)
+
+
+def _route_print_raw(scope=""):
+    """跨平台路由表采集: 归一成 route print 的 IPv4 五列行形态。
+
+    scope: "" 全表 (自带 "IPv4 Route Table" 表头 — 下游解析器按表头开段);
+    "0.0.0.0" 仅默认路由。POSIX Interface 列替换为该 dev 的首个 IPv4
+    (Windows route print 的 Interface 列语义就是接口 IP, 下游
+    _iface_alias_by_ip 按 IP 映射接口别名), 取不到退 dev 名。
+    """
+    if os.name == "posix":
+        code, out, se = run_cmd("ip route show", timeout=5)
+        if code != 0:
+            return code, "", se
+        iface_ip = {}
+        code2, ip_out, _ = run_cmd(["ip", "-o", "-4", "addr"],
+                                   shell=False, timeout=5)
+        for line in (ip_out or "").split("\n"):
+            p = line.split()
+            if len(p) >= 4 and p[2] == "inet" and "/" in p[3]:
+                iface_ip.setdefault(p[1], p[3].split("/")[0])
+        lines = ["IPv4 Route Table"]
+        for line in _ip_route_to_route_print(out).split("\n"):
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            if scope == "0.0.0.0" \
+                    and not (parts[0] == "0.0.0.0" and parts[1] == "0.0.0.0"):
+                continue
+            parts[3] = iface_ip.get(parts[3], parts[3])
+            lines.append("  " + "  ".join(parts))
+        return code, "\n".join(lines), ""
+    cmd = f"route print {scope}".strip()
+    return run_cmd(cmd, timeout=5)
+
+
+def _tracert_cmd(target, max_hops, wait_ms):
+    """跨平台 traceroute 命令 (POSIX: traceroute -n 纯数值输出, 不做反查)。"""
+    if os.name == "posix":
+        return f"traceroute -n -m {max_hops} -w {max(1, wait_ms // 1000)} {target}"
+    return f"tracert -d -h {max_hops} -w {wait_ms} {target}"
+
+
+_SS_STATE_MAP = {
+    "ESTAB": "ESTABLISHED", "LISTEN": "LISTENING",
+    "TIME-WAIT": "TIME_WAIT", "CLOSE-WAIT": "CLOSE_WAIT",
+    "FIN-WAIT-1": "FIN_WAIT_1", "FIN-WAIT-2": "FIN_WAIT_2",
+    "FIN-WAIT": "FIN_WAIT_2", "LAST-ACK": "LAST_ACK",
+    "SYN-SENT": "SYN_SENT", "SYN-RECV": "SYN_RCVD",
+    "CLOSE": "CLOSE", "CLOSING": "CLOSING",
+}
+
+
+def _ss_to_netstat_lines(out):
+    """`ss -tanp` → netstat -ano 行形态 ('TCP  <local>  <remote>  <state>  <pid>')。
+
+    状态名映射 ESTAB→ESTABLISHED / LISTEN→LISTENING / TIME-WAIT→TIME_WAIT 等,
+    下游状态分布与连接耗尽判读的口径字符串与 Windows 完全一致。
+    非本用户进程的 PID 不可见 (ss -p 需权限) → 记 0, 下游 TOP 进程排行
+    过滤 pid=0 (与 Windows 的 System Idle 同义)。
+    """
+    lines = []
+    for line in (out or "").split("\n"):
+        parts = line.split()
+        # ESTAB 0 0 192.168.1.100:44310 223.5.5.5:443 users:(("proc",pid=1234,...))
+        if len(parts) < 5 or parts[0] == "State":
+            continue
+        state = _SS_STATE_MAP.get(parts[0].upper(),
+                                  parts[0].upper().replace("-", "_"))
+        pid = 0
+        m = re.search(r"pid=(\d+)", line)
+        if m:
+            pid = int(m.group(1))
+        lines.append(f"TCP  {parts[3]}  {parts[4]}  {state}  {pid}")
+    return "\n".join(lines)
+
+
+def _tcp_conn_raw():
+    """跨平台 TCP 连接表采集 (TCP 连接模块 / TCPStats 连接数修正共用)。"""
+    if os.name == "posix":
+        # shell=False: run_cmd 的 list+shell=True 在 POSIX 语义是
+        # sh -c '<首元素>' (其余元素变 shell 参数), 会退化成裸 ss (v1.29.0)
+        code, out, se = run_cmd(["ss", "-tanp"], shell=False, timeout=10)
+        if code != 0:
+            return code, "", se
+        return code, _ss_to_netstat_lines(out), ""
+    return run_cmd("netstat -ano", timeout=10)
+
+
+def _tcp_stats_from_proc():
+    """Linux: /proc/net/snmp 的 Tcp: 段 → 与 Get-NetTCPStatistics 同键名。
+
+    注意是 snmp 不是 /proc/net/netstat (后者是 TcpExt 等扩展段)。
+    段格式是表头行/数值行成对出现:
+      Tcp: RtoAlgorithm ... OutSegs RetransSegs InErrs AttemptFails ...
+      Tcp: 1 200 120000 -1 123456 789 ...
+    """
+    out_map = {
+        "OutSegs": "segments_sent",
+        "InSegs": "segments_received",
+        "RetransSegs": "retransmitted",
+        "InErrs": "error_segments",
+        "AttemptFails": "conn_failures",
+        "ActiveOpens": "connections_initiated",
+        "PassiveOpens": "connections_accepted",
+        "CurrEstab": "current_connections",
+    }
+    stats = {}
+    try:
+        with open("/proc/net/snmp", encoding="ascii") as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
+    except OSError:
+        return stats
+    for i, ln in enumerate(lines):
+        if not ln.startswith("Tcp:"):
+            continue
+        if i + 1 >= len(lines) or not lines[i + 1].startswith("Tcp:"):
+            break
+        keys = ln.split()[1:]
+        vals = lines[i + 1].split()[1:]
+        if len(keys) != len(vals):
+            break
+        kv = dict(zip(keys, vals))
+        for src, dst in out_map.items():
+            try:
+                stats[dst] = int(kv.get(src, 0))
+            except ValueError:
+                stats[dst] = 0
+        break
+    return stats
+
+
 def get_default_gateway():
     """获取默认网关 IP。
 
@@ -5184,7 +5418,8 @@ def _get_local_subnet(local_ip):
     if os.name == "posix":
         # POSIX (v1.29.0): `ip -o -4 addr` 第 4 列形如 "192.168.1.100/24",
         # 直接取该 IP 的真实 prefix length (无需 root)
-        code, out, _ = run_cmd(["ip", "-o", "-4", "addr"], timeout=5)
+        code, out, _ = run_cmd(["ip", "-o", "-4", "addr"],
+                               shell=False, timeout=5)
         for line in (out or "").split("\n"):
             parts = line.split()
             if len(parts) >= 4 and "/" in parts[3] \
@@ -5555,8 +5790,12 @@ def parse_tracert_output(output):
             if not ip_match:
                 ip_match = re.search(r"(\d+\.\d+\.\d+\.\d+)", rest)
             ip = ip_match.group(1) if ip_match else "*"
-            # 提取 RTT
-            rtts = re.findall(r"<\s*1\s*ms|(\d+)\s*ms", rest)
+            # 提取 RTT — Linux traceroute 是小数 ("1.234 ms"), Windows 是
+            # 整数 / "<1 ms" (v1.29.0: 先探小数形态, 免得 1.234 被切成 234ms)
+            if re.search(r"\d+\.\d+\s*ms", rest):
+                rtts = re.findall(r"([\d.]+)\s*ms", rest)
+            else:
+                rtts = re.findall(r"<\s*1\s*ms|(\d+)\s*ms", rest)
             hop_data = {
                 "hop": hop_num,
                 "ip": ip,
@@ -5569,7 +5808,8 @@ def parse_tracert_output(output):
                     hop_data["rtts"].append(0)
                 else:
                     try:
-                        hop_data["rtts"].append(int(r))
+                        hop_data["rtts"].append(
+                            float(r) if "." in r else int(r))
                     except ValueError:
                         pass
             if hop_data["rtts"]:
@@ -5584,6 +5824,13 @@ def get_process_name(pid):
         return "System Idle"
     if pid == 4:
         return "System"
+    if os.name == "posix":
+        # Linux (v1.29.0): ps comm= (内核短名, 与任务管理器口径等效)
+        code, out, _ = run_cmd(["ps", "-p", str(pid), "-o", "comm="],
+                               shell=False, timeout=5)
+        names = (out or "").strip().splitlines()
+        first = names[0].strip() if names else ""
+        return first or f"PID:{pid}"
     code, out, _ = run_cmd(f'tasklist /FI "PID eq {pid}" /FO CSV /NH', timeout=5)
     if out:
         parts = out.strip().split('","')
@@ -5816,7 +6063,7 @@ class DHCPDetector:
                     try:
                         ipaddress.IPv4Address(ip)
                         # 查找 MAC
-                        code2, arp_out, _ = run_cmd("arp -a")
+                        code2, arp_out, _ = _arp_table_raw()
                         mac = "未知"
                         for arp_line in arp_out.split("\n"):
                             if ip in arp_line:
@@ -6096,7 +6343,7 @@ class LoopDetector:
         # 1. ARP 表分析 — 检查重复 MAC
         if callback:
             callback("分析 ARP 表...")
-        code, arp_out, _ = run_cmd("arp -a")
+        code, arp_out, _ = _arp_table_raw()
         arp_entries = []
         mac_to_ips = defaultdict(list)
         ip_to_mac = {}
@@ -6307,7 +6554,7 @@ class ExternalNetworkTester:
             hops = []
             if reachability in ("ok", "tcp_blocked"):
                 code, tracert_out, _ = run_cmd(
-                    f"tracert -d -h 15 -w 1000 {tip}", timeout=40)
+                    _tracert_cmd(tip, 15, 1000), timeout=40)
                 hops = parse_tracert_output(tracert_out)
 
             # 5. DNS 解析 (如果目标是域名) - 跟 ping/TCP 独立, 总是测
@@ -9930,7 +10177,7 @@ class TCPConnectionAnalyzer:
     def detect(self, callback=None):
         if callback:
             callback("正在分析 TCP 连接...")
-        code, out, _ = run_cmd("netstat -ano")
+        code, out, _ = _tcp_conn_raw()
         connections = []
         for line in out.split("\n"):
             line = line.strip()
@@ -9955,7 +10202,8 @@ class TCPConnectionAnalyzer:
 
         total = len(connections)
         by_state = Counter(c["state"] for c in connections)
-        by_pid = Counter(c["pid"] for c in connections)
+        # pid=0 = 未取到 (POSIX ss -p 权限受限; Windows System Idle 同义), 不进排行
+        by_pid = Counter(c["pid"] for c in connections if c["pid"])
 
         # v1.26.6 (D-9): netstat 采集失败 / 输出无法解析时, 不能按「0 个连接,
         # 状态正常」上报 —— 那是把「没测到」写成「正常」, 会把装维引向
@@ -9998,19 +10246,30 @@ class TCPConnectionAnalyzer:
                 warnings.append(f"ESTABLISHED 连接 {established} 个，连接数偏高")
 
         # 检查系统端口范围限制
-        code, port_range_out, _ = run_cmd("netsh int ipv4 show dynamicport tcp")
         port_range = "未知"
         start_port = None
         num_ports = None
-        for line in port_range_out.split("\n"):
-            if "Start Port" in line or "起始端口" in line:
-                m = re.search(r":\s*(\d+)", line)
-                if m:
-                    start_port = int(m.group(1))
-            if "Number of Ports" in line or "端口数" in line:
-                m = re.search(r":\s*(\d+)", line)
-                if m:
-                    num_ports = int(m.group(1))
+        if os.name == "posix":
+            # Linux (v1.29.0): 内核参数直读, 内容形如 "32768\t60999"
+            try:
+                with open("/proc/sys/net/ipv4/ip_local_port_range",
+                          encoding="ascii") as f:
+                    _lo, _hi = f.read().split()[:2]
+                start_port = int(_lo)
+                num_ports = int(_hi) - int(_lo) + 1
+            except (OSError, ValueError, IndexError):
+                pass
+        else:
+            code, port_range_out, _ = run_cmd("netsh int ipv4 show dynamicport tcp")
+            for line in port_range_out.split("\n"):
+                if "Start Port" in line or "起始端口" in line:
+                    m = re.search(r":\s*(\d+)", line)
+                    if m:
+                        start_port = int(m.group(1))
+                if "Number of Ports" in line or "端口数" in line:
+                    m = re.search(r":\s*(\d+)", line)
+                    if m:
+                        num_ports = int(m.group(1))
         if start_port is not None and num_ports is not None:
             port_range = f"{start_port}-{start_port + num_ports - 1} ({num_ports} 个)"
 
@@ -10056,7 +10315,7 @@ class MultiEgressDetector:
         # 1. 检查路由表中的默认路由
         if callback:
             callback("分析路由表...")
-        code, out, _ = run_cmd("route print 0.0.0.0")
+        code, out, _ = _route_print_raw("0.0.0.0")
         default_routes = []
         for line in out.split("\n"):
             parts = line.split()
@@ -10211,7 +10470,7 @@ class MultiEgressDetector:
 
         def _first_hop(target_ip, target_name):
             code, tracert_out, _ = run_cmd(
-                f"tracert -d -h 3 -w 1000 {target_ip}", timeout=15)
+                _tracert_cmd(target_ip, 3, 1000), timeout=15)
             hops = parse_tracert_output(tracert_out)
             if not hops:
                 return (target_ip, None)
@@ -10605,16 +10864,28 @@ def _probe_path_mtu(target):
     while low <= high and total_count < MAX_TOTAL:
         mid = (low + high) // 2
         total_count += 1
-        code, out, _ = run_cmd(
-            f"ping -f -l {mid} -n 1 -w 2000 {target}", timeout=5)
+        if os.name == "posix":
+            # iputils (v1.29.0): -M do 置 DF 位, -s 是 ICMP payload
+            # (与 Windows -l 同义)
+            code, out, _ = run_cmd(
+                f"ping -M do -s {mid} -c 1 -W 2 {target}", timeout=5)
+        else:
+            code, out, _ = run_cmd(
+                f"ping -f -l {mid} -n 1 -w 2000 {target}", timeout=5)
 
         too_big = ("需要拆分数据包但是设置 DF" in out or
                    "Packet needs to be fragmented but DF set" in out or
-                   " Frag" in out)
-        fits = ("TTL=" in out or "回复" in out or "Reply" in out)
+                   " Frag" in out or
+                   # Linux iputils: "Message too long, mtu=1500" /
+                   # "Frag needed and DF set"
+                   "message too long" in out.lower() or
+                   "frag" in out.lower())
+        fits = ("TTL=" in out or "回复" in out or "Reply" in out or
+                "bytes from" in out.lower())
         no_signal = (
             "传输中过期" in out or "timed out" in out or
             "100% 丢失" in out or "100% loss" in out or
+            "packet loss" in out or "unreachable" in out or
             "请求超时" in out or "Request timed out" in out or
             not out.strip() or code != 0
         )
@@ -10872,7 +11143,7 @@ class ARPAnalyzer:  # @deprecated v1.2.0 (B10): 已迁移到 probe_arp_v2 (SECTI
             callback("正在分析 ARP 表...")
         gateway = get_default_gateway()
 
-        code, out, _ = run_cmd("arp -a")
+        code, out, _ = _arp_table_raw()
         entries = []
         mac_to_ips = defaultdict(list)
         ip_to_mac = {}
@@ -11456,7 +11727,7 @@ class RouteTableAnalyzer:  # @deprecated v1.2.0 (B9): 已迁移到 probe_route_v
             callback("正在分析路由表...")
         issues = []
 
-        code, out, _ = run_cmd("route print")
+        code, out, _ = _route_print_raw()
         routes = []
         in_ipv4 = False
         for line in out.split("\n"):
@@ -13175,7 +13446,7 @@ class LANDeviceScanner:
     def _get_arp_map(self):
         """返回 {ip: mac} 字典。"""
         arp_map = {}
-        code, out, _ = run_cmd("arp -a")
+        code, out, _ = _arp_table_raw()
         for line in out.split("\n"):
             m = re.match(
                 r"\s*(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F]{2}[-:]){5}[0-9a-fA-F]{2}",
@@ -13491,30 +13762,34 @@ def _tcp_stats_snapshot():
     返回 dict; 两条采集路径都失败时返回空 dict。
     """
     # 优先 PowerShell Get-NetTCPStatistics (结构化), 回退 netstat -s
+    # POSIX (v1.29.0): 直接读 /proc/net/netstat 的 Tcp: 段 (表头/数值成对)
     stats = {}
-    code, out, _ = run_ps(
-        "Get-NetTCPStatistics | Select-Object "
-        "SegmentSent, SegmentReceived, RetransmittedSegments, "
-        "Errors, FailureCounts, ConnectionsInitiated, "
-        "ConnectionsAccepted, CurrentConnections | ConvertTo-Json")
-    if out and out.strip():
-        try:
-            data = json.loads(out)
-            if not isinstance(data, list):
-                data = [data]
-            d = data[0] if data else {}
-            stats = {
-                "segments_sent": int(d.get("SegmentSent", 0) or 0),
-                "segments_received": int(d.get("SegmentReceived", 0) or 0),
-                "retransmitted": int(d.get("RetransmittedSegments", 0) or 0),
-                "error_segments": int(d.get("Errors", 0) or 0),
-                "conn_failures": int(d.get("FailureCounts", 0) or 0),
-                "connections_initiated": int(d.get("ConnectionsInitiated", 0) or 0),
-                "connections_accepted": int(d.get("ConnectionsAccepted", 0) or 0),
-                "current_connections": int(d.get("CurrentConnections", 0) or 0),
-            }
-        except Exception:
-            pass
+    if os.name == "posix":
+        stats = _tcp_stats_from_proc()
+    else:
+        code, out, _ = run_ps(
+            "Get-NetTCPStatistics | Select-Object "
+            "SegmentSent, SegmentReceived, RetransmittedSegments, "
+            "Errors, FailureCounts, ConnectionsInitiated, "
+            "ConnectionsAccepted, CurrentConnections | ConvertTo-Json")
+        if out and out.strip():
+            try:
+                data = json.loads(out)
+                if not isinstance(data, list):
+                    data = [data]
+                d = data[0] if data else {}
+                stats = {
+                    "segments_sent": int(d.get("SegmentSent", 0) or 0),
+                    "segments_received": int(d.get("SegmentReceived", 0) or 0),
+                    "retransmitted": int(d.get("RetransmittedSegments", 0) or 0),
+                    "error_segments": int(d.get("Errors", 0) or 0),
+                    "conn_failures": int(d.get("FailureCounts", 0) or 0),
+                    "connections_initiated": int(d.get("ConnectionsInitiated", 0) or 0),
+                    "connections_accepted": int(d.get("ConnectionsAccepted", 0) or 0),
+                    "current_connections": int(d.get("CurrentConnections", 0) or 0),
+                }
+            except Exception:
+                pass
 
     if not stats or stats.get("segments_sent", 0) == 0:
         # 回退: netstat -s 解析 (中英文)
@@ -13535,7 +13810,7 @@ def _tcp_stats_snapshot():
     # 计数失败/为 0 时回退 Get-NetTCPStatistics 原值, 都没有则置 None (报告渲染为 —)。
     try:
         cc_orig = stats.get("current_connections")
-        _code, _out, _ = run_cmd("netstat -ano", timeout=15)
+        _code, _out, _ = _tcp_conn_raw()
         tcp_cnt = 0
         for _l in _out.split("\n"):
             _ls = _l.strip()

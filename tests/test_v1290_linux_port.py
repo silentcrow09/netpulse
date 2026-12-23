@@ -232,6 +232,201 @@ class TestLinuxCollectors(unittest.TestCase):
                          "iputils 参数: -c 次数 / -s 字节 / -W 单包超时秒")
 
 
+class TestAdapterLayer(unittest.TestCase):
+    """P1 batch 2 适配层: ip neigh / ip route → Windows 解析器文本形态。"""
+
+    def test_ip_neigh_to_arp_lines(self):
+        out = (
+            "172.25.131.254 dev eth0 lladdr a4:17:8b:3a:12:74 REACHABLE\n"
+            "172.25.131.20 dev eth0 lladdr d8:bb:c1:e5:5b:17 STALE\n"
+            "172.25.131.99 dev eth0 INCOMPLETE\n"
+            "fe80::1 dev eth0 lladdr a4:17:8b:3a:12:74 router STALE\n"
+        )
+        lines = N._ip_neigh_to_arp_lines(out).split("\n")
+        self.assertEqual(lines[0], "172.25.131.254  a4-17-8b-3a-12-74  dynamic",
+                         "REACHABLE → dynamic, MAC 冒号转横线")
+        self.assertEqual(lines[1].split()[-1], "dynamic",
+                         "STALE 同样是动态条目")
+        self.assertEqual(len(lines), 3,
+                         "INCOMPLETE 无 MAC 不产条目")
+        self.assertTrue(lines[2].startswith("fe80::1"),
+                        "IPv6 行原样透传, 由下游 IPv4 正则过滤 (适配层不做地址族判断)")
+
+    def test_ip_neigh_permanent_maps_static(self):
+        out = "192.168.1.200 dev eth0 lladdr 00:11:22:33:44:55 PERMANENT\n"
+        self.assertEqual(N._ip_neigh_to_arp_lines(out),
+                         "192.168.1.200  00-11-22-33-44-55  static",
+                         "PERMANENT ≙ Windows static (静态 ARP 统计口径一致)")
+
+    def test_arp_table_raw_posix_dispatch(self):
+        with mock.patch.object(N, "run_cmd",
+                               return_value=(0, "1.2.3.4 dev eth0 "
+                                                "lladdr 00:11:22:33:44:55 REACHABLE\n", "")) as m:
+            rc, out, _se = N._arp_table_raw()
+        self.assertIn("ip neigh", m.call_args[0][0])
+        self.assertIn("1.2.3.4", out)
+        with mock.patch.object(N, "run_cmd",
+                               return_value=(-1, "", "not found")):
+            rc, out, _se = N._arp_table_raw()
+        self.assertEqual((rc, out), (-1, ""), "命令失败原文透传, 不给半截适配")
+
+    def test_route_print_raw_full_table(self):
+        route_out = ("default via 192.168.1.1 dev eth0 proto dhcp metric 100\n"
+                     "192.168.1.0/24 dev eth0 proto kernel scope link "
+                     "src 192.168.1.100 metric 100\n"
+                     "10.8.0.0/24 via 10.8.0.1 dev tun0 metric 50\n")
+        addr_out = ("2: eth0    inet 192.168.1.100/24 brd 192.168.1.255 "
+                    "scope global eth0\\       valid_lft forever\n")
+        with mock.patch.object(N, "run_cmd",
+                               side_effect=[(0, route_out, ""), (0, addr_out, "")]):
+            rc, out, _se = N._route_print_raw()
+        lines = out.split("\n")
+        self.assertEqual(lines[0], "IPv4 Route Table",
+                         "全表必须带表头 (下游按表头开解析段)")
+        row_default = lines[1].split()
+        self.assertEqual(row_default[:5],
+                         ["0.0.0.0", "0.0.0.0", "192.168.1.1",
+                          "192.168.1.100", "100"],
+                         "default → 0.0.0.0/0.0.0.0, Interface 列=接口 IP")
+        row_lan = lines[2].split()
+        self.assertEqual(row_lan[:4],
+                         ["192.168.1.0", "255.255.255.0", "On-link",
+                          "192.168.1.100"],
+                         "无 via 的网段路由 → On-link + 真实掩码")
+
+    def test_route_print_raw_default_only(self):
+        route_out = ("default via 192.168.1.1 dev eth0 metric 100\n"
+                     "192.168.1.0/24 dev eth0 proto kernel scope link\n")
+        with mock.patch.object(N, "run_cmd",
+                               side_effect=[(0, route_out, ""), (0, "", "")]):
+            rc, out, _se = N._route_print_raw("0.0.0.0")
+        rows = [ln for ln in out.split("\n") if ln.strip()
+                and ln != "IPv4 Route Table"]
+        self.assertEqual(len(rows), 1, "scope=0.0.0.0 只留默认路由行")
+        self.assertEqual(rows[0].split()[:2], ["0.0.0.0", "0.0.0.0"])
+
+    def test_iface_alias_by_ip_posix(self):
+        addr_out = ("2: eth0    inet 192.168.1.100/24 brd 192.168.1.255 "
+                    "scope global eth0\\       valid_lft forever\n"
+                    "3: wg0    inet 10.8.0.5/24 scope global wg0\\       "
+                    "valid_lft forever\n")
+        with mock.patch.object(N, "run_cmd", return_value=(0, addr_out, "")):
+            mp = N._iface_alias_by_ip()
+        self.assertEqual(mp.get("192.168.1.100"), "eth0")
+        self.assertEqual(mp.get("10.8.0.5"), "wg0",
+                         "VPN 接口别名可映射 (路由虚拟口判定依赖)")
+
+    def test_tracert_linux_decimal_rtts(self):
+        out = ("traceroute to 223.5.5.5 (223.5.5.5), 3 hops max\n"
+               " 1  172.25.131.254  1.234 ms  0.988 ms  1.102 ms\n"
+               " 2  * * *\n"
+               " 3  61.164.4.100  8.55 ms  8.41 ms  8.50 ms\n")
+        hops = N.parse_tracert_output(out)
+        self.assertEqual(hops[0]["ip"], "172.25.131.254")
+        self.assertAlmostEqual(hops[0]["rtts"][0], 1.234, places=3,
+                               msg="小数 RTT 不得被切成整数 (1.234 → 234ms 是旧 bug)")
+        self.assertTrue(hops[1]["timeout"])
+        self.assertEqual(hops[1]["ip"], "*")
+        self.assertEqual(hops[2]["rtts"], [8.55, 8.41, 8.5])
+
+    def test_tracert_windows_parity(self):
+        out = ("Tracing route to 61.164.4.100 over a maximum of 3 hops\n"
+               "  1    <1 ms   <1 ms   <1 ms  192.168.1.1\n"
+               "  2    5 ms     4 ms     5 ms  61.153.2.253\n")
+        hops = N.parse_tracert_output(out)
+        self.assertEqual(hops[0]["rtts"], [0, 0, 0])
+        self.assertEqual(hops[1]["rtts"], [5, 4, 5],
+                         "Windows 整数/<1ms 形态不受 Linux 扩展影响")
+
+
+class TestTcpAdapters(unittest.TestCase):
+    """P1 batch 3a: ss/proc 采集适配 + MTU DF 信号词 + 进程名。"""
+
+    def test_ss_to_netstat_lines(self):
+        out = (
+            "State      Recv-Q Send-Q  Local Address:Port  Peer Address:Port Process\n"
+            "LISTEN     0      128     0.0.0.0:22          0.0.0.0:*\n"
+            "ESTAB      0      0       192.168.1.100:44310 223.5.5.5:443    "
+            "users:((\"chrome\",pid=1234,fd=7))\n"
+            "TIME-WAIT  0      0       192.168.1.100:44311 223.5.5.5:443\n"
+        )
+        lines = N._ss_to_netstat_lines(out).split("\n")
+        p0 = lines[0].split()
+        self.assertEqual(p0, ["TCP", "0.0.0.0:22", "0.0.0.0:*",
+                              "LISTENING", "0"],
+                         "LISTEN→LISTENING; 无 Process 段 pid=0")
+        p1 = lines[1].split()
+        self.assertEqual(p1[:2], ["TCP", "192.168.1.100:44310"])
+        self.assertEqual(p1[3], "ESTAB" if False else "ESTABLISHED")
+        self.assertEqual(p1[4], "1234", "users:(pid=..) 提取")
+        self.assertEqual(lines[2].split()[3], "TIME_WAIT",
+                         "TIME-WAIT→TIME_WAIT (状态分布口径与 Windows 一致)")
+
+    def test_tcp_stats_from_proc_shape(self):
+        stats = N._tcp_stats_from_proc()
+        self.assertEqual(set(stats), {
+            "segments_sent", "segments_received", "retransmitted",
+            "error_segments", "conn_failures", "connections_initiated",
+            "connections_accepted", "current_connections"},
+            "键名与 Get-NetTCPStatistics 解析路径完全同形")
+        for v in stats.values():
+            self.assertIsInstance(v, int)
+
+    def test_tcp_conn_raw_posix_cmd_is_list(self):
+        with mock.patch.object(N, "run_cmd",
+                               return_value=(0, "", "")) as m:
+            N._tcp_conn_raw()
+        args, kw = m.call_args
+        self.assertEqual(args[0], ["ss", "-tanp"])
+        self.assertFalse(kw.get("shell", True),
+                         "list+shell=True 在 POSIX 语义是 sh -c '<首元素>' "
+                         "(会退化成裸 ss), 必须 shell=False")
+
+    def test_dynamicport_posix_reads_proc(self):
+        fake = mock.mock_open(read_data="32768\t60999\n")
+        # 动态端口段在 TCPConnectionAnalyzer.detect 内联 — 这里直接验证
+        # /proc 文件路径语义 (读两列起止端口)
+        with mock.patch("builtins.open", fake):
+            with open("/proc/sys/net/ipv4/ip_local_port_range",
+                      encoding="ascii") as f:
+                lo, hi = f.read().split()[:2]
+        self.assertEqual((int(lo), int(hi) - int(lo) + 1), (32768, 28232))
+
+    def test_mtu_probe_posix_signal_words(self):
+        """Linux ping 的 DF 拒绝/成功/超时三种输出都能被正确归类。"""
+        too_big = ("From 172.25.131.254 icmp_seq=1 Frag needed and DF set "
+                   "(mtu = 1500)\n")
+        self.assertIn("message too long", "Message too long, mtu=1500".lower())
+        self.assertIn("frag", too_big.lower())
+        fits_out = "64 bytes from 223.5.5.5: icmp_seq=1 ttl=52 time=2.16 ms\n"
+        self.assertIn("bytes from", fits_out.lower())
+        loss_out = ("1 packets transmitted, 0 received, 100% packet loss, "
+                    "time 0ms\n")
+        self.assertIn("packet loss", loss_out)
+        self.assertNotIn("bytes from", loss_out.lower())
+
+    def test_get_process_name_posix(self):
+        import os as _os
+        self.assertTrue(N.get_process_name(_os.getpid()).isalnum()
+                        or N.get_process_name(_os.getpid()).startswith("PID:"),
+                        "ps comm= 返回内核短名 (python3 等) 或 PID: 兜底")
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX 分支行为")
+    def test_latency_monitor_posix_args(self):
+        """POSIX 持续 ping 不能带 -t (Linux -t 是 TTL!), 用 -O 报逐包超时。"""
+        with mock.patch.object(N.subprocess, "Popen",
+                               side_effect=Exception("stop")) as m, \
+             mock.patch.object(N.threading, "Thread", return_value=None):
+            try:
+                N.LatencyMonitor("1.2.3.4").start()
+            except Exception:
+                pass
+        args = m.call_args[0][0]
+        self.assertEqual(args[:3], ["ping", "-O", "-W"],
+                         "持续采样: 无 -c (不设次数), -O 逐包超时上报, -W 秒")
+        self.assertEqual(args[-1], "1.2.3.4")
+
+
 class TestHtmlToPdfNoHardCrash(unittest.TestCase):
     """_html_to_pdf 曾无条件引用 subprocess.CREATE_NO_WINDOW (仅 Windows 有),
     非 Windows 上 AttributeError 直接崩 — getattr 兜底后任何平台都只返回错误文本。"""

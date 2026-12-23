@@ -542,8 +542,9 @@ class TestLanSubnetFilter(unittest.TestCase):
         nets = [{"ip": "192.168.1.10", "prefix": 24,
                  "network": ipaddress.IPv4Network("192.168.1.0/24"),
                  "alias": "以太网"}]
-        with mock.patch.object(np, "run_cmd",
-                               return_value=(0, self.ARP, "")), \
+        with mock.patch.object(np.os, "name", "nt"), \
+                mock.patch.object(np, "run_cmd",
+                                  return_value=(0, self.ARP, "")), \
                 mock.patch.object(np, "get_local_ip",
                                   return_value="192.168.1.10"), \
                 mock.patch.object(np, "get_default_gateway",
@@ -606,8 +607,9 @@ class TestLanSubnetFilter(unittest.TestCase):
 
     def test_peer_vendor_from_gateway_mac(self):
         """网关 MAC 走权威字段, 厂商由同一张 OUI 表出 (verify 1.2)。"""
-        with mock.patch.object(np, "run_cmd",
-                               return_value=(0, self.ARP, "")), \
+        with mock.patch.object(np.os, "name", "nt"), \
+                mock.patch.object(np, "run_cmd",
+                                  return_value=(0, self.ARP, "")), \
                 mock.patch.object(np, "get_local_ip",
                                   return_value="192.168.1.10"), \
                 mock.patch.object(np, "get_default_gateway",
@@ -998,8 +1000,9 @@ class TestLanL2VendorSupplement(unittest.TestCase):
                  "alias": "以太网"}]
         sniff = {"ok": True, "frames": 3, "neighbors": neighbors,
                  "window_s": 1}
-        with mock.patch.object(np, "run_cmd",
-                               return_value=(0, self.ARP, "")), \
+        with mock.patch.object(np.os, "name", "nt"), \
+                mock.patch.object(np, "run_cmd",
+                                  return_value=(0, self.ARP, "")), \
                 mock.patch.object(np, "get_local_ip",
                                   return_value="192.168.1.10"), \
                 mock.patch.object(np, "get_default_gateway",

@@ -167,7 +167,16 @@ LAN_WITH_DISCLOSURE = {
 # ─────────────────────── S1/S2 · MTU 误报与修复命令 ───────────────────────
 
 class TestMtuProbeConfirmation(unittest.TestCase):
-    """S1: 二分丢一个包不得把路径 MTU 判成 1499。"""
+    """S1: 二分丢一个包不得把路径 MTU 判成 1499。
+
+    v1.29.0: 钉 Windows 语义 — 假 ping 按 `-l payload` 构造 Windows 输出,
+    POSIX 分支命令形态与信号词不同 (见 test_v1290_linux_port)。
+    """
+
+    def setUp(self):
+        p = mock.patch.object(N.os, "name", "nt")
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_lost_probe_does_not_produce_false_1499(self):
         """复现实测: 1472 字节的包丢一次 → 旧实现报 1499 并报警。"""

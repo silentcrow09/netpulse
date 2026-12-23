@@ -391,7 +391,10 @@ class TestArpRoute(unittest.TestCase):
     def _route(self):
         def fake_run(cmd, *a, **k):
             return 0, self.ROUTE_OUT, ""
-        with mock.patch.object(np, "run_cmd", side_effect=fake_run), \
+        # v1.29.0: 钉 Windows 语义 — POSIX 走 ip route 适配层, 这些用例测的
+        # 是 route print 文本解析与判定
+        with mock.patch.object(np.os, "name", "nt"), \
+             mock.patch.object(np, "run_cmd", side_effect=fake_run), \
              mock.patch.object(np, "_iface_alias_by_ip", return_value=dict(self.ALIAS)):
             return np.RouteTableAnalyzer().detect()
 
@@ -400,7 +403,8 @@ class TestArpRoute(unittest.TestCase):
             if "arp" in cmd:
                 return 0, arp_out, ""
             return 0, "", ""
-        with mock.patch.object(np, "run_cmd", side_effect=fake_run), \
+        with mock.patch.object(np.os, "name", "nt"), \
+             mock.patch.object(np, "run_cmd", side_effect=fake_run), \
              mock.patch.object(np, "get_default_gateway", return_value=gateway):
             return np.ARPAnalyzer().detect()
 
@@ -572,7 +576,10 @@ class TestEgress(unittest.TestCase):
                 return 0, out, ""
             return 0, "", ""
 
-        with mock.patch.object(np, "run_cmd", side_effect=fake_run), \
+        # v1.29.0: 钉 Windows 语义 (route print 文本解析用例, POSIX 走
+        # _route_print_raw 适配层; 不钉会吃到真系统数据或空结果)
+        with mock.patch.object(np.os, "name", "nt"), \
+             mock.patch.object(np, "run_cmd", side_effect=fake_run), \
              mock.patch.object(np, "parse_tracert_output", return_value=[]), \
              mock.patch.object(np, "ping_host", return_value={
                  "avg_ms": 10, "jitter_ms": 1, "loss_pct": 0, "max_ms": 20,
@@ -978,7 +985,9 @@ class TestTcp(unittest.TestCase):
                 return code, netstat_out, ""
             return 0, "Start Port : 49152\nNumber of Ports : 16384\n", ""
 
-        with mock.patch.object(np, "run_cmd", side_effect=fake_run_cmd), \
+        # v1.29.0: 钉 Windows 语义 (netstat -ano 文本解析用例; POSIX 走 ss 适配层)
+        with mock.patch.object(np.os, "name", "nt"), \
+             mock.patch.object(np, "run_cmd", side_effect=fake_run_cmd), \
              mock.patch.object(np, "get_process_name", return_value="test.exe"):
             return np.TCPConnectionAnalyzer().detect()
 
@@ -1041,7 +1050,8 @@ class TestLoop(unittest.TestCase):
                         if arp_ok else (1, "", "失败"))
             return 0, "", ""
 
-        with mock.patch.object(np, "run_cmd", side_effect=fake_run_cmd), \
+        with mock.patch.object(np.os, "name", "nt"), \
+             mock.patch.object(np, "run_cmd", side_effect=fake_run_cmd), \
              mock.patch.object(np, "get_default_gateway", return_value=GW), \
              mock.patch.object(np, "get_local_ip", return_value="192.168.1.10"), \
              mock.patch.object(np, "ping_host", return_value=ping):

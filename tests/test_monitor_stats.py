@@ -78,7 +78,16 @@ def _fake_ping_run_cmd(true_payload_cap, lang, timeout_payloads=frozenset()):
 
 
 class TestProbePathMtu(unittest.TestCase):
-    """_probe_path_mtu: 二分查找 + 三态判读 (太大/放行/无信号)."""
+    """_probe_path_mtu: 二分查找 + 三态判读 (太大/放行/无信号).
+
+    v1.29.0: 钉 Windows 语义 — 假 ping 按 `-l payload` 构造 Windows 输出,
+    POSIX 分支命令形态与信号词不同 (见 test_v1290_linux_port)。
+    """
+
+    def setUp(self):
+        p = mock.patch.object(N.os, "name", "nt")
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_converges_english_output(self):
         """真实路径 MTU 1280 (payload cap 1252), 英文输出 → 精确收敛."""
@@ -125,7 +134,16 @@ class TestProbePathMtu(unittest.TestCase):
 
 
 class TestTcpStatsSnapshot(unittest.TestCase):
-    """_tcp_stats_snapshot: PowerShell 主路 + netstat -s 回退."""
+    """_tcp_stats_snapshot: PowerShell 主路 + netstat -s 回退.
+
+    v1.29.0: 钉 Windows 语义 — POSIX 分支直接读 /proc/net/snmp
+    (见 test_v1290_linux_port), 与本类的两条 Windows 采集路径无关。
+    """
+
+    def setUp(self):
+        p = mock.patch.object(N.os, "name", "nt")
+        p.start()
+        self.addCleanup(p.stop)
 
     _PS_JSON = json.dumps({
         "SegmentSent": 200000, "SegmentReceived": 190000,
