@@ -3646,12 +3646,23 @@ def _find_ookla_speedtest():
         return fallback
 
     # 5. PATH 里的 speedtest (用户全局安装的情况)
-    code, out, _ = run_cmd("where speedtest", timeout=5)
-    if code == 0 and out.strip():
-        candidate = out.strip().split("\n")[0].strip()
-        if os.path.exists(candidate) and os.path.getsize(candidate) > 1000:
-            OOKLA_AVAILABLE = True
-            return candidate
+    if os.name == "posix":
+        # POSIX (v1.29.0): 官方 CLI Linux 版二进制名无 .exe
+        exe = shutil.which("speedtest")
+        if exe:
+            try:
+                if os.path.getsize(exe) > 1000:
+                    OOKLA_AVAILABLE = True
+                    return exe
+            except OSError:
+                pass
+    else:
+        code, out, _ = run_cmd("where speedtest", timeout=5)
+        if code == 0 and out.strip():
+            candidate = out.strip().split("\n")[0].strip()
+            if os.path.exists(candidate) and os.path.getsize(candidate) > 1000:
+                OOKLA_AVAILABLE = True
+                return candidate
 
     OOKLA_AVAILABLE = False
     return None
@@ -5849,8 +5860,50 @@ def format_speed(mbps):
 
 
 def get_network_adapters():
-    """获取网络适配器信息"""
+    """获取网络适配器信息
+
+    POSIX (v1.29.0): `ip -o link` + /sys/class/net。status 用 operstate
+    (UP→Up / DOWN→Down / UNKNOWN→"" 如实留空); 链路速率读
+    /sys/class/net/<dev>/speed (单位 Mbps, 物理口才有, 虚拟口读会 EINVAL,
+    失败留空不猜); 虚拟口判定走 _is_virtual_iface 关键字表 (POSIX 无
+    权威 Virtual 属性); description 留空 (驱动描述不可移植)。
+    """
     adapters = []
+    if os.name == "posix":
+        code, out, _ = run_cmd(["ip", "-o", "link"], shell=False, timeout=5)
+        for line in (out or "").split("\n"):
+            m = re.match(r"\d+:\s+([^:@]+)(?:@\S+)?:\s+<([^>]*)>", line)
+            if not m:
+                continue
+            dev, flags = m.group(1), m.group(2)
+            if dev == "lo":
+                continue
+            sm = re.search(r"\bstate\s+(\w+)", line)
+            state = sm.group(1) if sm else ""
+            # TUN/TAP 特征: link/none (无链路层) 或 POINTOPOINT — 必判虚拟口,
+            # 且不读速率 (用户态工具可能伪造 speed 文件, 如 TUN 报 10 Gbps)
+            is_tun = ("link/none" in line) or ("POINTOPOINT" in flags)
+            status = {"UP": "Up", "DOWN": "Down"}.get(state.upper(), "")
+            speed = ""
+            if "link/ether" in line and not is_tun:
+                try:
+                    with open(f"/sys/class/net/{dev}/speed",
+                              encoding="ascii") as f:
+                        sp = int(f.read().strip())
+                    speed = (f"{sp // 1000:g} Gbps" if sp >= 1000
+                             else f"{sp} Mbps")
+                except (OSError, ValueError):
+                    pass    # 未协商: 留空, 不猜
+            adapters.append({
+                "name": dev,
+                "description": "",
+                "status": status,
+                "link_speed": speed,
+                "media_type": "",
+                "physical_media": "",
+                "virtual": bool(_is_virtual_iface(dev) or is_tun),
+            })
+        return adapters
     code, out, _ = run_ps(
         "Get-NetAdapter | Select-Object Name, InterfaceDescription, Status, "
         "LinkSpeed, MediaType, PhysicalMediaType, Virtual | ConvertTo-Json"
@@ -9291,9 +9344,15 @@ class Iperf3Tester:
         fallback = os.path.join(_app_data_dir(), "NetPulse", exe_name)
         if os.path.exists(fallback):
             return fallback
-        code, out, _ = run_cmd("where iperf3", timeout=5)
-        if code == 0 and out.strip():
-            return out.strip().split("\n")[0].strip()
+        if os.name == "posix":
+            # POSIX (v1.29.0): 走系统包管理器安装的 iperf3
+            exe = shutil.which("iperf3")
+            if exe:
+                return exe
+        else:
+            code, out, _ = run_cmd("where iperf3", timeout=5)
+            if code == 0 and out.strip():
+                return out.strip().split("\n")[0].strip()
 
         if not auto_download:
             return None
@@ -11518,7 +11577,26 @@ def _ipv6_global_ifaces():
     Windows 权威来源 (Get-NetIPAddress), 比解析 ipconfig 文本可靠:
     ipconfig 只给地址, 给不出地址挂在哪块网卡上。
     取不到时返回 [] (调用方按"来源未知"处理, 不下结论)。
+
+    POSIX (v1.29.0): `ip -o -6 addr show scope global`, 输出行第 2 列是
+    接口名, inet6 后是地址 (含 /prefixlen, 去掉)。
     """
+    if os.name == "posix":
+        code, out, _ = run_cmd(
+            ["ip", "-o", "-6", "addr", "show", "scope", "global"],
+            shell=False, timeout=5)
+        result = []
+        for line in (out or "").split("\n"):
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            dev = parts[1]
+            for i, tok in enumerate(parts):
+                if tok == "inet6" and i + 1 < len(parts):
+                    addr = parts[i + 1].split("%")[0].split("/")[0]
+                    if _is_ipv6_global_addr(addr):
+                        result.append((addr, dev))
+        return result
     code, out, _ = run_ps(
         "Get-NetIPAddress -AddressFamily IPv6 | "
         "Where-Object {$_.IPAddress -notlike 'fe80*' -and $_.IPAddress -ne '::1'} | "
@@ -11603,8 +11681,10 @@ class IPv6Tester:
         else:
             ipv6_source = "none"
 
-        # 2. 检查 IPv6 路由
-        code, route_out, _ = run_cmd("route print ::/0")
+        # 2. 检查 IPv6 路由 (POSIX: ip -6 route 的默认路由同为 ::/0)
+        code, route_out, _ = run_cmd(
+            "ip -6 route show" if os.name == "posix" else "route print ::/0",
+            timeout=10)
         has_ipv6_route = "::/0" in route_out
 
         # 3. IPv6 连通性测试
@@ -14108,6 +14188,30 @@ class ProxyDetector:
     # ── 来源 2: WinHTTP (系统服务层代理, netsh 查看) ──
     def _read_winhttp(self):
         out = {}
+        if os.name == "posix":
+            # POSIX (v1.29.0): 无 winhttp。命令行走 env (来源 3), 桌面代理
+            # 尽力读 GNOME 设置; 读不到如实标注, 不猜
+            code, raw, _ = run_cmd(
+                "gsettings get org.gnome.system.proxy mode", timeout=3)
+            mode = (raw or "").strip().strip("'")
+            if mode and mode != "@as []" and mode != "none":
+                host = ""
+                port = ""
+                _c2, hraw, _ = run_cmd(
+                    "gsettings get org.gnome.system.proxy.https host", timeout=3)
+                _c3, praw, _ = run_cmd(
+                    "gsettings get org.gnome.system.proxy.https port", timeout=3)
+                host = (hraw or "").strip().strip("'")
+                port = (praw or "").strip()
+                out["raw"] = f"gsettings mode={mode}" + \
+                    (f" https={host}:{port}" if host and port else "")
+                out["summary"] = (f"桌面代理已配置 ({mode}"
+                                  + (f", {host}:{port}" if host and port else "")
+                                  + ")")
+            else:
+                out["raw"] = ""
+                out["summary"] = "直接访问 (无系统级代理)"
+            return out
         code, raw, _ = run_cmd("netsh winhttp show proxy", timeout=10)
         out["raw"] = (raw or "").strip()
         text = out["raw"]

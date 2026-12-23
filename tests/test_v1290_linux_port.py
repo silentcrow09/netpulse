@@ -427,6 +427,57 @@ class TestTcpAdapters(unittest.TestCase):
         self.assertEqual(args[-1], "1.2.3.4")
 
 
+class TestAdapterEnumeration(unittest.TestCase):
+    """get_network_adapters POSIX: ip -o link + /sys/class/net。"""
+
+    def test_physical_tun_and_state(self):
+        ip_link = (
+            "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN "
+            "mode DEFAULT group default qlen 1000\\    link/loopback "
+            "00:00:00:00:00:00 brd 00:00:00:00:00:00\n"
+            "2: enp43s0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel "
+            "state UP mode DEFAULT group default qlen 1000\\    link/ether "
+            "e4:a8:df:c1:4b:a4 brd ff:ff:ff:ff:ff:ff\n"
+            "4: et-svc: <POINTOPOINT,UP,LOWER_UP> mtu 1360 qdisc fq_codel "
+            "state UNKNOWN mode DEFAULT group default qlen 500\\    link/none\n"
+        )
+        fake_speed = mock.mock_open(read_data="1000\n")
+        handlers = {
+            "/sys/class/net/enp43s0/speed": mock.mock_open(read_data="1000\n"),
+            "/sys/class/net/et-svc/speed": mock.mock_open(read_data="10000\n"),
+            "/sys/class/net/wlp45s0/speed": mock.mock_open(read_data="-1\n"),
+        }
+
+        def fake_open(path, *a, **kw):
+            return handlers.get(str(path),
+                                mock.mock_open(read_data=""))(str(path), *a, **kw)
+
+        with mock.patch.object(N, "run_cmd",
+                               return_value=(0, ip_link, "")), \
+             mock.patch("builtins.open", fake_open):
+            adapters = N.get_network_adapters()
+        by_name = {a["name"]: a for a in adapters}
+        self.assertNotIn("lo", by_name, "回环口不列出 (Windows 口径一致)")
+        phys = by_name["enp43s0"]
+        self.assertEqual((phys["status"], phys["link_speed"], phys["virtual"]),
+                         ("Up", "1 Gbps", False),
+                         "物理口: operstate UP→Up, sysfs 速率 Mbps→Gbps 格式化")
+        tun = by_name["et-svc"]
+        self.assertTrue(tun["virtual"],
+                        "POINTOPOINT/link/none 的 TUN 必判虚拟口 "
+                        "(用户态工具可能伪造 speed=10G)")
+        self.assertEqual(tun["link_speed"], "",
+                         "TUN 不得采信速率文件")
+
+    def test_virtual_keyword_classification(self):
+        ip_link = ("5: wg0: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 "
+                   "qdisc noqueue state UNKNOWN mode DEFAULT group default "
+                   "qlen 500\\    link/none\n")
+        with mock.patch.object(N, "run_cmd", return_value=(0, ip_link, "")):
+            adapters = N.get_network_adapters()
+        self.assertEqual(adapters[0]["virtual"], True, "wg0 命中关键词判虚拟")
+
+
 class TestHtmlToPdfNoHardCrash(unittest.TestCase):
     """_html_to_pdf 曾无条件引用 subprocess.CREATE_NO_WINDOW (仅 Windows 有),
     非 Windows 上 AttributeError 直接崩 — getattr 兜底后任何平台都只返回错误文本。"""
