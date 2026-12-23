@@ -478,6 +478,41 @@ class TestAdapterEnumeration(unittest.TestCase):
         self.assertEqual(adapters[0]["virtual"], True, "wg0 命中关键词判虚拟")
 
 
+@unittest.skipIf(sys.platform == "win32", "POSIX 分支行为")
+class TestDhcpFallbackPosix(unittest.TestCase):
+    """DHCPDetector.detect_fallback POSIX: nmcli server_id → 服务器条目。"""
+
+    def test_nmcli_server_id_and_arp_mac(self):
+        nmcli_dhcp = ("DHCP4.OPTION[1]:expiry = 1766500000\n"
+                      "DHCP4.OPTION[12]:server_id = 192.168.1.1\n"
+                      "DHCP4.OPTION[13]:ip_address = 192.168.1.100\n")
+        with mock.patch.object(N, "run_cmd", side_effect=[
+                (0, "enp43s0\nlo\net-svc\n", ""),          # device status
+                (0, nmcli_dhcp, ""),                        # DHCP4 enp43s0
+                (0, "", ""),                                # DHCP4 et-svc
+                # _arp_table_raw 会自行适配, 桩给 ip neigh 原始格式
+                (0, "192.168.1.1 dev eth0 lladdr "
+                    "aa:bb:cc:dd:ee:ff REACHABLE\n", ""),
+        ]) as m, \
+             mock.patch.object(N, "get_local_ip",
+                               return_value="192.168.1.100"):
+            servers = N.DHCPDetector().detect_fallback()
+        self.assertEqual(len(servers), 1)
+        s = servers[0]
+        self.assertEqual(s["server_ip"], "192.168.1.1",
+                         "nmcli server_id 提取")
+        self.assertEqual(s["server_mac"], "aa-bb-cc-dd-ee-ff",
+                         "MAC 从 ARP 适配层文本提取 (冒号形态兼容)")
+        self.assertEqual(s["offered_ip"], "192.168.1.100")
+        self.assertEqual(s["source"], "nmcli/enp43s0")
+        self.assertIsNone(s["lease_time"], "租约时长拿不到必须 None, 不得写 0")
+        # lo 被跳过: DHCP4 只查了 2 个设备 + 1 次 arp
+        dhcp_calls = [c for c in m.call_args_list
+                      if c[0] and c[0][0] == ["nmcli", "-f", "DHCP4",
+                                              "device", "show", "lo"]]
+        self.assertEqual(dhcp_calls, [], "回环口不得进 DHCP 查询")
+
+
 class TestHtmlToPdfNoHardCrash(unittest.TestCase):
     """_html_to_pdf 曾无条件引用 subprocess.CREATE_NO_WINDOW (仅 Windows 有),
     非 Windows 上 AttributeError 直接崩 — getattr 兜底后任何平台都只返回错误文本。"""

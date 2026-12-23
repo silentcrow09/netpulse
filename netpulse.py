@@ -6104,9 +6104,96 @@ class DHCPDetector:
         return servers, None
 
     def detect_fallback(self):
-        """无 scapy 时的降级检测: ipconfig + 事件日志"""
+        """无 scapy 时的降级检测: ipconfig + 事件日志
+
+        POSIX (v1.29.0): NetworkManager 的 DHCP4 option (server_id) 优先;
+        NM 不管或没租约时翻 dhclient / systemd-networkd 租约文件; 都没有
+        返回空 (静态配置或 NM 不管理该口, 上层按「未检测到」处理, 不猜)。
+        """
         servers = []
-        # 当前 DHCP 服务器
+        if os.name == "posix":
+            local_ip = get_local_ip()
+            found = []   # [(server_ip, source)] 去重保序
+
+            def _add(ip, source):
+                try:
+                    ipaddress.IPv4Address(ip)
+                except Exception:
+                    return
+                if ip not in [f[0] for f in found]:
+                    found.append((ip, source))
+
+            # 1) NetworkManager: DHCP4.OPTION ... server_id = x.x.x.x
+            _c, devs_out, _ = run_cmd(
+                ["nmcli", "-t", "-f", "DEVICE", "device", "status"],
+                shell=False, timeout=5)
+            devs = [ln.split(":")[0] for ln in (devs_out or "").split("\n")
+                    if ln.strip() and ln.split(":")[0] not in ("lo", "")][:4]
+            for dev in devs:
+                _c, out, _ = run_cmd(
+                    ["nmcli", "-f", "DHCP4", "device", "show", dev],
+                    shell=False, timeout=5)
+                m = re.search(r"server_id\s*=\s*(\d+\.\d+\.\d+\.\d+)",
+                              out or "")
+                if m:
+                    _add(m.group(1), f"nmcli/{dev}")
+
+            # 2) 租约文件: dhclient (Debian) / systemd-networkd
+            if not found:
+                lease_txts = []
+                try:
+                    for name in sorted(os.listdir("/var/lib/dhcp")):
+                        if name.startswith("dhclient.") and \
+                                name.endswith(".leases"):
+                            lease_txts.append(
+                                os.path.join("/var/lib/dhcp", name))
+                except OSError:
+                    pass
+                try:
+                    for name in sorted(
+                            os.listdir("/run/systemd/netif/leases"))[-3:]:
+                        lease_txts.append(
+                            os.path.join("/run/systemd/netif/leases", name))
+                except OSError:
+                    pass
+                for path in lease_txts:
+                    try:
+                        with open(path, encoding="utf-8",
+                                  errors="replace") as f:
+                            txt = f.read()
+                    except OSError:
+                        continue
+                    for m in re.finditer(
+                            r"option dhcp-server-identifier "
+                            r"(\d+\.\d+\.\d+\.\d+)", txt):
+                        _add(m.group(1), "dhclient")
+                    for m in re.finditer(
+                            r"SERVER_ADDRESS=(\d+\.\d+\.\d+\.\d+)", txt):
+                        _add(m.group(1), "networkd")
+
+            # ARP 表查 MAC (与 Windows ipconfig 路径同构; 表只取一次)
+            _c2, arp_out, _ = _arp_table_raw()
+            for ip, source in found:
+                mac = "未知"
+                for arp_line in arp_out.split("\n"):
+                    if ip in arp_line:
+                        mm = re.search(
+                            r"([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}",
+                            arp_line)
+                        if mm:
+                            # group(0) 整体匹配 — group(1) 是重复组的最后一次
+                            # 捕获 ("ee-"), 不是完整 MAC
+                            mac = mm.group(0)
+                            break
+                servers.append({
+                    "server_ip": ip,
+                    "server_mac": mac,
+                    "offered_ip": local_ip,
+                    "lease_time": None,  # 租约时长文本口径不一, 留空不猜
+                    "source": source,
+                })
+            return servers
+        # 当前 DHCP 服务器 (Windows)
         code, out, _ = run_cmd("ipconfig /all")
         for line in out.split("\n"):
             if "DHCP Server" in line or "DHCP 服务器" in line:
