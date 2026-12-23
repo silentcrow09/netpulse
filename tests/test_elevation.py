@@ -89,6 +89,8 @@ class TestBuildElevatedLaunch(unittest.TestCase):
                         f"盘根 cwd 尾反斜杠必须翻倍转义, 实际: {lp_params!r}")
 
 
+@unittest.skipIf(sys.platform != "win32",
+                 "Windows UAC/ShellExecuteW 专属 (POSIX 行为见 test_v1290_linux_port)")
 class TestRelaunchElevated(unittest.TestCase):
     """ShellExecuteW 分支。"""
 
@@ -240,6 +242,9 @@ class TestOfferElevationRelaunch(unittest.TestCase):
             N._offer_elevation_relaunch(["--x"], reason="测试")
 
 
+@unittest.skipIf(sys.platform != "win32",
+                 "Npcap 安装提权链仅 Windows 语义 (ensure_scapy 的 Npcap 段 "
+                 "在 os.name=='nt' 门内, POSIX 不走)")
 class TestEnsureScapyRelaunch(unittest.TestCase):
     """ensure_scapy 失败分支的一键提权 (v1.9.11: 必须携带原始 argv)。"""
 
@@ -406,6 +411,9 @@ class TestOfferAdminFixShell(unittest.TestCase):
 
         stdout 也要 mock — v1.9.10 起交互提议检查双向 TTY, 管道环境下
         不 mock stdout 会环境依赖红。"""
+        if sys.platform != "win32":
+            self.skipTest("Windows ShellExecuteW 提权执行专属 "
+                          "(POSIX 无此执行路径, 净桩用例保留)")
         with mock.patch.object(N.sys.stdin, "isatty", return_value=True), \
              mock.patch.object(N.sys.stdout, "isatty", return_value=True), \
              mock.patch("builtins.input", return_value=answer), \

@@ -255,11 +255,33 @@ LOOPBACK_CONFIG = CONFIG["loopback"]
 
 
 def _is_admin():
-    """检测当前是否以管理员权限运行 (安装 Npcap 需要)"""
+    """检测当前是否以管理员/root 权限运行 (Npcap 安装 / 二层抓包需要)。
+
+    POSIX 走 os.geteuid (v1.29.0 Linux 移植); Windows 走 IsUserAnAdmin。
+    """
+    if os.name != "nt":
+        try:
+            return os.geteuid() == 0
+        except Exception:
+            return False
     try:
         return ctypes.windll.shell32.IsUserAnAdmin() != 0
     except Exception:
         return False
+
+
+def _app_data_dir():
+    """跨平台应用数据根目录 (v1.29.0 Linux 移植)。
+
+    Windows: %LOCALAPPDATA% (缺省 ~); POSIX: $XDG_DATA_HOME → ~/.local/share。
+    POSIX 上显式注入的 LOCALAPPDATA 也被尊重 (测试/便携部署兼容)。
+    消费方一律写 <本函数>/NetPulse/..., 等价于旧 %LOCALAPPDATA%\\NetPulse。
+    """
+    if os.name == "nt":
+        return os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return (os.environ.get("XDG_DATA_HOME")
+            or os.environ.get("LOCALAPPDATA")
+            or os.path.join(os.path.expanduser("~"), ".local", "share"))
 
 
 # ============================================================
@@ -344,6 +366,13 @@ def _relaunch_elevated(args_tail=None):
       FileNotFoundError 直接死掉 (用户现场: 输入 [A] 后新窗口闪退)。
       该变量随进程环境继承传给新实例 (含经 wt.exe 中转), 已实测。
     """
+    if os.name != "nt":
+        # POSIX (v1.29.0): 无 UAC/ShellExecuteW, 明确给 root 重跑指引而非
+        # 报 Windows API 错误; args_tail 原样带回, 用户可整行复制
+        exe = _self_exe_path()
+        tail = " ".join(str(a) for a in (args_tail or []))
+        return False, (f"非 Windows 系统无 UAC 自提权, 请以 root 重跑: "
+                       f"sudo {exe}" + (f" {tail}" if tail else ""))
     try:
         lp_file, lp_params = _build_elevated_launch(args_tail)
         # 提权重启 = "新独立实例", 必须让 bootloader 重新解包而非复用旧目录。
@@ -3493,8 +3522,7 @@ def _download_iperf3(target_dir=None):
             os.remove(test_file)
             target_dir = app_dir
         except Exception:
-            target_dir = os.path.join(
-                os.environ.get("LOCALAPPDATA", tempfile.gettempdir()), "NetPulse")
+            target_dir = os.path.join(_app_data_dir(), "NetPulse")
     os.makedirs(target_dir, exist_ok=True)
     dst = os.path.join(target_dir, "iperf3.exe")
 
@@ -3595,8 +3623,7 @@ def _find_ookla_speedtest():
 
     # 4. %LOCALAPPDATA%\NetPulse\speedtest\ (用户手动放置的回退落点)
     fallback = os.path.join(
-        os.environ.get("LOCALAPPDATA", tempfile.gettempdir()),
-        "NetPulse", "speedtest", exe_name)
+        _app_data_dir(), "NetPulse", "speedtest", exe_name)
     if os.path.exists(fallback) and os.path.getsize(fallback) > 1000:
         OOKLA_AVAILABLE = True
         return fallback
@@ -3823,7 +3850,7 @@ def _fetch_latest_version(timeout=UPDATE_CHECK_TIMEOUT_S):
 
 
 def _update_cache_path():
-    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    base = _app_data_dir()
     return os.path.join(base, "NetPulse", "update_check.json")
 
 
@@ -8910,9 +8937,7 @@ class Iperf3Tester:
             return path
         # 程序目录不可写时 _download_iperf3 的回退落点: %LOCALAPPDATA%\NetPulse\
         # (补上这层查找, 避免"上次自动下载成功, 这次又提示未找到"反复询问)
-        fallback = os.path.join(
-            os.environ.get("LOCALAPPDATA", tempfile.gettempdir()),
-            "NetPulse", exe_name)
+        fallback = os.path.join(_app_data_dir(), "NetPulse", exe_name)
         if os.path.exists(fallback):
             return fallback
         code, out, _ = run_cmd("where iperf3", timeout=5)
@@ -25367,10 +25392,14 @@ def _report_dir():
         os.makedirs(d, exist_ok=True)
         return d
     except OSError:
-        # 回退: 用户主目录下的 NetPulse 目录
-        fallback = os.path.join(
-            os.path.expanduser("~"), "NetPulse", "reports",
-            datetime.now().strftime("%Y-%m-%d"))
+        # 回退: 用户数据目录下的 NetPulse 目录
+        # (Win: %USERPROFILE%\NetPulse 语义不变; POSIX: XDG_DATA_HOME, v1.29.0)
+        if os.name == "nt":
+            fb_base = os.path.expanduser("~")
+        else:
+            fb_base = _app_data_dir()
+        fallback = os.path.join(fb_base, "NetPulse", "reports",
+                                datetime.now().strftime("%Y-%m-%d"))
         os.makedirs(fallback, exist_ok=True)
         return fallback
 
@@ -26836,7 +26865,9 @@ def _default_browser_exe():
     if not m:
         return None
     exe = m.group(1).strip('"')
-    if os.path.basename(exe).lower() not in _CHROMIUM_BROWSER_EXES:
+    # basename 判定须按 Windows 路径语义: 注册表命令里是反斜杠路径, POSIX 的
+    # os.path.basename 不切反斜杠 → 判定误失败恒 None (v1.29.0, 跨平台测试)
+    if os.path.basename(exe.replace("\\", "/")).lower() not in _CHROMIUM_BROWSER_EXES:
         return None
     return exe
 
@@ -26847,7 +26878,18 @@ def _find_pdf_browser():
     Edge 是 Win10/11 系统必装且同为 Chromium 内核, 无头打印行为与 Chrome
     完全一致 — 探测链覆盖后, PDF 能力实际是"Windows 自带, 零额外安装"。
     找不到返回 None — 调用方静默跳过 PDF, 不阻塞现场流程 (Ctrl+P 兜底)。
+
+    POSIX (v1.29.0): PATH 上探测 Chromium 系浏览器 — 无头 --print-to-pdf
+    与 --app= 窗口都是内核能力, 装了哪个用哪个; 全无则 None。
     """
+    if os.name == "posix":
+        for name in ("google-chrome", "google-chrome-stable", "chromium",
+                     "chromium-browser", "microsoft-edge", "microsoft-edge-stable",
+                     "brave-browser", "brave", "vivaldi", "vivaldi-stable"):
+            exe = shutil.which(name)
+            if exe:
+                return exe
+        return None
     pf = os.environ.get("ProgramFiles", r"C://Program Files")
     pf86 = os.environ.get("ProgramFiles(x86)", r"C://Program Files (x86)")
     lad = os.environ.get("LOCALAPPDATA", "")
@@ -26909,7 +26951,7 @@ def _html_to_pdf(chrome_exe, html_path, pdf_path, timeout=90):
     try:
         # CREATE_NO_WINDOW: 不闪黑框 (现场模式在 cmd 里, 子进程弹窗很突兀)
         subprocess.run(cmd, capture_output=True, timeout=timeout,
-                       creationflags=subprocess.CREATE_NO_WINDOW)
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 0:
             return None
         return "Chrome 未产出 PDF 文件"
@@ -27078,10 +27120,9 @@ def run_site_visit(customer=None, install=False, pip_mirror=None):
         # → 自动用默认浏览器打开 HTML, Ctrl+P 另存 PDF (任何浏览器都支持)
         print(_c("  → 无 Chromium 内核浏览器可无头出 PDF, 用默认浏览器打开 HTML...",
                  C_GRAY))
-        try:
-            os.startfile(base + ".html")
+        if _open_report_path(base + ".html"):
             print(_c("    在浏览器里 Ctrl+P → 另存为 PDF 即可", C_GRAY))
-        except OSError:
+        else:
             print(_c("    请手动打开 HTML 后 Ctrl+P 另存为 PDF", C_GRAY))
 
     print()
@@ -27096,10 +27137,7 @@ def run_site_visit(customer=None, install=False, pip_mirror=None):
     print(_c("        完整版与 .json 随工单带回, 供专家会诊与后台深析。", C_GRAY))
 
     # v1.14.7: 自动打开报告所在文件夹, 省去手动找文件 (失败静默不影响收尾)
-    try:
-        os.startfile(os.path.dirname(done[0][1]))
-    except Exception:
-        pass
+    _open_report_path(os.path.dirname(done[0][1]))
 
 
 
@@ -27178,6 +27216,8 @@ def _desktop_netpulse_dir():
     都不可写则返回 None, 由调用方退化到 reports/ 目录。
     """
     cands = []
+    # POSIX (v1.29.0 决策): 不在 Linux 桌面建目录 — 「报告放桌面」是 Windows
+    # 习惯, Linux 侧一律走 _report_dir() 的 XDG 落点 (见 test_v160_scene 回归)
     real = _known_folder_desktop()
     if real:
         cands.append(os.path.join(real, "NetPulse"))
@@ -27221,6 +27261,26 @@ def _export_scene_report(profile, title, report=None):
     return path, None
 
 
+def _open_report_path(path):
+    """跨平台用系统默认程序打开文件/目录 (v1.29.0, 统一原 4 处 os.startfile)。
+
+    Windows: os.startfile; POSIX: xdg-open (缺席 = 无桌面环境, 返回 False)。
+    永不抛异常; 打开失败返回 False, 提示文案由调用方决定。
+    """
+    try:
+        if sys.platform == "win32":
+            os.startfile(path)
+            return True
+        exe = shutil.which("xdg-open")
+        if not exe:
+            return False
+        subprocess.Popen([exe, str(path)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except Exception:
+        return False
+
+
 def _pause_menu_or_open(path=None):
     """完成屏暂停 (控制台现代化批次 2): Enter=返回菜单, [H]=打开报告。
 
@@ -27234,12 +27294,7 @@ def _pause_menu_or_open(path=None):
         print()
         return
     if path and ans in ("h", "open"):
-        try:
-            if sys.platform == "win32":
-                os.startfile(path)
-            else:
-                webbrowser.open("file://" + path)
-        except Exception:
+        if not _open_report_path(path):
             try:
                 print(_c(f"  ✗ 无法打开报告: {path}", C_YELLOW))
             except Exception:
@@ -28477,10 +28532,11 @@ _GUI_RESUME_WRITE_LOCK = threading.Lock()
 
 
 def _gui_resume_path():
-    """续跑点路径: %LOCALAPPDATA%\\NetPulse\\resume.json (测试可覆盖)"""
+    """续跑点路径: <应用数据目录>/NetPulse/resume.json (Win: %LOCALAPPDATA%,
+    POSIX: XDG_DATA_HOME v1.29.0; 测试可覆盖)"""
     if _GUI_RESUME_PATH:
         return _GUI_RESUME_PATH
-    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    base = _app_data_dir()
     return os.path.join(base, "NetPulse", _GUI_RESUME_FILE)
 
 
@@ -33313,11 +33369,10 @@ class _GuiHandler(http.server.BaseHTTPRequestHandler):
                 return self._send(200 if path else 400,
                                   {"path": path, "err": err})
             if p == "/api/open-folder":
-                try:
-                    os.startfile(_desktop_netpulse_dir() or _report_dir())
+                if _open_report_path(_desktop_netpulse_dir() or _report_dir()):
                     return self._send(200, {"ok": True})
-                except Exception as e:
-                    return self._send(400, {"ok": False, "err": str(e)})
+                return self._send(400, {"ok": False,
+                                        "err": "系统无可用桌面打开程序 (xdg-open)"})
             if p == "/api/shutdown":
                 # v1.22.0 (Task 3): 盯障 running 纳入拦截口径 — 非 force
                 # 409 (防丢当轮报告/孤儿 ping); force 放行, 放行前尽力
@@ -33463,10 +33518,11 @@ def _gui_app_profile_dir():
     空四百多像素)。独立 profile 让 app 窗口走独立进程, 尺寸参数才真的
     生效 (实测独立 profile 下连开两次都是 1180x680)。
 
-    目录位置: %LOCALAPPDATA%\\NetPulse\\gui-chrome-profile (持久化 →
-    二次启动不必重建 profile); 不可写时退化到临时目录。
+    目录位置: <应用数据目录>/NetPulse/gui-chrome-profile (Win: %LOCALAPPDATA%;
+    POSIX: XDG_DATA_HOME, v1.29.0)。持久化 → 二次启动不必重建 profile;
+    不可写时退化到临时目录。
     """
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    base = _app_data_dir()
     d = os.path.join(base, "NetPulse", "gui-chrome-profile")
     try:
         os.makedirs(d, exist_ok=True)
@@ -33515,8 +33571,9 @@ def _gui_launch_browser(url):
 
 
 def _gui_state_dir():
-    """GUI 状态目录 (v1.28.0): %LOCALAPPDATA%\\NetPulse, 不可写退到临时目录。"""
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    """GUI 状态目录 (v1.28.0): <应用数据目录>/NetPulse (Win: %LOCALAPPDATA%,
+    POSIX: XDG_DATA_HOME v1.29.0), 不可写退到临时目录。"""
+    base = _app_data_dir()
     d = os.path.join(base, "NetPulse")
     try:
         os.makedirs(d, exist_ok=True)
@@ -34467,8 +34524,9 @@ def _log_ssl_context():
 
 
 def _log_config_path():
-    """上报配置路径: %LOCALAPPDATA%\\NetPulse\\log_report.json"""
-    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    """上报配置路径: <应用数据目录>/NetPulse/log_report.json
+    (Win: %LOCALAPPDATA%, POSIX: XDG_DATA_HOME v1.29.0)"""
+    base = _app_data_dir()
     return os.path.join(base, "NetPulse", "log_report.json")
 
 

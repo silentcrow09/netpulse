@@ -30,6 +30,8 @@ class _FakeKernel32:
         return 0 if self.vt_fail else 1
 
 
+@unittest.skipIf(sys.platform != "win32",
+                 "Windows kernel32 VT 操控专属 (POSIX 终端原生 ANSI, _cli_enable_vt 恒 True)")
 class TestVtAutoNoColor(unittest.TestCase):
     """S1/S2: VT 确认失败 -> 自动 _C_NOCOLOR; 成功 -> 颜色行为不变。"""
 
@@ -294,29 +296,35 @@ class TestHealthBox(unittest.TestCase):
 
 
 class TestPauseMenuOrOpen(unittest.TestCase):
-    """S7: 完成屏快捷键 Enter 回菜单 / [H] 打开报告。"""
+    """S7: 完成屏快捷键 Enter 回菜单 / [H] 打开报告。
+
+    v1.29.0: 打开动作统一走 _open_report_path (跨平台), 测试桩打在
+    助手上, 平台无关。
+    """
+
+    def _mock_open(self, opened):
+        return mock.patch.object(N, "_open_report_path",
+                                 side_effect=lambda p:
+                                     (opened.append(p), True)[1])
 
     def test_h_opens_report_once(self):
         opened = []
         with mock.patch("builtins.input", return_value="h"), \
-             mock.patch("os.startfile", side_effect=opened.append,
-                        create=True):
+             self._mock_open(opened):
             N._pause_menu_or_open(r"D:\x\r.html")
         self.assertEqual(opened, [r"D:\x\r.html"])
 
     def test_enter_never_opens(self):
         opened = []
         with mock.patch("builtins.input", return_value=""), \
-             mock.patch("os.startfile", side_effect=opened.append,
-                        create=True):
+             self._mock_open(opened):
             N._pause_menu_or_open(r"D:\x\r.html")
         self.assertEqual(opened, [])
 
     def test_no_path_no_open_branch(self):
         opened = []
         with mock.patch("builtins.input", return_value="h"), \
-             mock.patch("os.startfile", side_effect=opened.append,
-                        create=True):
+             self._mock_open(opened):
             N._pause_menu_or_open(None)
         self.assertEqual(opened, [], "无报告路径时 [H] 不得触发打开")
 

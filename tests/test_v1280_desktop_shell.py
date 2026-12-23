@@ -95,6 +95,8 @@ class TestGeometry(unittest.TestCase):
         except OSError:
             pass
 
+    @unittest.skipIf(sys.platform != "win32",
+                     "窗口几何 x/y 依赖 Win32 虚拟屏探测 (POSIX 返回 None)")
     def test_roundtrip_normal(self):
         win = _FakeWin()
         win.events.shown = _FakeShown(True)
@@ -135,6 +137,8 @@ class TestGeometry(unittest.TestCase):
         self.assertNotIn("x", d)
         self.assertNotIn("y", d)
 
+    @unittest.skipIf(sys.platform != "win32",
+                     "窗口几何 x/y 依赖 Win32 虚拟屏探测 (POSIX 返回 None)")
     def test_maximized_keeps_previous_normal_geometry(self):
         with open(self.path, "w", encoding="utf-8") as f:
             json.dump({"width": 1000, "height": 700, "x": 50, "y": 60}, f)
@@ -339,6 +343,8 @@ class TestBusyCloseMessage(unittest.TestCase):
 
 class TestConsoleStdio(unittest.TestCase):
 
+    @unittest.skipIf(sys.platform != "win32",
+                     "控制台接回 (_attach_parent_console/WriteConsoleW) 仅 Windows 语义")
     def test_missing_streams_and_no_attach_sets_no_console(self):
         old_out, old_err, old_in = sys.stdout, sys.stderr, sys.stdin
         old_flag = np._NO_CONSOLE

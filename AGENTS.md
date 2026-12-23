@@ -4,6 +4,8 @@
 
 **当前工作区在 `D:\Work\Projects\NetPulse`，git 读写全部正常**，可直接 `add` / `commit` / `push`。
 
+**Linux 开发机（2026-12-23 起，v1.29.0 Linux 客户端移植）**：`/media/simon/Data/Work/Projects/NetPulse`，Debian + Python 3.13。解释器只有 `python3`——验证命令里的 `python` 在该机用 `python3` 代替；系统无 pip/venv，scapy 依赖走 `apt install python3-scapy`。平台策略（`_app_data_dir` / `_is_admin` / `_find_pdf_browser` 等 POSIX 分支）有行为锁：`tests/test_v1290_linux_port.py`。
+
 历史遗留：早期在 UNC 共享路径 `\\172.168.1.1\...` 上出现过 `fatal: unable to write new index file`。该路径目前不使用；若将来回到 UNC 路径，已知两个坑：
 
 1. 提交类操作（写 `.git/index`）可能失败 → 只读操作可用，提交交给用户手动执行
