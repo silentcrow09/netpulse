@@ -3527,7 +3527,14 @@ def _download_iperf3(target_dir=None):
     """下载 iperf3 Windows 二进制并解压到 target_dir。返回 (ok, path_or_msg)。
 
     target_dir: None 时优先选程序目录, 不可写则回退到 %LOCALAPPDATA%\\NetPulse\\。
+
+    POSIX (v1.29.0): 不下载 — Windows zip 里的 exe 在 Linux 无意义,
+    一律走系统包管理器 (apt/dnf install iperf3), _find_iperf3 的
+    shutil.which 已覆盖。
     """
+    if os.name == "posix":
+        return False, "Linux 请用系统包管理器安装 iperf3 (例: apt install iperf3)"
+
     # 选目标目录
     if target_dir is None:
         app_dir = os.path.dirname(os.path.abspath(
@@ -3614,7 +3621,8 @@ def _find_ookla_speedtest():
     调用方降级跳过 Ookla 测速)。
     """
     global OOKLA_AVAILABLE
-    exe_name = "speedtest.exe"
+    # POSIX (v1.29.0): Ookla Linux CLI 二进制名无 .exe (apt/手动放置均同)
+    exe_name = "speedtest" if os.name == "posix" else "speedtest.exe"
 
     # 1. PyInstaller 打包模式: 优先查 sys._MEIPASS (临时解压目录)
     meipass = getattr(sys, "_MEIPASS", None)
@@ -7443,8 +7451,10 @@ class SpeedTester:
             callback("Ookla Speedtest 官方测速中 (可选, 结果仅供参考)...")
         exe = _find_ookla_speedtest()
         if not exe:
-            return {"error": "未找到 speedtest.exe (Ookla CLI), 无法运行官方测速; "
-                             "可从 speedtest.net 下载放入 speedtest/ 子目录",
+            return {"error": ("未找到 Ookla 官方 CLI (%s), 无法运行官方测速; "
+                              "可从 speedtest.net 下载放入 speedtest/ 子目录"
+                              % ("speedtest" if os.name == "posix"
+                                 else "speedtest.exe")),
                     "method": "ookla"}
 
         # 构造命令: --format=json 输出纯 JSON (含 log + result 两种 type)
