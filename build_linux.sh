@@ -34,12 +34,13 @@ echo "── 清理旧构建 ──"
 rm -rf build/pyi-linux dist/NetPulse
 
 echo "── PyInstaller 单文件打包 ──"
+# --specpath 会让 --add-data 相对路径按 spec 目录解析, 这里用绝对路径
 $PY -m PyInstaller --onefile --clean -y \
     --name NetPulse \
     --distpath dist \
     --workpath build/pyi-linux \
     --specpath build/pyi-linux \
-    --add-data "netpulse.ico:." \
+    --add-data "$PWD/netpulse.ico:." \
     netpulse.py
 
 echo "── 完成 ──"

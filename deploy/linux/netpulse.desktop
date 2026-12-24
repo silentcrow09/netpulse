@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=NetPulse
+GenericName=网络诊断工具
+Comment=单文件网络诊断 (链路质量 / 测速 / 故障定位)
+Exec=netpulse --gui
+Icon=netpulse
+Terminal=false
+Categories=Network;Utility;System;
+StartupWMClass=NetPulse
+Keywords=network;ping;speedtest;诊断;测速;
