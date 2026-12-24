@@ -6261,9 +6261,11 @@ class DHCPDetector:
                 callback(self.results["summary"])
             return self.results
 
+        scapy_err = None
         if SCAPY_AVAILABLE:
             servers, err = self.detect_scapy(timeout=10)
             if err:
+                scapy_err = err
                 errors.append(err)
             method = "scapy"
             if servers:
@@ -6279,7 +6281,10 @@ class DHCPDetector:
                     dhcp_conflict = True
             else:
                 servers = self.detect_fallback()
-                method = "scapy+fallback"
+                # v1.29.2: 工具自身失败/受限 (如非 root 时 scapy 报 Operation not
+                # permitted) ≠ 链路结论 —— 不能写成「发现 0 个 DHCP 服务器」并
+                # 报「未收到任何 Offer」警告 (AGENTS.md 判级口径第 11 条)。
+                method = "scapy_blocked" if scapy_err else "scapy+fallback"
         else:
             servers = self.detect_fallback()
             method = "ipconfig"
@@ -6316,7 +6321,16 @@ class DHCPDetector:
         # v1.26.6 (审查建议 8): 只改结论句不够 —— 徽章仍是绿的「完成」, 与
         # 「结果不完整」自相矛盾 (与本轮 D-17「无证据不写未发现」同一口径)。
         # 这里补一条 warning 级 issue, 状态随之升「警告」。
-        if method == "scapy+fallback":
+        if method == "scapy_blocked":
+            # 工具受限: info 级, 不升状态、不扣分 —— 只说明「未取到有效测量」。
+            issues.append({
+                "type": "dhcp_tool_limited",
+                "severity": "info",
+                "message": "DHCP 完整检测未能执行 (抓包受限), 仅读取当前 DHCP 配置",
+                "detail": (f"{scapy_err} —— 工具自身受限, 未取到有效测量, "
+                           "不能据此判断是否存在多服务器干扰或抢答"),
+            })
+        elif method == "scapy+fallback":
             # v1.26.6 (复验建议 9): 原先这句话既进 errors 又进 issues, 报告卡里
             # 同一事实出现两次 (一条警告 + 一条信息)。这里只保留 issue。
             issues.append({
@@ -6328,18 +6342,22 @@ class DHCPDetector:
                            "多服务器干扰或抢答"),
             })
         # v1.26.6 (审查建议 9): summary 不得与发现项矛盾 —— 降级时不再写「正常」。
-        _tail = ""
-        if interference:
-            _tail += " — 存在多服务器干扰!"
-        if dhcp_conflict:
-            _tail += " — 检测到 DHCP 抢答!"
-        if not _tail:
-            if method == "scapy+fallback":
-                _tail = " — 结果不完整 (完整检测未收到任何 Offer)"
-            elif method == "ipconfig":
-                _tail = " — 已降级检测 (scapy 未安装, 仅能看到当前 DHCP 服务器)"
-            else:
-                _tail = " — 正常"
+        if method == "scapy_blocked":
+            summary = "DHCP 完整检测未能执行 (抓包受限), 仅读取当前 DHCP 配置"
+        else:
+            _tail = ""
+            if interference:
+                _tail += " — 存在多服务器干扰!"
+            if dhcp_conflict:
+                _tail += " — 检测到 DHCP 抢答!"
+            if not _tail:
+                if method == "scapy+fallback":
+                    _tail = " — 结果不完整 (完整检测未收到任何 Offer)"
+                elif method == "ipconfig":
+                    _tail = " — 已降级检测 (scapy 未安装, 仅能看到当前 DHCP 服务器)"
+                else:
+                    _tail = " — 正常"
+            summary = f"发现 {len(servers)} 个 DHCP 服务器" + _tail
         self.results = {
             "servers": servers,
             "interference": interference,
@@ -6350,7 +6368,7 @@ class DHCPDetector:
             "errors": errors,
             "issues": issues,
             "timestamp": datetime.now().isoformat(),
-            "summary": f"发现 {len(servers)} 个 DHCP 服务器" + _tail,
+            "summary": summary,
         }
         if callback:
             callback(self.results["summary"])
@@ -8155,7 +8173,9 @@ def _npcap_dll():
     win_dll = getattr(ctypes, "WinDLL", None)
     if win_dll is None:                      # 非 Windows 平台: 静默不可用
         _NPCAP_STATE["dll"] = None
-        _NPCAP_STATE["err"] = "当前系统不支持 Npcap 二层注入"
+        # v1.29.2: Linux 客户端不提 Windows 专属驱动 Npcap
+        _NPCAP_STATE["err"] = ("当前系统不支持 Npcap 二层注入" if os.name == "nt"
+                               else "当前平台暂不支持二层环回注入 (Npcap 仅适用于 Windows)")
         return None
     for path in _NPCAP_DLL_PATHS:
         if not os.path.exists(path):
@@ -9778,7 +9798,7 @@ def _render_speedtest_html(res):
     g_rest = grade[len(g0):].strip(" ()") if g0 != "—" else ""
     grade_letter = g0
     grade_note = g_rest or ""
-    # idle_rtt 已在上方 Ookla/回退分支中赋值 (Ookla 用 server_latency_ms, 回退用网关延迟)
+    # idle_rtt 已在上方 Ookla/回退分支中赋值 (Ookla 用 server_latency_ms, 回退用外网目标延迟)
     loaded_rtt = res.get("loaded_rtt_ms")
     bloat_ms = res.get("bufferbloat_ms")
     down_series = res.get("down_series") or []
@@ -11090,16 +11110,24 @@ def _probe_path_mtu(target):
     # 1500 却测出 1499)。用**标准载荷 1472 字节 (DF 置位)** 再打 N 次:
     #   有任意一次通 → 路径 MTU 就是 1500, 不得报分片风险;
     #   全不通       → 二分收敛值就是真实路径 MTU。
+    # v1.29.2 POSIX: 与上方二分探测同样分平台 —— Windows 的 `-f -l` 在 Linux
+    # 是 flood + preload (`ping: cannot set preload to value greater than 3`),
+    # 且 `-w 2000` 在 Linux 会等 2000 秒; 确认探测漏做分支会让 1500 路径被误判
+    # 「复核不可通 (0/3)」, 真实 1492 路径还可能被误报分片风险。
     path_mtu = best_mtu + 28
     confirm_probes = 0
     confirm_ok = 0
     if path_mtu >= _MTU_CONFIRM_MIN_MTU:
         confirm_probes = _MTU_CONFIRM_PROBES
+        confirm_cmd = (
+            f"ping -M do -s {_MTU_STANDARD_PAYLOAD} -c 1 -W 2 {target}"
+            if os.name == "posix"
+            else f"ping -f -l {_MTU_STANDARD_PAYLOAD} -n 1 -w 2000 {target}")
         for _ in range(confirm_probes):
-            code, out, _ = run_cmd(
-                f"ping -f -l {_MTU_STANDARD_PAYLOAD} -n 1 -w 2000 {target}",
-                timeout=5)
-            if ("TTL=" in out or "回复" in out or "Reply" in out):
+            code, out, _ = run_cmd(confirm_cmd, timeout=5)
+            # 与二分段 `fits` 同一套双语回包判据 (Linux iputils 输出 "bytes from")
+            if ("TTL=" in out or "回复" in out or "Reply" in out
+                    or "bytes from" in out.lower()):
                 confirm_ok += 1
         if confirm_ok > 0:
             path_mtu = _MTU_STANDARD
@@ -14568,6 +14596,10 @@ class ProxyDetector:
                 env_ep = v.split("://", 1)[-1].rstrip("/")
                 break
         endpoint = wininet.get("proxy_endpoint") if wininet_on else env_ep
+        # v1.29.2: Linux 无 winreg, WinINET 恒读不到; 若探测目标实际来自环境变量,
+        # 结论必须说「环境变量代理」, 不能写成「系统代理开启」与指标卡
+        # 「系统代理: 关」自相矛盾 (Windows 下 wininet_on=True 文案逐字不变)。
+        proxy_source = "system" if wininet_on else ("env" if env_ep else "none")
         if callback:
             callback("检查 hosts 文件...")
         hosts_check = self._read_hosts()
@@ -14690,14 +14722,22 @@ class ProxyDetector:
         if verdict == "none":
             summary = "未配置系统代理 (WinINET/WinHTTP/环境变量)"
         elif verdict == "ok_both":
-            summary = (f"系统代理开启且可用 ({endpoint}: 经代理 "
-                       f"{probe.get('via_proxy_status')} / 直连 {probe.get('direct_status')})")
+            if proxy_source == "env":
+                summary = (f"环境变量代理可用 ({endpoint}: 经代理 "
+                           f"{probe.get('via_proxy_status')} / 直连 {probe.get('direct_status')})")
+            else:
+                summary = (f"系统代理开启且可用 ({endpoint}: 经代理 "
+                           f"{probe.get('via_proxy_status')} / 直连 {probe.get('direct_status')})")
         elif verdict == "pac":
             summary = f"PAC 自动配置模式 ({pac_url})"
         elif verdict == "unreachable":
-            summary = f"系统代理开启但代理服务器 {endpoint} 不可达 — 疑似断网根因"
+            summary = (f"环境变量代理 {endpoint} 不可达"
+                       if proxy_source == "env"
+                       else f"系统代理开启但代理服务器 {endpoint} 不可达 — 疑似断网根因")
         elif verdict == "no_forward":
-            summary = f"系统代理开启但无法转发请求 ({endpoint}) — 疑似断网根因"
+            summary = (f"环境变量代理无法转发请求 ({endpoint})"
+                       if proxy_source == "env"
+                       else f"系统代理开启但无法转发请求 ({endpoint}) — 疑似断网根因")
         elif verdict == "only_proxy":
             summary = "仅能经代理上网 (直连失败), 关闭代理会断网"
         elif verdict == "both_fail_443_ok":
@@ -14708,7 +14748,10 @@ class ProxyDetector:
                        "网关/外网检测判断")
 
         self.results = {
-            "method": "winreg + netsh + 环境变量 + hosts + 转发探测",
+            "method": ("winreg + netsh + 环境变量 + hosts + 转发探测"
+                       if os.name == "nt"
+                       else "gsettings + 环境变量 + hosts + 转发探测"),
+            "proxy_source": proxy_source,
             "wininet": wininet,
             "winhttp": winhttp,
             "env_proxies": env,
@@ -20816,10 +20859,11 @@ def _metrics_speedtest(res):
             # v1.26.6 (复验应修 4): 「测速方式」不能还写绿色的「国内HTTP+上行」——
             # 与同卡结论「测速 (失败): 未取到有效测速结果」自相矛盾。
             out.append(("测速方式", "未测到 (测速源失败)", "warn"))
-            # v1.26.6 (复验 R 轮观察): 网关延迟来自 ping, 与测速源无关, 失败时仍有效。
+            # v1.26.6 (复验 R 轮观察): 空闲延迟来自外网 ping, 与测速源无关, 失败时仍有效。
             if idle is not None:
-                out.append(("延迟(网关)", f"{idle:.0f} ms",
-                            "ok" if idle < 30 else "warn"))
+                out.append(("延迟(外网)", f"{idle:.0f} ms",
+                            "ok" if idle < 30 else "warn",
+                            f"对外网目标 {BUFFERBLOAT_TARGET} 测, 非网关"))
         else:
             if down:
                 out.append(("下载", f"{down} Mbps",
@@ -20828,8 +20872,9 @@ def _metrics_speedtest(res):
                 out.append(("上传", f"{up} Mbps",
                             "ok" if up >= ul_warn else "warn"))
             if idle is not None:
-                out.append(("延迟(网关)", f"{idle:.0f} ms",
-                            "ok" if idle < 30 else "warn"))
+                out.append(("延迟(外网)", f"{idle:.0f} ms",
+                            "ok" if idle < 30 else "warn",
+                            f"对外网目标 {BUFFERBLOAT_TARGET} 测, 非网关"))
             if grade:
                 lv = "ok" if grade.startswith(("A", "B")) else "warn"
                 g0 = grade.split(" ", 1)[0]
@@ -21207,7 +21252,7 @@ def _issues_bufferbloat(res):
             "text": "Bufferbloat 检测未能建立有效负载（测速源不可用）",
             "impact": "负载下延迟未实际测量，检测结果不可信",
             "action": ("检查外网连通性后重试；或手动打满带宽（如用 speedtest）"
-                       "后观察网关延迟")
+                       "后观察外网延迟 (不是网关延迟)")
         }]
     bloat = res.get("bloat_ms", 0)
     th_bb = THRESHOLDS["bufferbloat"]["bloat_ms"]
@@ -21633,6 +21678,8 @@ def _verdict_dhcp(res):
         return f"发现 {n} 个 DHCP 服务器 - 检测到 DHCP 抢答"
     if method == "static":
         return "本机当前出口未启用 DHCP (静态 IP 配置), 无需检测 DHCP 服务器"
+    if method == "scapy_blocked":
+        return "DHCP 完整检测未能执行 (抓包受限), 仅读取当前 DHCP 配置"
     if method == "ipconfig":
         # v1.26.6 (审查建议 9): 不写「正常」—— scapy 未安装时本轮根本没做
         # 完整检测, 说「正常」是把「没测」说成「测过且合格」。
@@ -21666,22 +21713,38 @@ def _issues_dhcp(res):
         })
     # v1.26.6 (M3): 消费探针产出的 issues (英文 severity → 报告层中文)。
     # 抢答原先只写在 errors 里, 既升不了状态也不进待办清单。
+    # v1.29.2: Npcap 是 Windows 专属驱动, POSIX 侧建议不得出现。
+    _posix = os.name == "posix"
     for i in (res.get("issues") or []):
         if isinstance(i, dict):
             # v1.26.6 (复验 R-1): 建议按 issue 类型给 —— 「结果不完整」「scapy
-            # 未安装」「抢答」三者的处理办法完全不同, 不能共用一套。
-            if i.get("type") == "dhcp_incomplete":
+            # 未安装」「抓包受限」「抢答」处理办法完全不同, 不能共用一套。
+            t = i.get("type", "")
+            if t == "dhcp_tool_limited":
+                action = ("① 以 root/sudo 权限重跑本模块 (Linux 原始套接字抓包需要 root) "
+                          "② 或仅参考当前 DHCP 配置, 本轮不代表链路故障"
+                          if _posix else
+                          "① 以管理员身份重跑并确认 Npcap 已安装 "
+                          "② 本轮不代表链路故障")
+            elif t == "dhcp_incomplete":
                 action = ("① 确认防火墙/安全软件是否拦了 DHCP 广播 "
+                          "② 装 scapy 并以 root 权限复测 "
+                          "③ 核对本机是否使用静态 IP (静态 IP 环境本就没有 DHCP Offer)"
+                          if _posix else
+                          "① 确认防火墙/安全软件是否拦了 DHCP 广播 "
                           "② 装 scapy + Npcap 后复测 "
                           "③ 核对本机是否使用静态 IP (静态 IP 环境本就没有 DHCP Offer)")
-            elif i.get("type") == "dhcp_degraded":
-                action = "安装 scapy + Npcap 启用完整检测 (可发现多服务器干扰与抢答)"
+            elif t == "dhcp_degraded":
+                action = ("安装 scapy 并以 root 权限启用完整检测 (可发现多服务器干扰与抢答)"
+                          if _posix else
+                          "安装 scapy + Npcap 启用完整检测 (可发现多服务器干扰与抢答)")
             else:
                 action = ("① 找出误开 DHCP 的设备并关闭其 DHCP 服务 "
                           "② 主路由开启 DHCP 防护 (DHCP Snooping) "
                           "③ 换静态 IP 复测, 核对是否仍拿到非预期地址")
             out.append({
-                "severity": "异常" if i.get("severity") == "critical" else "警告",
+                "severity": {"critical": "异常", "warning": "警告"}.get(
+                    i.get("severity"), "信息"),
                 "text": i.get("message", ""),
                 "impact": i.get("detail", ""),
                 "action": action,
@@ -21690,7 +21753,8 @@ def _issues_dhcp(res):
     # 这时再建议「安装 scapy」与事实矛盾。
     for e in res.get("errors", []):
         if isinstance(e, str):
-            action = ("安装 scapy + Npcap 启用完整检测"
+            action = (("安装 scapy 并以 root 权限启用完整检测"
+                       if _posix else "安装 scapy + Npcap 启用完整检测")
                       if "scapy 未安装" in e else "")
             out.append({"severity": "信息", "text": e,
                         "impact": "", "action": action})
@@ -35039,7 +35103,8 @@ def main():
                         help="端口探测目标, 格式 host:port (如 223.5.5.5:53) 或 "
                              "host:port1-port2 范围 (如 10.0.0.1:1-1024) 或 "
                              "host:port,port (如 8.8.8.8:80,443,8000-8100); "
-                             "可多次指定或用逗号分隔, 例: --port-target 223.5.5.5:53,10.0.0.1:1-1024")
+                             "逗号只用于同主机多端口/端口段, 多主机须多次指定本参数, "
+                             "例: --port-target 223.5.5.5:53 --port-target 10.0.0.1:1-1024")
     parser.add_argument("--port-proto", choices=["tcp", "udp", "both"], default="tcp",
                         help="端口探测协议 (默认 tcp); both = TCP 与 UDP 均测")
     parser.add_argument("--port-count", type=int, default=2, metavar="N",

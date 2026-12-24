@@ -7,6 +7,26 @@
 
 ## [Unreleased]
 
+### 修复（v1.29.1 Linux 实机全量诊断报告审查）
+
+- **MTU 标准载荷确认探测在 Linux 上失效**：二分探测已有 POSIX 分支，但 `_probe_path_mtu`
+  的 1472 字节确认探测仍硬编码 Windows `ping -f -l 1472 -n 1 -w 2000`（Linux `-f` 是
+  flood/preload，报 `cannot set preload to value greater than 3`；`-w 2000` 会等 2000 秒），
+  导致报告误写「标准载荷复核不可通 (0/3 通过)」，真实 1492 路径还可能被误报分片风险。
+  现确认探测与二分探测分平台，POSIX 走 `ping -M do -s 1472 -c 1 -W 2` 并共用
+  `fits` 双语回包判据（含 `bytes from`）；新增 POSIX 确认探测行为锁 2 例。
+- **代理检测 Linux 文案自相矛盾**：无 `winreg` 时 WinINET 恒读不到，仅环境变量代理有值，
+  但结论仍写「系统代理开启且可用」，与指标卡「系统代理: 关」打架。现按实际来源命名
+  （「环境变量代理可用」），Windows 原文案逐字不变。
+- **DHCP 把工具受限写成探测结果并扣分**：非 root 时 scapy 报 `Operation not permitted`，
+  旧版写「发现 0 个 DHCP 服务器 - 结果不完整」并扣 2 分、建议装 Windows 专属 Npcap。
+  现新增 `scapy_blocked` 口径：信息级不升状态不扣分，结论写「完整检测未能执行 (抓包受限),
+  仅读取当前 DHCP 配置」，建议平台化（POSIX 给 sudo 指引）。
+- **测速与环回残留旧口径/Windows 术语**：测速指标卡「延迟(网关)」改为「延迟(外网)」并注明
+  实测目标 `223.5.5.5`（与 Bufferbloat 同源）；Bufferbloat 旧兜底建议「观察网关延迟」同步
+  改为外网；环回测速非 Windows 不再提 Npcap；`--port-target` 帮助文案澄清逗号仅用于同主机
+  多端口、多主机须多次传参。
+
 ## [1.29.1] - 2026-12-24
 
 ### 新增（Linux 客户端移植，v1.29.0 全部改动随本版发布）

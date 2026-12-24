@@ -12,6 +12,7 @@
 跑用: cd 到项目根目录, `python3 tests/test_v1290_linux_port.py`
 """
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -405,6 +406,54 @@ class TestTcpAdapters(unittest.TestCase):
         self.assertIn("packet loss", loss_out)
         self.assertNotIn("bytes from", loss_out.lower())
 
+    def _posix_mtu_ping(self, max_payload):
+        """锁 POSIX 确认探测命令: 二分与确认都必须是 `-M do -s ... -c 1 -W 2`。"""
+        cmds = []
+
+        def _run(cmd, timeout=None, **kw):
+            cmds.append(cmd)
+            self.assertNotIn(" -f ", cmd,
+                             "Linux ping -f 是 flood/preload, 不是 DF")
+            self.assertNotIn(" -l ", cmd,
+                             "Linux ping -l 是 TTL/preload, 不是 payload")
+            self.assertIn("-M do", cmd)
+            self.assertIn("-c 1", cmd)
+            self.assertIn("-W 2", cmd)
+            m = re.search(r"-s (\d+)", cmd)
+            size = int(m.group(1))
+            if size > max_payload:
+                return 1, ("From 223.5.5.5 icmp_seq=1 Frag needed and DF set "
+                           "(mtu = 1500)\n"), ""
+            return 0, (f"{size + 8} bytes from 223.5.5.5: icmp_seq=1 "
+                       f"ttl=52 time=2.16 ms\n"), ""
+
+        return _run, cmds
+
+    def test_mtu_confirm_probe_posix_standard_1500(self):
+        """POSIX 确认探测必须用 iputils 参数, 且识别 'bytes from' 回包。"""
+        fake, cmds = self._posix_mtu_ping(1472)
+        with mock.patch.object(N.os, "name", "posix"), \
+             mock.patch.object(N, "run_cmd", side_effect=fake):
+            res = N._probe_path_mtu("223.5.5.5")
+        self.assertEqual(res["path_mtu"], 1500)
+        self.assertFalse(res["fragmentation_risk"])
+        self.assertTrue(res["mtu_confirmed"])
+        self.assertEqual(res["confirm_result"], "3/3 通过")
+        # 末尾 3 次确认探测也走 POSIX 命令 (而不是 Windows 的 -f -l)
+        for cmd in cmds[-3:]:
+            self.assertIn("-s 1472", cmd)
+
+    def test_mtu_confirm_probe_posix_real_pppoe_1492(self):
+        """真实 1492 路径在 POSIX 下确认探测全不通, 不得被洗成 1500。"""
+        fake, cmds = self._posix_mtu_ping(1464)
+        with mock.patch.object(N.os, "name", "posix"), \
+             mock.patch.object(N, "run_cmd", side_effect=fake):
+            res = N._probe_path_mtu("223.5.5.5")
+        self.assertEqual(res["path_mtu"], 1492)
+        self.assertTrue(res["fragmentation_risk"])
+        self.assertFalse(res["mtu_confirmed"])
+        self.assertEqual(res["confirm_result"], "0/3 通过")
+
     def test_get_process_name_posix(self):
         import os as _os
         self.assertTrue(N.get_process_name(_os.getpid()).isalnum()
@@ -511,6 +560,93 @@ class TestDhcpFallbackPosix(unittest.TestCase):
                       if c[0] and c[0][0] == ["nmcli", "-f", "DHCP4",
                                               "device", "show", "lo"]]
         self.assertEqual(dhcp_calls, [], "回环口不得进 DHCP 查询")
+
+
+class TestProxySummarySource(unittest.TestCase):
+    """v1.29.2: 代理结论必须按实际来源取名, 不与「系统代理: 关」打架。"""
+
+    def _detect(self, wininet, env):
+        probe = {"tcp_ok": True, "via_proxy_ok": True, "direct_ok": True,
+                 "via_proxy_status": 200, "direct_status": 200,
+                 "direct_443_ok": True}
+        with mock.patch.object(N.ProxyDetector, "_read_wininet",
+                               return_value=wininet), \
+             mock.patch.object(N.ProxyDetector, "_read_winhttp",
+                               return_value={}), \
+             mock.patch.object(N.ProxyDetector, "_read_env",
+                               return_value=env), \
+             mock.patch.object(N.ProxyDetector, "_read_vpn_adapters",
+                               return_value=[]), \
+             mock.patch.object(N.ProxyDetector, "_read_hosts",
+                               return_value={"hijacked": [], "suspicious": [],
+                                             "software_maps": [], "total_entries": 0}), \
+             mock.patch.object(N.ProxyDetector, "_probe",
+                               return_value=probe), \
+             mock.patch.object(N.ProxyDetector, "_probe_pac",
+                               return_value=None), \
+             mock.patch.object(N, "_loopback_route_info", return_value=None):
+            return N.ProxyDetector().detect()
+
+    def test_env_proxy_not_called_system_proxy(self):
+        """Linux 无 winreg, 仅环境变量代理 → 不得写「系统代理开启」。"""
+        res = self._detect({"read_error": "No module named 'winreg'"},
+                           {"HTTP_PROXY": "http://127.0.0.1:34643"})
+        self.assertEqual(res["proxy_source"], "env")
+        self.assertIn("环境变量代理可用", res["summary"])
+        self.assertNotIn("系统代理开启", res["summary"])
+        self.assertIn("127.0.0.1:34643", res["summary"])
+
+    def test_wininet_proxy_keeps_windows_wording(self):
+        """WinINET 系统代理开启 → Windows 原文案逐字不变。"""
+        res = self._detect({"proxy_enable": True,
+                            "proxy_endpoint": "127.0.0.1:8080"}, {})
+        self.assertEqual(res["proxy_source"], "system")
+        self.assertIn("系统代理开启且可用", res["summary"])
+
+
+class TestDhcpToolLimitedPosix(unittest.TestCase):
+    """v1.29.2: 非 root scapy 抓包受限 = 工具受限, 不是「没发现 DHCP 服务器」。"""
+
+    def _detect(self):
+        det = N.DHCPDetector()
+        with mock.patch.object(N, "SCAPY_AVAILABLE", True), \
+             mock.patch.object(N, "_dhcp_status_on_egress",
+                               return_value="unknown"), \
+             mock.patch.object(det, "detect_scapy",
+                               return_value=([], "scapy 检测失败: [Errno 1] Operation not permitted")), \
+             mock.patch.object(det, "detect_fallback", return_value=[]):
+            return det.detect()
+
+    def test_scapy_permission_error_is_tool_limited_not_finding(self):
+        res = self._detect()
+        self.assertEqual(res["method"], "scapy_blocked")
+        self.assertEqual(N.determine_status(res), "完成",
+                         "工具受限不得升警告、不得扣分")
+        self.assertNotIn("发现 0 个 DHCP 服务器", res["summary"])
+        self.assertIn("未能执行", res["summary"])
+        self.assertEqual([i["type"] for i in res["issues"]],
+                         ["dhcp_tool_limited"])
+        self.assertEqual(res["issues"][0]["severity"], "info")
+        items = N._issues_dhcp(res)
+        self.assertEqual(items[0]["severity"], "信息")
+        self.assertNotIn("Npcap", items[0]["action"],
+                         "POSIX 侧建议不得出现 Windows 专属 Npcap")
+
+
+class TestSpeedtestLatencyLabel(unittest.TestCase):
+    """v1.29.2: 测速内联空闲延迟测的是外网目标, 指标卡不得标成「延迟(网关)」。"""
+
+    def test_idle_latency_label_is_external(self):
+        for measured in (True, False):
+            res = {"measured": measured, "download_mbps": 78.5,
+                   "upload_mbps": 55.0, "idle_rtt_ms": 5.0,
+                   "bufferbloat_grade": "A (优秀, 无缓冲膨胀)"}
+            items = N._metrics_speedtest(res)
+            labels = [it[0] for it in items]
+            self.assertIn("延迟(外网)", labels)
+            self.assertNotIn("延迟(网关)", labels)
+            lat = [it for it in items if it[0] == "延迟(外网)"][0]
+            self.assertIn(N.BUFFERBLOAT_TARGET, lat[3])
 
 
 class TestGuiIconPng(unittest.TestCase):
