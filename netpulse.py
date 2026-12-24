@@ -3796,7 +3796,7 @@ def ensure_scapy(auto_yes=False, mirror=None, force_non_tty=False,
 # ============================================================
 
 APP_NAME = "NetPulse"
-APP_VERSION = "1.28.2"
+APP_VERSION = "1.29.1"
 # JSON 结果 Schema 版本 (对应 schema/netpulse-result-v{主.次}.json 文件)。
 # 唯一来源 — build_report / --json-schema / debug-bundle 三处统一消费。
 SCHEMA_VERSION = "1.2.0"
@@ -28716,6 +28716,7 @@ def _GUI_RESET_FOR_TEST():
     _GuiHandler.token = None
     _GuiHandler.shutdown_evt = None
     _GuiHandler.monitor = None   # v1.22.0: 盯障 GUI 会话 (_GUI_ACT_LOCK 无状态不清)
+    _GuiHandler.close_request = None   # v1.29.1: 页面关窗回调 (防测试间残留旧窗口)
     del _GUI_BROWSER_PROC[:]   # Task 6: 浏览器子进程句柄 (防测试间泄漏)
     _gui_release_single_instance()   # v1.28.0: 测试间不残留单实例锁
     with _GUI_NET_LOCK:        # 顶栏联网状态探测数据源 (v1.21.0 收尾)
@@ -29792,15 +29793,19 @@ class _GuiSession:
         cust = str(customer or "").strip()
         if not cust:
             return False, "客户名称必填"
+        # v1.29.1: 时间格式校验必须在 _begin 之前 —— _begin 一旦把 phase 置成
+        # running, 这里再返回错误就把会话卡在「在跑」上了。
+        ta, terr = _gui_norm_tested_at(tested_at)
+        if terr:
+            return False, terr
         keys = [k for k in all_module_keys() if k not in ("port", "iperf3")]
         ok, err = self._begin("site", keys)
         if not ok:
             return False, err
         with self._lock:
-            ta = str(tested_at or "").strip()
             if not ta:
-                # 决议: 页面 datetime-local 可能为空, 空值默认当前时间
-                # (终端口径: 回车 = 默认当前)
+                # 页面检测时间留空 (或用户没动过预填值): 按「开始检测的
+                # 那一刻」计 (终端口径: 回车 = 默认当前)
                 ta = datetime.now().strftime("%Y-%m-%d %H:%M")
             self._site = {"customer": cust,
                           "tested_at": ta,
@@ -30785,12 +30790,23 @@ input,select{ font-family:inherit; }
 #site-check{ max-width:760px; margin:0 auto; }
 .g-h2{ font-size:16px; font-weight:800; margin-bottom:12px; }
 #site-items{ border:1px solid var(--rule); border-radius:12px; padding:4px 20px; background:#fff; }
-.g-siteit{ display:flex; align-items:center; justify-content:space-between; gap:12px;
-           padding:8.5px 0; border-bottom:1px solid var(--soft); }
+.g-siteit{ display:flex; align-items:center; justify-content:space-between; gap:8px 14px;
+           flex-wrap:wrap; padding:8.5px 0; border-bottom:1px solid var(--soft); }
 .g-siteit:last-child{ border-bottom:none; }
 .g-siteit b{ font-size:13.5px; font-weight:600; }
-#site-items select{ height:32px; border:1px solid var(--rule); border-radius:7px; padding:0 10px;
-                    font-size:12.5px; color:var(--text); background:#fff; }
+/* 分段按钮 (设计稿 .seg 1:1): 机房核对每项的选项是一组分段按钮 ——
+   v1.29.1: 原先用的原生 <select> 下拉是引擎默认样式 (WebKitGTK / WebView2
+   各一套, 与设计语言不符), 且「未检查」只能靠「不选」表达, 用户看不出来。 */
+.seg{ display:flex; flex-wrap:wrap; margin-left:auto; border:1px solid var(--rule);
+      border-radius:7px; overflow:hidden; }
+.seg button{ border:none; border-left:1px solid var(--rule); background:#fff;
+             padding:4.5px 12px; font-size:12px; line-height:1.6; color:var(--dim);
+             white-space:nowrap; }
+.seg button:first-child{ border-left:none; }
+.seg button:hover{ background:var(--soft); }
+.seg button.on-ok{ background:#eaf4ee; color:var(--green); font-weight:700; }
+.seg button.on-bad{ background:#fbeeec; color:var(--red); font-weight:700; }
+.seg button.on-na{ background:var(--soft); color:var(--dim); font-weight:700; }
 
 /* ── 盯障三视图 (v1.22.0, design_ref/gui/monitor_design_v1.html 三节 1:1) ──
    四路状态点/✓✗ 的颜色属状态语义轴, 由 JS 从 status_colors 注入, CSS 只定
@@ -31005,6 +31021,7 @@ input,select{ font-family:inherit; }
 .modal-body{ font-size:13.5px; color:var(--text); line-height:1.75; margin-top:14px; }
 .modal-body b{ color:var(--red); }
 .modal-btns{ display:flex; justify-content:flex-end; gap:12px; margin-top:20px; }
+.modal-btns button:focus-visible{ outline:2px solid var(--navy-2); outline-offset:2px; }
 /* ══ 报告视图原生渲染 (v1.25.0, 方案A · design_ref/gui/report_native_design_v1.html)
    #g-frame / #mon-frame 由 iframe 改为内容 div, 组件样式 gp-* 前缀防冲突。
    状态色一律由 JS 从 /api/scenarios 下发的 COLORS/GRADES 赋 style, CSS 只管形状。 ══ */
@@ -31239,7 +31256,9 @@ _GUI_JS = r"""(function () {
                 leftProgress: false, siteFlow: false,
                 // v1.22.0 盯障: phase 随 monPoll 刷新 (关窗守卫/主页状态用)
                 diagRunning: false, monPhase: null, monTimer: null,
-                monLast: null, monLoad: false, monMins: 30, curMs: {} };
+                monLast: null, monLoad: false, monMins: 30, curMs: {},
+                // v1.29.1 机房核对: 已选项 {key: 选项} + 各键的异常选项表 (服务端下发)
+                siteChecks: {}, siteBad: {} };
   var mpOokla = false;   // v1.23.0 面板 Ookla 官方对照开关 (默认关, 真布尔直发)
 
   function $(s) { return document.querySelector(s); }
@@ -31255,6 +31274,72 @@ _GUI_JS = r"""(function () {
       .then(function (r) { return r.json(); });
   }
   function get(url) { return fetch(url).then(function (r) { return r.json(); }); }
+
+  // ── 通用确认弹层 (v1.29.1) ──
+  // window.confirm 在原生壳里是引擎自带的脚本对话框 (WebKitGTK 的标题还带
+  // 完整页面 URL), 样式与设计语言不符; 这里统一走 DOM 弹层 (与压测确认
+  // 同一套 .overlay/.modal)。排队执行: 同时只显示一个, 后来的等前一个答完
+  // (关窗确认撞上停止确认时互不顶掉)。Esc = 取消; 打开时焦点落在「取消」
+  // 上 —— 破坏性操作不默认确认。全部文案 textContent 落位, 无 innerHTML。
+  var confirmQ = [];
+  var confirmBusy = false;
+
+  function askConfirm(o) {
+    return new Promise(function (resolve) {
+      confirmQ.push({ o: o || {}, resolve: resolve });
+      if (!confirmBusy) nextConfirm();
+    });
+  }
+  function nextConfirm() {
+    var item = confirmQ.shift();
+    if (!item) { confirmBusy = false; return; }
+    confirmBusy = true;
+    var o = item.o;
+    var ov = $("#np-confirm-overlay");
+    var btnCancel = $("#np-confirm-cancel"), btnOk = $("#np-confirm-ok");
+    $("#np-confirm-t").textContent = o.title || "确认";
+    $("#np-confirm-b").textContent = o.body || "";
+    btnCancel.textContent = o.cancelText || "取消";
+    btnOk.textContent = o.okText || "确定";
+    var prevFocus = document.activeElement;
+    var settled = false;
+    function onKey(ev) {
+      if (ev.key === "Escape" || ev.key === "Esc") { ev.preventDefault(); done(false); }
+    }
+    function done(ok) {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener("keydown", onKey, true);
+      ov.style.display = "none";
+      if (prevFocus && prevFocus.focus) { try { prevFocus.focus(); } catch (e) {} }
+      item.resolve(!!ok);
+      nextConfirm();
+    }
+    btnCancel.onclick = function () { done(false); };
+    btnOk.onclick = function () { done(true); };
+    ov.style.display = "";
+    btnCancel.focus();
+    document.addEventListener("keydown", onKey, true);
+  }
+
+  // 原生窗口壳 (pywebview) 的关窗确认入口: Python 侧 closing 回调先取消关闭,
+  // 再经 evaluate_js 调它弹页面确认框。壳不让页面自己关窗, 所以确认后走
+  // /api/shutdown (force) 由服务端销毁窗口; 取消则什么都不做。
+  // 文案唯一来源是服务端 _gui_busy_close_message, 页面不另写一套。
+  // 防重入: 确认框还开着时又点了一次 × → 忽略 (不排队再弹一个, 否则用户
+  // 答完一个又来一个)。只有停止类确认才与它排队。
+  var closeAskPending = false;
+  window.__npCloseAsk = function (o) {
+    if (closeAskPending) return;
+    closeAskPending = true;
+    askConfirm({ title: "关闭窗口", body: (o && o.message) || "",
+                 okText: "仍要关闭", cancelText: "取消" })
+      .then(function (ok) {
+        closeAskPending = false;
+        if (!ok) return;
+        post(API.shutdown, { force: true });
+      });
+  };
 
   // ── 视图切换: 八个 section, display 控制 ──
   function show(view) {
@@ -31702,11 +31787,15 @@ _GUI_JS = r"""(function () {
   }
   // ── v1.24.0: 停止 / 接着跑 / 重新开始 ──
   function stopRun() {
-    if (!confirm("确认停止本轮诊断？已完成的项目会保留，之后可以接着跑。")) return;
-    post(API.runStop, {}).then(function (r) {
-      if (!(r && r.ok)) {
-        $("#p-err").textContent = (r && r.err) || "停止失败";
-      }
+    askConfirm({ title: "停止诊断",
+                 body: "确认停止本轮诊断？已完成的项目会保留，之后可以接着跑。",
+                 okText: "停止", cancelText: "继续诊断" }).then(function (ok) {
+      if (!ok) return;
+      post(API.runStop, {}).then(function (r) {
+        if (!(r && r.ok)) {
+          $("#p-err").textContent = (r && r.err) || "停止失败";
+        }
+      });
     });
   }
   function resumeRun() {
@@ -32256,30 +32345,41 @@ _GUI_JS = r"""(function () {
     $("#site-check").style.display = "none";
   }
   function renderSiteCheck() {
+    // 机房核对 (v1.29.1): 每项的选项渲染成设计稿的三态分段按钮
+    // (正常绿 / 异常红 / 未查灰)。哪些选项算异常 = 服务端下发的 bad 列表
+    // (与报告层 `sel in it["bad"]` 同一来源), 页面不自己判。
     var box = $("#site-items"); box.textContent = "";
+    state.siteChecks = {};
+    state.siteBad = {};
     (state.meta.site_items || []).forEach(function (it) {
+      state.siteBad[it.key] = it.bad || [];
       var wrap = el("div", "g-siteit");
       wrap.appendChild(el("b", null, it.label));
-      var sel = document.createElement("select");
-      var opt0 = document.createElement("option");
-      opt0.value = ""; opt0.textContent = "未检查";
-      sel.appendChild(opt0);
+      var seg = el("div", "seg");
+      seg.dataset.k = it.key;
       (it.options || []).forEach(function (o) {
-        var o1 = document.createElement("option");
-        o1.value = o; o1.textContent = o;
-        sel.appendChild(o1);
+        var b = el("button", null, o);
+        b.type = "button";
+        b.dataset.v = o;
+        b.setAttribute("aria-pressed", "false");
+        seg.appendChild(b);
       });
-      sel.dataset.k = it.key;
-      wrap.appendChild(sel);
+      // 「未查」是显式一档: 没查的项按「未检查」进报告 (不猜)
+      var na = el("button", "on-na", "未查");
+      na.type = "button";
+      na.dataset.v = "";
+      na.setAttribute("aria-pressed", "true");
+      seg.appendChild(na);
+      wrap.appendChild(seg);
       box.appendChild(wrap);
     });
   }
   function collectChecks() {
-    var checks = {};
-    document.querySelectorAll("#site-items select").forEach(function (s) {
-      if (s.value) checks[s.dataset.k] = s.value;
+    var out = {};
+    Object.keys(state.siteChecks).forEach(function (k) {
+      if (state.siteChecks[k]) out[k] = state.siteChecks[k];
     });
-    return checks;
+    return out;
   }
   function submitSite() {
     var cust = $("#site-cust").value.trim();
@@ -32384,11 +32484,15 @@ _GUI_JS = r"""(function () {
     });
   }
   function stopMon() {
-    if (!confirm("确认提前结束本次盯障？结束后自动生成报告。")) return;
-    post(API.monStop, {}).then(function (r) {
-      if (!(r && r.ok)) {
-        $("#mon-live-err").textContent = (r && r.err) || "停止失败";
-      }
+    askConfirm({ title: "停止盯障",
+                 body: "确认提前结束本次盯障？结束后自动生成报告。",
+                 okText: "结束盯障", cancelText: "继续盯障" }).then(function (ok) {
+      if (!ok) return;
+      post(API.monStop, {}).then(function (r) {
+        if (!(r && r.ok)) {
+          $("#mon-live-err").textContent = (r && r.err) || "停止失败";
+        }
+      });
     });
   }
 
@@ -32843,6 +32947,35 @@ _GUI_JS = r"""(function () {
       if (b) b.addEventListener("click", function () { doExport(k); });
     });
     $("#btn-site-start").addEventListener("click", submitSite);
+    // v1.29.1: 检测时间预填当前时刻 (设计稿即预填值)。用户没动就按它计;
+    // 清空则服务端按「开始检测的那一刻」计。格式校验在服务端, 页面不判。
+    (function () {
+      var st = $("#site-time");
+      var d = new Date();
+      var p = function (n) { return (n < 10 ? "0" : "") + n; };
+      st.value = d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate())
+        + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+    })();
+    // 机房核对分段按钮 (事件委托): 选中即高亮 —— 异常项红调、其余绿调、
+    // 「未查」灰调; 判「异常」的依据是服务端下发的 bad 列表 (与报告同源)。
+    $("#site-items").addEventListener("click", function (ev) {
+      var b = ev.target.closest("button[data-v]");
+      if (!b) return;
+      var seg = b.closest(".seg");
+      if (!seg) return;
+      var key = seg.dataset.k, v = b.dataset.v;
+      seg.querySelectorAll("button").forEach(function (x) {
+        x.className = "";
+        x.setAttribute("aria-pressed", x === b ? "true" : "false");
+      });
+      if (!v) {
+        delete state.siteChecks[key];
+        b.className = "on-na";
+        return;
+      }
+      state.siteChecks[key] = v;
+      b.className = ((state.siteBad[key] || []).indexOf(v) >= 0) ? "on-bad" : "on-ok";
+    });
     // 终审 S4.1: 客户名空 → 开始按钮禁用 (按钮初始 disabled 由页面属性承载;
     // submitSite 内的空值校验保留, 双保险)
     $("#site-cust").addEventListener("input", function () {
@@ -33521,9 +33654,13 @@ def _gui_page():
             '<i><b>4</b>产出报告</i></div>'
             '<div class="g-field"><div class="g-flabel">客户名称<span class="req">*</span></div>'
             '<input id="site-cust" class="g-input" type="text" placeholder="如：张伟 · 幸福小区 3-502"></div>'
+            # v1.29.1: 设计稿里「检测时间」本来就是可改的文本框; 原先用的
+            # datetime-local 会弹出引擎默认样式的日历 (WebKitGTK / WebView2
+            # 各一套, 与设计语言不符)。格式改由服务端 _gui_norm_tested_at 判。
             '<div class="g-field"><div class="g-flabel">检测时间</div>'
-            '<input id="site-time" class="g-input num" type="datetime-local">'
-            '<div class="g-fhint">留空则按当前时间计。</div></div>'
+            '<input id="site-time" class="g-input num" type="text" autocomplete="off" '
+            'placeholder="如 2026-12-24 09:30">'
+            '<div class="g-fhint">留空则按当前时间计；可只填日期，时刻按现在补。</div></div>'
             '<div class="g-field"><div class="g-flabel">签约带宽</div>'
             '<input id="site-plan" class="g-input" type="text" placeholder="如 300M，填写后报告自动判达标">'
             '<div class="g-fhint">可空：留空时报告只报实测值，不做达标判定。</div></div>'
@@ -33702,6 +33839,24 @@ def _gui_page():
             '<button id="btn-mp-cancel" class="btn btn-line" type="button">返回</button>'
             '<button id="btn-mp-confirm" class="btn btn-solid-red" type="button">确认运行</button>'
             '</div></div></div>\n'
+            # ── 通用确认弹层 (v1.29.1): 停止诊断 / 停止盯障 / 关窗确认共用。
+            #    全部文案由 JS 经 textContent 落进来 (页面不预置任何业务文案),
+            #    与压测确认弹层同一套 .overlay/.modal 设计语言。 ──
+            '<div id="np-confirm-overlay" class="overlay" style="display:none">'
+            '<div class="modal" role="alertdialog" aria-modal="true" '
+            'aria-labelledby="np-confirm-t" aria-describedby="np-confirm-b">'
+            '<div class="modal-head">'
+            '<span class="warn-ic">'
+            '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" '
+            'stroke-linecap="round" stroke-linejoin="round">'
+            '<path d="M12 4.2 21 19.5H3Z"/><path d="M12 10v4.2"/>'
+            '<circle cx="12" cy="16.9" r=".9" fill="currentColor" stroke="none"/></svg></span>'
+            '<span class="modal-t" id="np-confirm-t"></span></div>'
+            '<div class="modal-body" id="np-confirm-b"></div>'
+            '<div class="modal-btns">'
+            '<button id="np-confirm-cancel" class="btn btn-line" type="button"></button>'
+            '<button id="np-confirm-ok" class="btn btn-solid-red" type="button"></button>'
+            '</div></div></div>\n'
             "<script>" + _GUI_JS + "</script>\n</body>\n</html>\n")
 
 
@@ -33760,10 +33915,50 @@ def _gui_meta():
         # v1.24.0: 主页续跑横幅数据 —— 有没有「上次没跑完」的轮次。
         # 点开页面读一次续跑点; 文件不存在/损坏都当没有 (不报错、不打断主页)。
         "resume": _gui_resume_summary(_gui_resume_load()[0]),
+        # 机房核对项: bad = 该项里属于「异常」的选项 (SITE_CHECK_ITEMS 同源),
+        # 页面据此给选中的分段按钮着异常色 —— 页面不自己判哪个选项算异常。
         "site_items": [{"key": it["key"], "cat": it["cat"],
-                        "label": it["label"], "options": list(it["options"])}
+                        "label": it["label"], "options": list(it["options"]),
+                        "bad": list(it.get("bad") or [])}
                        for it in SITE_CHECK_ITEMS],
     }
+
+
+_GUI_TESTED_AT_BAD = "检测时间格式不对，请按 2026-12-24 09:30 填写"
+_GUI_TESTED_AT_RE = re.compile(
+    r"^(\d{4})([-/.])(\d{1,2})\2(\d{1,2})"
+    r"(?:[ T](\d{1,2}):(\d{1,2})(?::\d{2})?)?$")
+
+
+def _gui_norm_tested_at(raw):
+    """现场检测「检测时间」归一化 (v1.29.1; 判据只此一处, 页面不做格式判断)。
+
+    检测时间原是 datetime-local 原生控件 (格式由引擎保证), 但那会弹出引擎
+    默认样式的日历 (WebKitGTK / WebView2 各一套, 都不是本产品的设计语言);
+    设计稿本来就是一个可改的文本框。改成文本框后格式由这里判:
+
+    返回 (值, 错误文案) ——
+      空值      → ("", None): 按「开始检测的那一刻」计 (终端口径: 回车 = 当前)
+      合法      → ("YYYY-MM-DD HH:MM", None): 与终端 / 报告同一写法
+      非法      → (None, 提示): 页面原样显示, 不启动检测
+    宽容: 日期分隔符 ``-`` ``/`` ``.``、日期与时间之间空格或 T、时分可只写
+    一位 (9:5 = 09:05)、可只填日期 (时分按当前补 —— 用户只改了日期, 说明
+    时刻不关心)。判定口径只此一处, 页面与 HTTP 层都不再各自判格式。
+    """
+    s = str(raw or "").strip()
+    if not s:
+        return "", None
+    m = _GUI_TESTED_AT_RE.match(s)
+    if not m:
+        return None, _GUI_TESTED_AT_BAD
+    now = datetime.now()
+    hh = int(m.group(5)) if m.group(5) is not None else now.hour
+    mi = int(m.group(6)) if m.group(6) is not None else now.minute
+    try:
+        dt = datetime(int(m.group(1)), int(m.group(3)), int(m.group(4)), hh, mi)
+    except ValueError:          # 2 月 30 日 / 25 点 这类: strptime 同样会拒
+        return None, _GUI_TESTED_AT_BAD
+    return dt.strftime("%Y-%m-%d %H:%M"), None
 
 
 class _GuiHandler(http.server.BaseHTTPRequestHandler):
@@ -33774,6 +33969,9 @@ class _GuiHandler(http.server.BaseHTTPRequestHandler):
     token = None
     shutdown_evt = None
     monitor = None    # v1.22.0: _GuiMonitor 实例 (_run_gui 注入, Task 2 路由消费)
+    # v1.29.1: 原生窗口壳的「页面已确认关窗」回调 (_gui_launch_webview 注入;
+    # 浏览器回落路径为 None —— 那条路没有窗口可销毁, 退出靠 unload beacon)。
+    close_request = None
 
     def log_message(self, fmt, *args):     # GUI 模式终端不刷 HTTP 日志
         pass
@@ -33974,6 +34172,13 @@ class _GuiHandler(http.server.BaseHTTPRequestHandler):
                     except Exception:
                         pass
                     self.shutdown_evt.set()
+                    if self.close_request is not None:
+                        # 原生窗口: 页面在确认框点了「仍要关闭」→ 销毁窗口
+                        # (忙态下窗口库不让页面自己关, 只能由壳这边收)。
+                        # 不吞异常: 壳收不掉窗口必须让测试/日志看得见 (v1.29.1
+                        # 实机踩过 —— 回调被绑成方法抛 TypeError, 吞了就只剩
+                        # 「点了没反应」)。
+                        self.close_request()
                     return self._send(200, {"ok": True})
                 return self._send(409, {"ok": False, "reason": "running"})
             if p == "/api/site/start":
@@ -34054,6 +34259,7 @@ def _start_gui_server(session=None, shutdown_evt=None, monitor=None):
     _GuiHandler.token = token
     _GuiHandler.shutdown_evt = shutdown_evt
     _GuiHandler.monitor = monitor
+    _GuiHandler.close_request = None    # 起服务时没有原生窗口; webview 起来后才注入
     threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.2},
                      daemon=True, name="np-gui-http").start()
     return srv, srv.server_address[1], token
@@ -34470,6 +34676,25 @@ def _gui_busy_close_message(session, monitor):
     return ""
 
 
+_GUI_CLOSE_ASK_JS = (
+    "(function(){ if (typeof window.__npCloseAsk !== 'function') "
+    "{ throw new Error('np-close-ask-unavailable'); } "
+    "window.__npCloseAsk(%s); return 'ok'; })()"
+)
+
+
+def _gui_close_ask_script(message):
+    """关窗确认的页面调用脚本 (v1.29.1)。
+
+    只负责把确认框叫出来 (fire-and-forget): 用户选「仍要关闭」由页面自己
+    POST /api/shutdown, 壳这边不再等返回值。文案只经 JSON 字面量进页面,
+    页面用 textContent 落进设计语言确认框。
+    页面没有这个函数 (没加载好 / 脚本异常) 时**抛错**而不是静默返回 ——
+    抛错才会让调用方落到原生对话框兜底, 否则窗口会关不掉也不弹框。
+    返回 'ok' = 页面已接手。"""
+    return _GUI_CLOSE_ASK_JS % json.dumps({"message": message}, ensure_ascii=True)
+
+
 def _gui_launch_webview(url, shutdown_evt=None, session=None, monitor=None,
                         title=None):
     """原生桌面窗口 (v1.28.0): pywebview 包住现有本地页面。
@@ -34477,6 +34702,23 @@ def _gui_launch_webview(url, shutdown_evt=None, session=None, monitor=None,
     返回 "webview" = 窗口已关闭 (调用方直接收尾); "none" = 不可用/失败,
     调用方回落既有浏览器三级降级 —— 老系统 (Win7/x86 无 WebView2)、
     缺 pythonnet/WebView2 运行时都不挡启动。
+
+    **关窗模型 (v1.29.1 重做, 源于 Linux 实机)**: `closing` 回调跑在窗口库的
+    UI 线程里, 而 pywebview 的 `window.width` / `evaluate_js` /
+    `create_confirmation_dialog` 在 GTK (以及 Qt/Cocoa) 后端都是「调度回 UI
+    线程 + 等信号量」—— 在回调里调就是死锁: 空闲关窗卡在存几何, 忙时关窗卡
+    在确认框, 窗口既关不掉也不弹框 (Windows WinForms 后端恰好同线程直调,
+    才一直没暴露)。所以这里:
+
+    1. `closing` 回调**只做纯内存判断并一律返回 False** (先取消这一次关闭);
+    2. 存几何 / 页面确认 / 销毁全部在后台线程做, 最后经 `win.destroy()` 再
+       触发一次 closing —— 那时「已确认」标志在, 直接放行;
+    3. 忙时确认走**页面内的设计语言确认框** (文案唯一来源仍是
+       `_gui_busy_close_message`), 用户点「仍要关闭」→ `/api/shutdown`
+       (force) → 服务端回调 `_close_request` 销毁窗口; 点「取消」什么都不发生。
+       页面不可用 (没加载完 / 渲染进程崩了) 才回落 pywebview 原生对话框 ——
+       从后台线程调, 各后端都安全;
+    4. 任何失败都不挡用户关窗 (与旧口径一致: 确认框弹不出来 = 放行)。
     """
     if threading.current_thread() is not threading.main_thread():
         return "none"   # pywebview 硬限制; 测试线程里调用直接回落浏览器
@@ -34514,27 +34756,115 @@ def _gui_launch_webview(url, shutdown_evt=None, session=None, monitor=None,
     except Exception:
         return "none"
 
-    def _on_closing():
-        msg = _gui_busy_close_message(session, monitor)
-        if msg:
+    # 关窗状态 (本窗口私有, 不进全局): approved = 已确认关闭 (下一次 closing
+    # 直接放行); asking = 同时只允许一个确认在途 (连点 × 不重复弹框)。
+    approved = threading.Event()
+    asking = threading.Lock()
+
+    def _bg(fn):
+        threading.Thread(target=fn, daemon=True, name="np-gui-close").start()
+
+    def _close_now():
+        """已确认关闭 (空闲 / 页面点了确认 / 原生兜底点了确定) —— 后台线程。"""
+        if approved.is_set():
+            return                  # 已经在关了 (连点 / 两条路同时确认)
+        approved.set()
+        try:
+            _gui_geometry_save(win)     # 读 window.width 要回 UI 线程, 不能在 closing 里做
+        except Exception:
+            pass
+        try:
+            # 再触发一次 closing (approved → 放行) → closed → shutdown_evt。
+            # GTK/WinForms/Cocoa/Qt 四个后端都自行把销毁调度回 UI 线程。
+            win.destroy()
+        except Exception:
+            pass        # 销毁失败: approved 已置位, 用户再点一次 × 会直接放行
+
+    def _page_ready():
+        """页面是否已加载到可以执行 JS (公开事件 loaded; 不可判时按没就绪)。"""
+        try:
+            ev = getattr(win.events, "loaded", None)
+            return bool(ev is not None and ev.is_set())
+        except Exception:
+            return False
+
+    def _eval_page(script, timeout=5.0):
+        """在页面里执行脚本并等结果, 带超时 (v1.29.1)。
+
+        页面卡死时 evaluate_js 会一直等 UI 线程回结果 —— 没有超时的话关窗
+        既弹不出确认框也回落不到原生对话框, 窗口等于关不掉。超时按「页面
+        不可用」处理, 让调用方走原生兜底 (卡住的那条线程是 daemon, 不碍事)。
+        """
+        box = {}
+
+        def _run():
             try:
-                ok = win.create_confirmation_dialog("NetPulse", msg)
-            except Exception:
-                ok = True
-            if not ok:
-                return False     # 取消关闭 (pywebview: 返回 False 阻止)
-        _gui_geometry_save(win)
-        return None
+                box["r"] = win.evaluate_js(script)
+            except Exception as e:
+                box["e"] = e
+
+        t = threading.Thread(target=_run, daemon=True, name="np-gui-eval")
+        t.start()
+        t.join(timeout)
+        return box
+
+    def _ask_and_maybe_close(msg):
+        """忙态关窗确认 —— 后台线程 (evaluate_js 同样要回 UI 线程取结果)。
+
+        首选页面内的设计语言确认框; 页面跑不了 JS (没加载好 / 卡死 / 渲染
+        进程崩了 / 脚本异常) 才回落 pywebview 原生对话框 —— 从后台线程调, 各
+        后端都安全。
+        """
+        handed = False
+        try:
+            if _page_ready():
+                # 页面没就绪时 evaluate_js 自身会先等 20 秒才报错, 白白卡住
+                # 关窗 —— 所以先自己判, 没就绪直接走原生对话框。
+                box = _eval_page(_gui_close_ask_script(msg))
+                handed = ("r" in box and box["r"] == "ok")
+        except Exception:
+            handed = False
+        if handed:
+            asking.release()             # 页面已接手 (页面自己防重入), 放行后续 ×
+            return
+        try:
+            ok = win.create_confirmation_dialog("NetPulse", msg)
+        except Exception:
+            ok = True             # 确认框都弹不出来: 不挡用户关窗
+        finally:
+            asking.release()
+        if ok:
+            _close_now()
+
+    def _on_closing():
+        # UI 线程: 只碰纯内存状态。这里出现任何 pywebview 窗口 API 调用
+        # 都会把 GTK 主循环锁死 (见函数 docstring)。
+        if approved.is_set():
+            return None                # 已确认: 几何已在后台线程存过, 放行
+        msg = _gui_busy_close_message(session, monitor)
+        if not msg:
+            _bg(_close_now)            # 空闲: 直接走已确认路径
+            return False
+        if asking.acquire(blocking=False):
+            _bg(lambda msg=msg: _ask_and_maybe_close(msg))
+        return False                   # 这一次先取消, 去留由用户在确认框里定
 
     def _on_closed():
         if shutdown_evt is not None:
             shutdown_evt.set()
+
+    def _close_request():
+        """页面点了「仍要关闭」: /api/shutdown 已落盘续跑点并停掉盯障。"""
+        _bg(_close_now)
 
     try:
         win.events.closing += _on_closing
         win.events.closed += _on_closed
     except Exception:
         return "none"
+    # staticmethod: 挂在类上给 HTTP 处理器实例取用 —— 普通函数会经描述符协议
+    # 绑成方法, 调用时多传一个 self 直接 TypeError (v1.29.1 实机踩过)。
+    _GuiHandler.close_request = staticmethod(_close_request)   # 浏览器回落路径保持 None
     icon = _gui_icon_path()
     try:
         if icon:
@@ -34542,6 +34872,9 @@ def _gui_launch_webview(url, shutdown_evt=None, session=None, monitor=None,
         else:
             webview.start()
     except KeyboardInterrupt:
+        # 用户在终端 Ctrl+C: 属于已确认的强制退出 —— 置已确认标志, 让随后的
+        # destroy 直接过 closing (不等页面确认; 收尾落盘由调用方 finally 做)。
+        approved.set()
         try:
             win.destroy()
         except Exception:
@@ -34551,6 +34884,7 @@ def _gui_launch_webview(url, shutdown_evt=None, session=None, monitor=None,
         return "webview"
     except Exception:
         # 失败回落浏览器: 不能动 shutdown_evt (调用方还要靠它等浏览器窗口退出)
+        _GuiHandler.close_request = None     # 原生窗口没起来, 页面关窗回调作废
         return "none"
     return "webview"
 

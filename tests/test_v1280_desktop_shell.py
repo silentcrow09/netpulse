@@ -69,13 +69,23 @@ class _FakeWin:
         self.prompt_answer = True
         self.prompts = []
         self.destroyed = False
+        # v1.29.1 关窗模型: closing 一律先返回 False 取消, 真正确认/销毁在
+        # 后台线程做; fake 用这个事件让 start() 等到后台处理完再返回。
+        self._close_done = threading.Event()
 
     def create_confirmation_dialog(self, title, message):
         self.prompts.append((title, message))
+        self._close_done.set()
         return self.prompt_answer
 
     def destroy(self):
+        # 真实后端会把 destroy 调度回 UI 线程, 再触发一次 closing (approved
+        # 已置位 → 放行) → closed; fake 按同一契约回放。
+        if self.events.closing.fire() is False:
+            return
         self.destroyed = True
+        self.events.closed.fire()
+        self._close_done.set()
 
 
 class TestGeometry(unittest.TestCase):
@@ -192,7 +202,11 @@ class _FakeWebview:
                 win.events.shown = _FakeShown(True)
                 res = win.events.closing.fire()
                 if res is False:
-                    return 0            # 取消关闭: start 不返回
+                    # v1.29.1: 这一次 closing 被取消, 后台线程随后做几何保存 /
+                    # 确认弹层 / destroy(再触发 closing 放行); 等后台处理完
+                    # 才让 start 返回, 与真实 UI 线程的生命周期对齐。
+                    win._close_done.wait(timeout=5)
+                    return 0
                 win.events.closed.fire()
                 return 1
 

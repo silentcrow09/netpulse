@@ -7,6 +7,22 @@
 
 ## [Unreleased]
 
+## [1.29.1] - 2026-12-24
+
+### 新增（Linux 客户端移植，v1.29.0 全部改动随本版发布）
+
+- **Linux 平台抽象层与 POSIX 采集适配**：`_is_admin` 走 `geteuid()`、`_relaunch_elevated` 给 sudo 指引（不抛不崩）、`_app_data_dir` 尊重 XDG_DATA_HOME、`_report_dir` 只读目录回退 XDG、`_find_pdf_browser` 走 PATH 探测、`_html_to_pdf` 非 Windows 不崩；ping / 网关 / DNS / 子网、ARP / 路由 / traceroute / TCP、IPv6 / 代理 / 接口枚举 / 二进制定位、DHCP 降级等全模块 POSIX 适配与真机集成收口，Windows 语义不变（平台行为锁 39 例，`tests/test_v1290_linux_port.py`）。
+- **测速族平台化**：Ookla Speedtest CLI 与 iperf3 的 Linux 二进制名/查找链平台化，缺失时照旧降级。
+- **Linux 打包、桌面集成与 CI**：`build_linux.sh`（PyInstaller 单文件）、`deploy/linux/install.sh`（用户级安装，无需 sudo）、`deploy/linux/netpulse.desktop`（用户级图标与桌面项）；`.github/workflows/release.yml` 增加 `build-linux` job，与 Windows 同 tag 合入同一 Release（`NetPulse-linux-x64` + SHA256）。
+- **Linux 原生壳实机修复**：`_gui_icon_png` 抽 ICO 内嵌最大 PNG 帧绕开 gdk-pixbuf 不支持压缩 ICO 导致的 GTK 窗口崩溃（提取失败无图标启动）；POSIX 上 `GDK_BACKEND=x11` 默认值解决 GNOME/Wayland 下窗口不映射（尊重用户显式设置）。源码模式与冻结二进制双双实机确认原生窗口存在。
+
+### 修复（GUI 与关窗模型收口）
+
+- **GTK/Qt/Cocoa 后端关窗死锁（v1.29.1 重做）**：`closing` 回调跑在窗口库 UI 线程，旧实现在回调里调 `window.width` / `evaluate_js` / `create_confirmation_dialog` 会调度回 UI 线程等信号量导致死锁（空闲关窗卡在存几何，忙时关窗既不关也不弹框）。现 `closing` 只做纯内存判断并一律先取消关闭，几何保存 / 页面确认 / 销毁全部放到后台线程，最后经 `win.destroy()` 再触发一次 `closing` 放行；忙时确认走页面内设计语言确认框，点「仍要关闭」→ `/api/shutdown`（force）→ 服务端 `close_request` 销毁窗口（以 `staticmethod` 注入，避免绑成方法抛 TypeError）；页面不可用才回落原生对话框，`evaluate_js` 带超时，任何失败都不挡关窗。
+- **原生 confirm / datetime-local 的引擎默认样式**：停止诊断、停止盯障与关窗确认统一改为 DOM 通用确认弹层 `askConfirm`（排队执行、Esc 取消、焦点落「取消」，文案经 `textContent` 落位）；现场检测「检测时间」改为文本框，格式由服务端 `_gui_norm_tested_at` 单一判据归一化（宽容分隔符、可只填日期补当前时分），校验前置到 `_begin` 之前，非法时间不再把会话卡在「在跑」。
+- **机房核对分段按钮**：每项的选项由原生 `<select>` 改为设计稿三态分段按钮（正常绿 / 异常红 / 未查灰），哪些选项算异常由 `/api/scenarios` 下发的 `bad` 列表决定，与报告层同源，页面不自己判。
+- **回归测试**：`test_v1291_gui_polish.py` +8 锁住时间归一化、校验前置、确认弹层锚点、关窗脚本与 `close_request` 描述符契约；同步更新 `test_gui_page.py` / `test_v1280_desktop_shell.py` 两处旧断言与 fake 以匹配新关窗模型；全量 **1630 passed**（skipped 25）。
+
 ## [1.28.2] - 2026-12-16
 
 ### 修复（代码审查收口）

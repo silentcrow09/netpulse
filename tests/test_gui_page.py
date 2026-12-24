@@ -106,7 +106,13 @@ class TestGuiPage(unittest.TestCase):
             self.assertIn(api, p, "盯障 API 缺失: %s" % api)
         self.assertIn("createElementNS", p,
                       "曲线 SVG 必须用 createElementNS 逐点绘制")
-        self.assertIn("confirm(", p, "停止盯障必须先 confirm")
+        # v1.29.1: 原生 window.confirm 在 WebKitGTK/WebView2 里是引擎默认样式
+        # (标题还带完整 URL), 已统一换成设计语言 DOM 确认弹层 askConfirm;
+        # 停止诊断 / 停止盯障 / 关窗确认都走它, 页面不得再残留原生 confirm(。
+        self.assertIn("askConfirm(", p, "停止盯障必须先经设计语言确认弹层")
+        self.assertIn('id="np-confirm-overlay"', p, "通用确认弹层锚点缺失")
+        self.assertIn("window.__npCloseAsk", p, "原生壳关窗确认入口缺失")
+        self.assertNotIn("confirm(", p, "页面不得残留引擎原生 confirm(")
 
     def test_no_iframe_native_report(self):
         # v1.25.0: iframe 嵌套退役 —— 报告与盯障报告都是页面内原生渲染容器
