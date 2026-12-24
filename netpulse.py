@@ -34164,8 +34164,72 @@ def _gui_state_dir():
     return tempfile.gettempdir()
 
 
+def _gui_icon_png(ico_path):
+    """从 ICO 抽最大 PNG 帧落盘缓存, 返回 png 路径或 None (POSIX 用)。
+
+    gdk-pixbuf (pywebview GTK) 对压缩 ICO 支持不全, set_icon_from_file
+    直接抛「不支持压缩图标」炸掉 GTK 窗口创建 (v1.29.0 实机); ICO 内嵌
+    的 PNG 帧本身是标准 PNG, 抽出来用。无 PNG 帧返回 None (无图标, 不猜)。
+    """
+    try:
+        with open(ico_path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    if data[:4] != b"\x00\x00\x01\x00" or len(data) < 22:
+        return None
+    count = struct.unpack("<H", data[4:6])[0]
+    best = None
+    for i in range(count):
+        off = 6 + i * 16
+        if off + 16 > len(data):
+            break
+        w, h = data[off], data[off + 1]
+        size, offset = struct.unpack("<II", data[off + 8:off + 16])
+        if offset + size > len(data):
+            continue
+        if data[offset:offset + 4] == b"\x89PNG" and \
+                (best is None or w * h > best[0]):
+            best = (w * h, data[offset:offset + size])
+    if not best:
+        return None
+    try:
+        dst_dir = os.path.join(_app_data_dir(), "NetPulse")
+        os.makedirs(dst_dir, exist_ok=True)
+        dst = os.path.join(dst_dir, "gui-icon.png")
+        with open(dst, "wb") as f:
+            f.write(best[1])
+        return dst
+    except OSError:
+        return None
+
+
 def _gui_icon_path():
-    """窗口图标路径: 打包后在 _MEIPASS (spec datas), 源码运行在仓库根。"""
+    """窗口图标路径: 打包后在 _MEIPASS (spec datas), 源码运行在仓库根。
+
+    POSIX (v1.29.0): gdk-pixbuf 对压缩 ICO 支持不全 (炸 GTK 窗口创建),
+    转而抽 ICO 内嵌 PNG 帧用 (缓存到应用数据目录); 失败返回 None
+    (pywebview 无图标启动, 不给图标也不至于崩)。
+    """
+    if os.name == "posix":
+        base = getattr(sys, "_MEIPASS", None)
+        cands = []
+        if base:
+            cands.append(os.path.join(base, "netpulse.ico"))
+        try:
+            cands.append(os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "netpulse.ico"))
+        except Exception:
+            pass
+        for p in cands:
+            try:
+                if os.path.isfile(p):
+                    png = _gui_icon_png(p)
+                    if png:
+                        return png
+            except Exception:
+                continue
+        return None
     cands = []
     base = getattr(sys, "_MEIPASS", None)
     if base:
@@ -34416,6 +34480,11 @@ def _gui_launch_webview(url, shutdown_evt=None, session=None, monitor=None,
     """
     if threading.current_thread() is not threading.main_thread():
         return "none"   # pywebview 硬限制; 测试线程里调用直接回落浏览器
+    if os.name == "posix" and "GDK_BACKEND" not in os.environ:
+        # Wayland 会话下 pywebview GTK 默认后端窗口不映射 (实机 GNOME/Wayland:
+        # 主循环存活但窗口不可见, 无任何报错); X11 后端走 XWayland 正常
+        # (v1.29.0 实机)。尊重用户显式设置的 GDK_BACKEND。
+        os.environ["GDK_BACKEND"] = "x11"
     try:
         import webview
     except Exception:

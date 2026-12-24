@@ -513,6 +513,56 @@ class TestDhcpFallbackPosix(unittest.TestCase):
         self.assertEqual(dhcp_calls, [], "回环口不得进 DHCP 查询")
 
 
+class TestGuiIconPng(unittest.TestCase):
+    """POSIX: gdk-pixbuf 吃不下压缩 ICO → 抽内嵌 PNG 帧 (pywebview GTK)。
+
+    实机教训: set_icon_from_file(ico) 抛「不支持压缩图标」直接炸掉 GTK
+    窗口创建 (连降级链都不走) — _gui_icon_png 抽最大 PNG 帧落盘缓存。
+    """
+
+    def _make_ico(self, payloads):
+        """构造最小 ICO: 6字节头 + 16*n 目录项 + 帧 (真 PNG 魔数载荷)。"""
+        import struct
+        frames, entries = [], b""
+        offset = 6 + 16 * len(payloads)
+        for (w, h, payload) in payloads:
+            entries += struct.pack("<BBBBHHII", w, h, 0, 0, 1, 32,
+                                   len(payload), offset)
+            frames.append(payload)
+            offset += len(payload)
+        return (b"\x00\x00\x01\x00"
+                + struct.pack("<H", len(payloads)) + entries
+                + b"".join(frames))
+
+    def test_extracts_largest_png_frame(self):
+        png_small = b"\x89PNG" + b"A" * 100
+        png_big = b"\x89PNG" + b"B" * 400
+        with tempfile.TemporaryDirectory() as td:
+            ico_path = os.path.join(td, "t.ico")
+            with open(ico_path, "wb") as f:
+                f.write(self._make_ico([(32, 32, png_small),
+                                        (64, 64, png_big)]))
+            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": td}):
+                out = N._gui_icon_png(ico_path)
+            self.assertIsNotNone(out)
+            with open(out, "rb") as f:
+                self.assertEqual(f.read(), png_big,
+                                 "必须抽面积最大的 PNG 帧")
+
+    def test_no_png_frame_returns_none(self):
+        import struct
+        # BMP 帧 (非 PNG 魔数) → None (无图标启动, 不猜)
+        ico = (b"\x00\x00\x01\x00" + struct.pack("<H", 1)
+               + struct.pack("<BBBBHHII", 32, 32, 0, 0, 1, 32, 8, 22)
+               + b"\x00" * 8)
+        with tempfile.TemporaryDirectory() as td:
+            ico_path = os.path.join(td, "t.ico")
+            with open(ico_path, "wb") as f:
+                f.write(ico)
+            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": td}):
+                self.assertIsNone(N._gui_icon_png(ico_path))
+
+
 class TestHtmlToPdfNoHardCrash(unittest.TestCase):
     """_html_to_pdf 曾无条件引用 subprocess.CREATE_NO_WINDOW (仅 Windows 有),
     非 Windows 上 AttributeError 直接崩 — getattr 兜底后任何平台都只返回错误文本。"""
