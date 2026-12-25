@@ -19,7 +19,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-PY=python3
+# 可通过 PY=/path/to/python3 ./build_linux.sh 指定解释器 (默认 python3)
+PY="${PY:-python3}"
 if ! $PY -c "import sys; assert sys.version_info >= (3, 9)" 2>/dev/null; then
     echo "✗ 需要 Python >= 3.9" >&2
     exit 1
