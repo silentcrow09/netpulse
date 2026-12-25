@@ -180,6 +180,9 @@ jobs:
     # Linux x64 发布产物 (v1.29.0): 与 Windows job 同 tag 发布, 资源合并进
     # 同一个 Release。不含 pywebview — 运行时 GUI 三级降级链自动走
     # Chromium --app / 默认浏览器; 需要原生 GTK 壳的用户用源码运行。
+    # needs: build — 两个 job 并发调 action-gh-release 写同一 Release 会竞态
+    # (Linux 先建则 Windows 的自定义 body / release notes 不生效), 串行更稳。
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - name: 检出代码
@@ -207,6 +210,11 @@ jobs:
           echo "speedtest 就绪: $(wc -c < speedtest/speedtest) bytes"
 
       - name: PyInstaller 打包 (linux x64)
+        env:
+          # 无 GPU/DRM 的 runner 上 matplotlib backend 自动探测会卡死
+          # (Trying determine the default backend → MESA/EGL 阻塞);
+          # NetPulse 不依赖 matplotlib 渲染, 强制 Agg 无头后端即可。
+          MPLBACKEND: Agg
         run: |
           python -m PyInstaller --onefile --clean -y \
             --name NetPulse-linux-x64 \
