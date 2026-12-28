@@ -3796,7 +3796,7 @@ def ensure_scapy(auto_yes=False, mirror=None, force_non_tty=False,
 # ============================================================
 
 APP_NAME = "NetPulse"
-APP_VERSION = "1.29.1"
+APP_VERSION = "1.29.2"
 # JSON 结果 Schema 版本 (对应 schema/netpulse-result-v{主.次}.json 文件)。
 # 唯一来源 — build_report / --json-schema / debug-bundle 三处统一消费。
 SCHEMA_VERSION = "1.2.0"
@@ -24700,6 +24700,17 @@ details.collapse p.muted{color:#94a3b8;font-size:11.5px;margin-top:6px}
 .host-card .val{font-size:13px;font-weight:600;font-family:Cascadia Mono,Consolas,monospace;color:#0f172a;cursor:pointer;word-break:break-all}.host-card .val:hover{color:#2563eb;background:#f1f5f9}.host-card .val.copied{color:#16a34a !important}
 /* v1.15.2 (审查 P2): 公网 IP / 出口位置的第三方查询披露 */
 .host-note{font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.5}
+/* v1.29.2: 现场检测信息 (完整版报告) —— 机房 6 项核对结果 + 现场备注。
+   状态色复用状态语义轴 (绿/红/灰), 不新造第三套色。 */
+.site-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-top:10px}
+.site-it{background:#fff;border:1px solid #e6e9f0;border-radius:12px;padding:10px 14px}
+.site-it .nm{font-size:12.5px;font-weight:600;color:#0f172a;margin-bottom:4px}
+.site-it .sv{font-size:11.5px;color:#64748b;margin-top:3px}
+.site-it .st{display:inline-block;font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:9px;
+  background:#f1f5f9;color:#64748b}
+.site-it .st.ok{background:#dcfce7;color:#15803d}
+.site-it .st.bad{background:#fee2e2;color:#b91c1c}
+.site-it .st.na{background:#f1f5f9;color:#64748b}
 /* v1.18.3: 网口对照表 (端口定位) —— 角色徽章走角色语义轴 (蓝/紫/灰),
    速率档位色走 STATUS_COLORS (状态语义轴), 两轴不混用 */
 .portmap{background:#fff;border:1px solid #e6e9f0;border-radius:16px;padding:6px 22px 14px}
@@ -25347,6 +25358,74 @@ def _host_info_section(sys_i):
     return host_section
 
 
+def _site_info_section(report):
+    """现场检测信息卡 (v1.29.2)。
+
+    **起因**: 「完整版」报告此前**完全不渲染任何现场数据** —— 客户名、检测
+    时间、签约带宽、机房 6 项核对结果、现场备注, 在完整版里一个字都没有
+    (关键字扫描 site_check / site_note / meta_manual 全 0 命中)。而完整版的
+    定位正是「带回 / 上传专家会诊」—— 专家最需要的恰恰是现场环境信息
+    (线材五类、有无 UPS、有无空调)。终端与 GUI 共用这一个渲染器, 所以不是
+    GUI 独有。
+
+    数据源与一页客户报告 (render_report_html_brief_v2) 同源:
+      report["meta_manual"] → 客户名 / 检测时间 / 签约带宽
+      report["site_check"]   → 机房 6 项
+      report["site_note"]    → 现场备注
+    判据不在本函数另立 —— 「哪些选项算异常」仍由 SITE_CHECK_ITEMS 的 bad
+    列表决定 (与一页版同一来源)。
+    """
+    mm = report.get("meta_manual") or {}
+    sc = report.get("site_check") or {}
+    note = report.get("site_note") or ""
+    if not (mm or sc or note):
+        return ""      # 非现场流程的报告 → 不塞空区块
+
+    rows = []
+    if mm.get("customer"):
+        rows.append(("客户名称", mm["customer"]))
+    if mm.get("tested_at"):
+        rows.append(("检测时间", mm["tested_at"]))
+    if mm.get("plan"):
+        rows.append(("签约带宽", mm["plan"]))
+    meta_cards = "".join(
+        f"<div class='host-card'><div class='lab'>{_html_esc(lab)}</div>"
+        f"<div class='val'>{_html_esc(str(val))}</div></div>"
+        for lab, val in rows)
+
+    # 机房核对: 遍历全量 6 项, 没勾的按「未检查」显示 (与一页版口径一致)
+    site_rows = []
+    for it in SITE_CHECK_ITEMS:
+        sel = sc.get(it["key"])
+        if not sel:
+            status, klass = "未检查", "na"
+        elif sel in (it.get("bad") or []):
+            status, klass = "待整改", "bad"
+        else:
+            status, klass = "正常", "ok"
+        site_rows.append((it["label"], sel or "—", status, klass))
+
+    site_html = ""
+    if sc or SITE_CHECK_ITEMS:
+        cells = []
+        for nm, sel, status, klass in site_rows:
+            cells.append(
+                f"<div class='site-it'><div class='nm'>{_html_esc(nm)}</div>"
+                f"<div class='st {klass}'>{_html_esc(status)}</div>"
+                f"<div class='sv'>{_html_esc(sel)}</div></div>")
+        site_html = ("<div class='site-grid'>" + "".join(cells) + "</div>")
+
+    note_html = ""
+    if note:
+        note_html = (f"<div class='host-note'>现场备注（装维手输）："
+                     f"{_html_esc(note)}</div>")
+
+    return f"""
+<div class="sec" id="site-info"><h2><span class="icon">📍</span>现场检测信息</h2></div>
+<div class="host-grid">{meta_cards}</div>
+{site_html}{note_html}"""
+
+
 # 网口角色 → CSS 类 (角色语义轴, 与状态语义轴分开: 只用蓝/紫/灰, 不碰绿/橙/红,
 # 免得装维把「灰=虚拟口」误读成「灰=异常」。速率档位色仍走 STATUS_COLORS。)
 PORT_ROLE_CLASS = {
@@ -25758,6 +25837,9 @@ def render_report_html_customer(report):
     modules_section = _module_cards_section(modules, report, SKEY)
     # ── 主机信息 ──
     host_section = _host_info_section(sys_i)
+    # v1.29.2: 现场检测信息块 —— 完整版此前完全不渲染现场数据 (专家会诊拿不到
+    # 现场环境输入)。非现场流程的报告里为空字符串, 不塞空区块。
+    site_info_section = _site_info_section(report)
     # ── 网口对照 (端口定位) ──
     portmap_section = _port_map_section(report)
     # ── 环回测速 (接入侧 vs 使用侧 对照) ──
@@ -25795,6 +25877,7 @@ def render_report_html_customer(report):
 {overview_section}
 {modules_section}
 {host_section}
+{site_info_section}
 {portmap_section}
 {loopback_section}
 {standards_section}
@@ -26659,11 +26742,22 @@ def render_report_html_brief_v2(report):
     customer = _brief_clip(mm.get("customer") or "客户", _BRIEF_CLIP["customer"])
     tested_at = _brief_clip(mm.get("tested_at") or g, 20)
     plan_str = str(mm.get("plan") or "").strip()
+    # v1.29.2: 签约带宽解析 —— 报告层与 GUI/终端共用同一口径: 服务端
+    # (_gui_norm_plan) 已把「300」「300兆」「1G」等写法归一化成「300M」,
+    # 这里再兜一层纯数字 (终端 --site 路径不过 _gui_norm_plan)。
     m_plan = re.search(r"(\d+(?:\.\d+)?)\s*M(?:BPS)?", plan_str, re.IGNORECASE)
-    plan_mbps = float(m_plan.group(1)) if m_plan else None
+    if m_plan:
+        plan_mbps = float(m_plan.group(1))
+    else:
+        m_plan2 = re.search(r"(\d+(?:\.\d+)?)\s*(?:G|GBPS)", plan_str, re.IGNORECASE)
+        plan_mbps = float(m_plan2.group(1)) * 1000 if m_plan2 else None
     total_mods = sum(all_counts.values()) or len(by_key)
     scored_mods = sum(counts.values())
+    # v1.29.2: 计数口径 —— 原先 n_checked = len(sc) 只数已勾选项, 表头写
+    # 「4 项」但下面画了 6 个格子 (含未检查的), 读者按 6 减 4 会算出 2 项
+    # 凭空冒出来。改成「已核对 N/6」, 明写分母。
     n_checked = len(sc)
+    n_site_total = len(SITE_CHECK_ITEMS)
     n_site_bad = sum(1 for k, v in sc.items()
                      if v in SITE_CHECK_BY_KEY.get(k, {}).get("bad", []))
 
@@ -26842,15 +26936,21 @@ def render_report_html_brief_v2(report):
         })
 
     site_rows = []
-    bad_row = None
+    # v1.29.2: bad_row 原是**单变量覆盖式赋值** —— 每遇到一项「待整改」就覆盖
+    # 前一项, 且该分支不往 site_rows 里 push → **多项异常时, 报告表头写「3 待
+    # 整改」, 正文只列出 1 条, 另外 2 条凭空消失**。这是交到客户手里的 PDF
+    # (brief_v2 是 site 模式的客户报告 + PDF 源文件) 丢整改项 —— 商用风险最高。
+    # 改为列表累积; A4 一页高度锁下按旧版口径取前 4 条 + 「另有 N 项待整改
+    # 详见完整报告」, 不静默丢。
+    bad_rows = []
     for it in SITE_CHECK_ITEMS:
         key = it["key"]; sel = sc.get(key); nm = it["label"]
         if not sel: status, klass = "未检查", "muted"
         elif sel in it["bad"]: status, klass = "待整改", "bad"
         else: status, klass = "正常", "ok"
         if klass == "bad":
-            bad_row = {"key": key, "nm": nm, "sel": sel,
-                       "issue": sel, "advice": it["advice"]}
+            bad_rows.append({"key": key, "nm": nm, "sel": sel,
+                              "issue": sel, "advice": it["advice"]})
         else:
             site_rows.append({"nm": nm, "status": status, "klass": klass})
 
@@ -26997,19 +27097,43 @@ def render_report_html_brief_v2(report):
             f'<div class="it"><span class="st {r["klass"]}">'
             f'{_html_esc(r["status"])}</span>'
             f'<div class="nm">{_html_esc(r["nm"])}</div></div>')
+    # v1.29.2: 渲染**全部**待整改项 (原先只渲染最后一项 —— 多项异常时表头写
+    # 「3 待整改」而正文只列 1 条, 另外 2 项凭空消失; 这是交到客户手里的 PDF,
+    # 丢整改项 = 商用风险最高)。A4 一页高度锁下按旧版 render_report_html_brief
+    # 的口径取前 4 条, 余下给一句「另有 N 项待整改详见完整报告」—— 不静默丢。
     bad_row_html = ""
-    if bad_row:
-        bad_row_html = (
-            f'<div class="bad-row">'
-            f'<span class="lab">[待整改]</span>'
-            f'<b>{_html_esc(bad_row["nm"])}</b> '
-            f'<span class="lab">问题</span>{_html_esc(bad_row["issue"])} '
-            # v1.14.14: 机房建议此前只 _html_esc 不截断, 而 _BRIEF_CLIP 里
-            # 专门留了 site_advice=24 却被全仓 0 引用 —— 建议文案一超 24 字
-            # 就静默破掉"恒单行"的一页高度锁 (现有测试只挡常量, 挡不住渲染)。
-            f'<span class="lab">建议</span>'
-            f'{_html_esc(_brief_clip(bad_row["advice"], _BRIEF_CLIP["site_advice"]))}'
-            f'</div>')
+    if bad_rows:
+        shown = bad_rows[:4]
+        hidden = bad_rows[4:]
+        parts = []
+        for br in shown:
+            parts.append(
+                f'<div class="bad-row">'
+                f'<span class="lab">[待整改]</span>'
+                f'<b>{_html_esc(br["nm"])}</b> '
+                f'<span class="lab">问题</span>{_html_esc(br["issue"])} '
+                # v1.14.14: 机房建议此前只 _html_esc 不截断, 而 _BRIEF_CLIP 里
+                # 专门留了 site_advice=24 却被全仓 0 引用 —— 建议文案一超 24 字
+                # 就静默破掉"恒单行"的一页高度锁 (现有测试只挡常量, 挡不住渲染)。
+                f'<span class="lab">建议</span>'
+                f'{_html_esc(_brief_clip(br["advice"], _BRIEF_CLIP["site_advice"]))}'
+                f'</div>')
+        if hidden:
+            parts.append(
+                f'<div class="bad-row"><span class="lab">[待整改]</span>'
+                f'另有 {len(hidden)} 项待整改详见完整报告：'
+                f'{_html_esc(" · ".join(h["nm"] for h in hidden))}</div>')
+        bad_row_html = "".join(parts)
+    # v1.29.2: 全未核对时的空态 —— 原先没有这一分支: 表头写「0 项 · 0 正常 /
+    # 0 待整改」, 下面却画了 6 个「未检查」格子, 自相矛盾 (旧版 brief 有正确
+    # 的空态, brief_v2 相对旧版是回归)。此处与旧版口径对齐。
+    if n_checked == 0:
+        site_body_html = ('<div class="bclean" style="margin-top:2px">'
+                          '本次未进行机房环境检查（现场模式跳过或未逐项确认）。'
+                          '</div>')
+    else:
+        site_body_html = (f'<div class="grid6">{site_grid_html}</div>'
+                          f'{bad_row_html}')
     site_note_html = ""
     if site_note:
         site_note_html = (
@@ -27033,10 +27157,14 @@ def render_report_html_brief_v2(report):
     dasharray = f"{circumference * score / 100:.1f} {circumference:.1f}"
 
     if plan_mbps is None:
+        # v1.29.2: 区分「压根没填」与「填了但识别不出」—— 原先两者都写
+        # 「未填写签约带宽」, 用户明明填了「300兆」却被告知没填 (实机反馈)。
+        plan_desc = ("填写格式无法识别" if plan_str.strip()
+                     else "未填写签约带宽")
         plan_html = (f'<div class="plan">'
                      f'<div class="head">签约带宽</div>'
                      f'<div class="big num">—</div>'
-                     f'<div class="desc">未填写签约带宽</div></div>')
+                     f'<div class="desc">{plan_desc}</div></div>')
     elif spd_download is None:
         # v1.26.6 (复验阻断 1): 填了签约带宽但没测到 —— 不能写「未填写签约带宽」
         # (与事实不符), 也不能写「未达标」(工具失败不是链路不达标)。
@@ -27129,10 +27257,9 @@ def render_report_html_brief_v2(report):
     <div class="r">按优先级 · 完整根因链见随单完整版报告</div></div>
   <div class="findings">{findings_html}</div>
   <div class="sec-h"><div class="n">§</div><div class="t">机房环境检查</div>
-    <div class="r">{n_checked} 项 · {n_checked - n_site_bad} 正常 / {n_site_bad} 待整改</div></div>
+    <div class="r">已核对 {n_checked}/{n_site_total} 项 · {n_checked - n_site_bad} 正常 / {n_site_bad} 待整改</div></div>
   <div class="site">
-    <div class="grid6">{site_grid_html}</div>
-    {bad_row_html}
+    {site_body_html}
     {site_note_html}
   </div>
 </div>
@@ -29041,9 +29168,28 @@ def _gui_report_view(report):
         items = [[(SITE_CHECK_BY_KEY.get(k) or {}).get("label", k),
                   (v if v else "未检查")]
                  for k, v in site_check.items()]
+        # v1.29.2: 遍历**全量** SITE_CHECK_ITEMS —— 原先只遍历 site_check 里
+        # 已勾选的项, 屏幕版显示 1 项而 PDF 显示 4 项, 同一份现场数据两个口径。
+        # 缺失的项按「未检查」补齐 (与 brief_v2 一致)。
+        # 去重: site_check 里的 key 若已在全量清单里 (白名单 key), 不要重复列。
+        listed = {row[0] for row in items}
+        for it in SITE_CHECK_ITEMS:
+            if it["label"] not in listed:
+                items.append([it["label"], "未检查"])
+                listed.add(it["label"])
+        # v1.29.2: meta_manual 的键名是服务端内部英文字段名 (customer/
+        # tested_at/plan), 直接下发到页面会显示成「customer 张伟 · tested_at ...」
+        # —— 内部字段名泄漏给技术员/客户。这里做一层中文标签映射。
+        mm = report.get("meta_manual") or {}
+        manual = []
+        for k, lab in (("customer", "客户名称"),
+                       ("tested_at", "检测时间"),
+                       ("plan", "签约带宽")):
+            if mm.get(k):
+                manual.append([lab, str(mm[k])])
         view["site"] = {"items": items,
                         "note": report.get("site_note", ""),
-                        "manual": report.get("meta_manual") or {}}
+                        "manual": manual}
     return view
 
 
@@ -29862,6 +30008,12 @@ class _GuiSession:
         ta, terr = _gui_norm_tested_at(tested_at)
         if terr:
             return False, terr
+        # v1.29.2: 签约带宽归一化 —— 原先服务端零校验, 「300」「300兆」「1G」
+        # 这些现场常见写法到报告层匹配不上 (正则强制要 M/MBS 后缀), 报告里就
+        # 写「未填写签约带宽」且不做达标判定, 用户全程无提示。判据只此一处。
+        pl, perr = _gui_norm_plan(plan)
+        if perr:
+            return False, perr
         keys = [k for k in all_module_keys() if k not in ("port", "iperf3")]
         ok, err = self._begin("site", keys)
         if not ok:
@@ -29873,7 +30025,7 @@ class _GuiSession:
                 ta = datetime.now().strftime("%Y-%m-%d %H:%M")
             self._site = {"customer": cust,
                           "tested_at": ta,
-                          "plan": str(plan or "").strip()}
+                          "plan": pl}
         self._thread = threading.Thread(target=self._run_diag_site,
                                         args=(keys, install, pip_mirror),
                                         daemon=True, name="np-gui-site")
@@ -30732,6 +30884,13 @@ input,select{ font-family:inherit; }
 .g-btn:hover{ background:var(--navy-2); border-color:var(--navy-2); }
 .g-btn.line{ background:#fff; border-color:var(--rule); color:var(--text); }
 .g-btn.line:hover{ background:var(--soft); border-color:var(--rule); }
+/* v1.29.2: 禁用态 —— 原先全仓只有 .g-card:disabled 和 .g-stop[disabled] 两条
+   规则, .g-btn 完全没有 :disabled 样式: 客户名为空时「开始检测」仍是满血
+   藏蓝底白字 + cursor:pointer, 用户看不出它被禁用, 点了没反应才明白。 */
+.g-btn:disabled, .g-btn2:disabled{ background:var(--soft); border-color:var(--rule);
+                                   color:var(--mute); cursor:default; }
+.g-btn:disabled:hover, .g-btn2:disabled:hover{ background:var(--soft); border-color:var(--rule); }
+.g-btn:disabled svg{ opacity:.5; }
 .g-btn2{ display:inline-flex; align-items:center; gap:8px; border-radius:7px; font-size:13px;
          font-weight:600; padding:9px 18px; letter-spacing:.3px;
          background:#fff; border:1px solid var(--navy-2); color:var(--navy); }
@@ -30837,6 +30996,11 @@ input,select{ font-family:inherit; }
               display:flex; align-items:center; justify-content:center; }
 .g-steps>i.on b{ background:var(--navy); border-color:var(--navy); color:#fff; }
 .g-steps>i.on{ color:var(--text); font-weight:700; }
+/* v1.29.2: 「已完成」态 —— 原先只有 on 一个状态, 步骤条永远是死的 (第 1 步亮着,
+   后面 3 步永远是灰圈), 走完诊断也不知道走到哪了。设计稿第 5 节有 done 态。 */
+.g-steps>i.done b{ background:#eef3f9; border-color:var(--navy-2); color:var(--navy-2); }
+.g-steps>i.done{ color:var(--dim); }
+.g-steps .ln.done{ background:var(--navy-2); }
 .g-steps .ln{ flex:1; height:1.5px; background:var(--rule); margin:0 14px; min-width:30px; }
 /* v1.26.0: 表单限宽 720→760 并整体居中 (原靠左, 宽窗下右侧大片留白);
    步骤条本就是 #site-wizard(g-form) 的首个子元素, 随盒居中。 */
@@ -30848,9 +31012,15 @@ input,select{ font-family:inherit; }
 .g-input{ width:100%; height:38px; border:1px solid var(--rule); border-radius:7px; padding:0 13px;
           font-size:13.5px; color:var(--text); background:#fff; }
 .g-input::placeholder{ color:#a8b2bd; }
+/* v1.29.2: textarea 变体 (现场备注改多行) */
+.g-input.ta{ height:auto; min-height:78px; padding:9px 13px; line-height:1.6;
+             resize:vertical; font-family:inherit; }
 .g-fhint{ font-size:11.5px; color:var(--mute); margin-top:5px; }
-.g-form-foot{ display:flex; align-items:center; gap:14px; margin-top:4px; }
-.g-form-foot .g-link{ margin-left:auto; }
+.g-form-foot{ display:flex; align-items:center; gap:14px; margin-top:4px; flex-wrap:wrap; }
+/* v1.29.2: 返回入口统一走 .g-link2 (navy 文字 + hover 下划线) —— 原先 .g-link
+   是 12.5px 灰字, 在白底上对比度约 2.6:1 (低于 WCAG AA 的 4.5:1)。 */
+.g-form-foot .g-link2{ margin-left:auto; }
+.g-form-foot .g-dim{ flex:1 1 auto; min-width:0; }
 #site-check{ max-width:760px; margin:0 auto; }
 .g-h2{ font-size:16px; font-weight:800; margin-bottom:12px; }
 #site-items{ border:1px solid var(--rule); border-radius:12px; padding:4px 20px; background:#fff; }
@@ -31322,7 +31492,10 @@ _GUI_JS = r"""(function () {
                 diagRunning: false, monPhase: null, monTimer: null,
                 monLast: null, monLoad: false, monMins: 30, curMs: {},
                 // v1.29.1 机房核对: 已选项 {key: 选项} + 各键的异常选项表 (服务端下发)
-                siteChecks: {}, siteBad: {} };
+                siteChecks: {}, siteBad: {},
+                // v1.29.2: 中文输入法组字中 (compositionstart→end 之间为 true)。
+                // 组字期间 input.value 是拼音串, 不能当最终值用 (提交会写成拼音)。
+                composing: false };
   var mpOokla = false;   // v1.23.0 面板 Ookla 官方对照开关 (默认关, 真布尔直发)
 
   function $(s) { return document.querySelector(s); }
@@ -31434,7 +31607,7 @@ _GUI_JS = r"""(function () {
       c.appendChild(el("span", "g-card-go",
         CARD_GO_TEXT[s.id] || (s.modules + " 项模块")));
       if (s.id === "site") {
-        c.addEventListener("click", function () { show("site"); });
+        c.addEventListener("click", function () { setStep(1); show("site"); });
       } else if (s.id === "monitor") {
         // v1.22.0 第 7 卡「持续盯障」→ 配置页
         c.addEventListener("click", function () { show("mon-config"); });
@@ -31785,7 +31958,7 @@ _GUI_JS = r"""(function () {
       }
       return;
     }
-    if (d.phase === "done") { stopPoll(); openReport(); return; }
+    if (d.phase === "done") { stopPoll(); if (state.siteFlow) setStep(4); openReport(); return; }
     if (d.phase === "error") {
       stopPoll();
       if (state.siteFlow) {
@@ -32319,11 +32492,14 @@ _GUI_JS = r"""(function () {
         host.appendChild(sgrid);
       }
       if (d.site.note) host.appendChild(el("div", "note", "备注：" + d.site.note));
-      var manKeys = Object.keys(d.site.manual || {});
-      if (manKeys.length) {
+      // v1.29.2: manual 改成 [[中文标签, 值]] 数组 (服务端已做键名映射) ——
+      // 原先下发的是内部英文字段名 (customer/tested_at/plan), 页面直接显示
+      // 「customer 张伟 · tested_at ...」, 内部字段名泄漏给技术员和客户。
+      var man = d.site.manual || [];
+      if (man.length) {
         host.appendChild(el("div", "note", "手输信息："
-          + manKeys.map(function (k) {
-              return k + " " + d.site.manual[k];
+          + man.map(function (p) {
+              return p[0] + " " + p[1];
             }).join(" · ")));
       }
     }
@@ -32398,15 +32574,33 @@ _GUI_JS = r"""(function () {
   }
 
   // ── 现场检测向导 ──
+  // v1.29.2: 步骤条状态机 —— 原先步骤条是死的 (全仓零 JS 写 .g-steps),
+  // 永远停在第 1 步。setStep(n) 是唯一步骤状态入口: 第 n 步 on, 前面的 done。
+  function setStep(n) {
+    var items = document.querySelectorAll("#site-steps > i");
+    var lns = document.querySelectorAll("#site-steps > .ln");
+    items.forEach(function (it) {
+      var k = parseInt(it.dataset.step || "0", 10);
+      it.classList.remove("on", "done");
+      if (k < n) it.classList.add("done");
+      else if (k === n) it.classList.add("on");
+    });
+    // 连接线: 第 i 段连接第 i 步与第 i+1 步 → 前 n-1 段为 done
+    lns.forEach(function (ln, idx) {
+      ln.classList.toggle("done", idx < n - 1);
+    });
+  }
   // 向导/核对面板翻折共用函数 (renderProgress 的 site_ready 进入与 error
   // 恢复两条路径共用, 审查 F2: 不许只翻视图不动面板)
   function showSiteCheck() {
     $("#site-wizard").style.display = "none";
     $("#site-check").style.display = "";
+    setStep(3);
   }
   function showSiteWizard() {
     $("#site-wizard").style.display = "";
     $("#site-check").style.display = "none";
+    setStep(1);
   }
   function renderSiteCheck() {
     // 机房核对 (v1.29.1): 每项的选项渲染成设计稿的三态分段按钮
@@ -32415,7 +32609,10 @@ _GUI_JS = r"""(function () {
     var box = $("#site-items"); box.textContent = "";
     state.siteChecks = {};
     state.siteBad = {};
-    (state.meta.site_items || []).forEach(function (it) {
+    // v1.29.2: null 防护 —— 原先直接 state.meta.site_items, 隐式依赖
+    // 「scenarios 一定先于 pollOnce 回来」这一时序, 调整顺序即崩。
+    var items = (state.meta && state.meta.site_items) || [];
+    items.forEach(function (it) {
       state.siteBad[it.key] = it.bad || [];
       var wrap = el("div", "g-siteit");
       wrap.appendChild(el("b", null, it.label));
@@ -32446,13 +32643,32 @@ _GUI_JS = r"""(function () {
     return out;
   }
   function submitSite() {
+    // v1.29.2: IME 组字闸 —— 中文输入法组字过程中 input.value 是**拼音串**,
+    // 不是最终汉字。此时点「开始检测」(type=button, 不依赖回车, 不会先提交
+    // 组字) → 客户名以拼音进报告 (文件名/标题/正文全是拼音)。
+    if (state.composing) {
+      $("#site-err").textContent = "请先完成中文输入 (或按 Esc 取消组字) 再开始检测";
+      return;
+    }
     var cust = $("#site-cust").value.trim();
     if (!cust) { $("#site-err").textContent = "客户名称必填"; return; }
     $("#site-err").textContent = "";
     post(API.siteStart, { customer: cust,
                           tested_at: $("#site-time").value,
                           plan: $("#site-plan").value }).then(function (r) {
-      if (!r || !r.ok) { $("#site-err").textContent = (r && r.err) || "启动失败"; return; }
+      // v1.29.2: 409 忙状态分诊 —— 服务端 409 返回的是 {ok:false, reason:"busy"},
+      // 没有 err 字段, 原先 r.err 为 undefined → 一律显示「启动失败」, 用户
+      // 会反复点按钮。照模块面板 (mpRun) 的既定契约分诊。
+      if (!r || !r.ok) {
+        if (r && r.reason === "running") {
+          $("#site-err").textContent = "已有诊断进行中，等它跑完再试";
+        } else if (r && r.reason === "busy") {
+          $("#site-err").textContent = "已有其他任务进行中，请稍后再试";
+        } else {
+          $("#site-err").textContent = (r && r.err) || "启动失败";
+        }
+        return;
+      }
       // 诊断轮询收敛为主轮询一路 (审查 F1/F4): 启动成功立即 show("progress")
       // —— brief 契约「诊断进行中 → 进度页」, 此刻 view 是 "site", 若只靠
       // renderProgress 的自动跳转 (条件含 view === "home") 会整个诊断期间
@@ -32460,14 +32676,28 @@ _GUI_JS = r"""(function () {
       // 拉回, site_ready / error 的视图与面板翻折由 renderProgress 统一处理
       state.siteFlow = true;
       state.leftProgress = false;
+      setStep(2);
       show("progress");
       pollOnce();
+    }).catch(function (e) {
+      // v1.29.2: 原先无 catch —— 服务不可达时 promise reject, 页面毫无反馈,
+      // 按钮保持可点, 用户以为程序卡死。
+      $("#site-err").textContent = "无法连接后台服务: " + (e && e.message || e);
     });
   }
   function finishSite() {
     post(API.siteFinish, { checks: collectChecks(), note: $("#site-note").value }).then(function (r) {
-      if (r && r.ok) { openReport(); }
+      if (r && r.ok) {
+        setStep(4);
+        openReport();
+        // v1.29.2: 部分失败不静默 —— PDF 生成失败 (无 Chromium) 是最常见的
+        // 部分失败, 原先 r.ok 为真就完全不看 r.err → 客户拿不到纸质报告而
+        // 用户毫无感知。
+        if (r.err) { $("#exp-msg").textContent = "部分交付物生成失败: " + r.err; }
+      }
       else { $("#site-err2").textContent = (r && r.err) || "生成失败"; }
+    }).catch(function (e) {
+      $("#site-err2").textContent = "无法连接后台服务: " + (e && e.message || e);
     });
   }
 
@@ -33042,11 +33272,38 @@ _GUI_JS = r"""(function () {
     });
     // 终审 S4.1: 客户名空 → 开始按钮禁用 (按钮初始 disabled 由页面属性承载;
     // submitSite 内的空值校验保留, 双保险)
-    $("#site-cust").addEventListener("input", function () {
-      $("#btn-site-start").disabled = !$("#site-cust").value.trim();
+    // v1.29.2: IME 组字期间不参与「是否为空」判定 —— 组字中 value 是拼音串,
+    // 会让按钮提前变亮; 组字结束才重新判定。
+    var custInput = $("#site-cust");
+    function syncStartBtn() {
+      $("#btn-site-start").disabled = !custInput.value.trim();
+    }
+    custInput.addEventListener("input", function () {
+      if (!state.composing) syncStartBtn();
+    });
+    // v1.29.2: 中文输入法组字状态 —— 全仓原先零 IME 处理。
+    custInput.addEventListener("compositionstart", function () {
+      state.composing = true;
+    });
+    custInput.addEventListener("compositionend", function () {
+      state.composing = false;
+      syncStartBtn();
     });
     $("#btn-site-finish").addEventListener("click", finishSite);
+    // v1.29.2: 返回入口 —— 向导页与核对面板各一个, 都回主页。
+    // 核对面板原先没有任何退出出口 (装机人员发现客户名填错只能带错名字
+    // 出报告, 或杀掉程序重跑 5–10 分钟)。
     $("#btn-site-back").addEventListener("click", function () { show("home"); });
+    $("#btn-site-check-back").addEventListener("click", function () { show("home"); });
+    // v1.29.2: 现场备注字数计数 (textarea maxlength=200; 一页报告会截断到
+    // 90 字, 页面必须让人知道自己的字会不会被截)。
+    (function () {
+      var ta = $("#site-note"), cnt = $("#site-note-count");
+      if (!ta) return;
+      var upd = function () { cnt.textContent = ta.value.length + " / 200"; };
+      ta.addEventListener("input", upd);
+      upd();
+    })();
     // ── 模块勾选面板 (v1.23.0) ──
     $("#g-modpanel").addEventListener("click", function () {
       $("#mp-err").textContent = "";   // 进面板清旧错, 不带上次启动失败的文案
@@ -33711,36 +33968,60 @@ def _gui_page():
             '<div id="g-frame" class="g-rpt" aria-live="polite"></div></main>\n'
             # ── 现场检测 (设计稿第 5 节, 对应终端菜单 [6]) ──
             '<main id="view-site" class="g-view-site" style="display:none">'
+            # v1.29.2: 步骤条从 #site-wizard 里提到 #view-site 下 —— 原先它在
+            # 向导卡内部, showSiteCheck() 隐藏整个向导卡时步骤条跟着消失, 偏偏
+            # 第 3 步「机房核对」最需要它。提到共用层 → 两面板都能看到。
+            '<div id="site-steps" class="g-steps">'
+            '<i class="on" data-step="1"><b>1</b>填写信息</i><span class="ln"></span>'
+            '<i data-step="2"><b>2</b>自动诊断</i><span class="ln"></span>'
+            '<i data-step="3"><b>3</b>机房核对</i><span class="ln"></span>'
+            '<i data-step="4"><b>4</b>产出报告</i></div>'
             '<div id="site-wizard" class="g-form">'
-            '<div class="g-steps"><i class="on"><b>1</b>填写信息</i><span class="ln"></span>'
-            '<i><b>2</b>自动诊断</i><span class="ln"></span>'
-            '<i><b>3</b>机房核对</i><span class="ln"></span>'
-            '<i><b>4</b>产出报告</i></div>'
+            # v1.29.2: 中文输入必需的 IME 属性 —— Chromium/WebKitGTK 在
+            # type=text 上默认 spellcheck=true, 中文拼音串会被判拼写错误画红
+            # 波浪线; autocomplete 缺省时 Chromium 的地址栏启发式可能把上一单
+            # 的客户名自动填进来 (现场场景有害)。三个文本框统一关掉。
             '<div class="g-field"><div class="g-flabel">客户名称<span class="req">*</span></div>'
-            '<input id="site-cust" class="g-input" type="text" placeholder="如：张伟 · 幸福小区 3-502"></div>'
+            '<input id="site-cust" class="g-input" type="text" autocomplete="off" '
+            'spellcheck="false" placeholder="如：张伟 · 幸福小区 3-502"></div>'
             # v1.29.1: 设计稿里「检测时间」本来就是可改的文本框; 原先用的
             # datetime-local 会弹出引擎默认样式的日历 (WebKitGTK / WebView2
             # 各一套, 与设计语言不符)。格式改由服务端 _gui_norm_tested_at 判。
             '<div class="g-field"><div class="g-flabel">检测时间</div>'
             '<input id="site-time" class="g-input num" type="text" autocomplete="off" '
-            'placeholder="如 2026-12-24 09:30">'
+            'spellcheck="false" placeholder="留空 = 当前时间">'
             '<div class="g-fhint">留空则按当前时间计；可只填日期，时刻按现在补。</div></div>'
             '<div class="g-field"><div class="g-flabel">签约带宽</div>'
-            '<input id="site-plan" class="g-input" type="text" placeholder="如 300M，填写后报告自动判达标">'
-            '<div class="g-fhint">可空：留空时报告只报实测值，不做达标判定。</div></div>'
+            '<input id="site-plan" class="g-input" type="text" autocomplete="off" '
+            'spellcheck="false" placeholder="如 300M，填写后报告自动判达标">'
+            '<div class="g-fhint">可空：留空时报告只报实测值，不做达标判定。'
+            '支持 300M / 300 Mbps / 300兆 / 1G 写法。</div></div>'
             '<div class="g-form-foot">'
             '<button id="btn-site-start" class="g-btn" type="button" disabled>开始检测</button>'
             '<span class="g-dim">大约 5–10 分钟，测完进入机房核对。</span>'
-            '<button id="btn-site-back" class="g-link" type="button">返回</button></div>'
+            # v1.29.2: 返回入口改显眼 —— 原先是 .g-link (12.5px 灰字, 无箭头,
+            # 文案只写「返回」), 是整个 site 视图唯一的退出路径却最弱。改用
+            # .g-link2 (navy 文字) + 箭头 + 明确去处, 与 monitor/modules 视图对齐。
+            '<button id="btn-site-back" class="g-link2" type="button">← 返回主页</button></div>'
             '<div id="site-err" class="g-err"></div></div>'
             '<div id="site-check" style="display:none">'
+            '<div class="g-form">'
             '<h2 class="g-h2">机房环境核对 · 6 项</h2>'
             '<div id="site-items"></div>'
             '<div class="g-field" style="margin-top:16px"><div class="g-flabel">现场备注</div>'
-            '<input id="site-note" class="g-input" type="text" placeholder="可空"></div>'
+            # v1.29.2: 单行 input → textarea (备注是长文本; 单行框装不下,
+            # 且报告侧会截断到 90 字, 页面必须给出提示)
+            '<textarea id="site-note" class="g-input ta" rows="3" maxlength="200" '
+            'autocomplete="off" spellcheck="false" '
+            'placeholder="可空 · 建议 90 字以内 (超出一页报告会截断)"></textarea>'
+            '<div class="g-fhint" id="site-note-count">0 / 200</div></div>'
             '<div class="g-form-foot">'
-            '<button id="btn-site-finish" class="g-btn" type="button">生成报告</button></div>'
-            '<div id="site-err2" class="g-err"></div></div></main>\n'
+            '<button id="btn-site-finish" class="g-btn" type="button">生成报告</button>'
+            # v1.29.2: 核对面板原本没有任何退出入口 (装机人员发现客户名填错只能
+            # 带错名字出报告或杀掉重跑 5–10 分钟) → 补返回主页出口。
+            '<button id="btn-site-check-back" class="g-link2" type="button">← 返回主页</button>'
+            '</div>'
+            '<div id="site-err2" class="g-err"></div></div></div></main>\n'
             # ── 盯障 · 配置页 (v1.22.0, 设计稿第 1 节 1:1) ──
             '<main id="view-mon-config" class="cfg" style="display:none">'
             '<div class="fcard">'
@@ -33993,6 +34274,17 @@ _GUI_TESTED_AT_RE = re.compile(
     r"^(\d{4})([-/.])(\d{1,2})\2(\d{1,2})"
     r"(?:[ T](\d{1,2}):(\d{1,2})(?::\d{2})?)?$")
 
+# v1.29.2: 签约带宽归一化 (判据只此一处)。接受 300 / 300M / 300 Mbps /
+# 300兆 / 300兆宽带 / 1G / 1Gbps 等现场常见写法 → 统一成「数字+M」。
+# 两条坑: ① 单位组里 Mbps 必须排在 M 之前 (否则 "300M" 的 M 先被吃掉, 剩下
+# "bps" 匹配不上); ② 中文后缀要用 (?:宽带)? —— 写成 宽带? 会被正则读成
+# 「字面宽 + 可选带」, 强制要求输入里必须有「宽」字, "300M" 直接不匹配。
+_GUI_PLAN_BAD = "签约带宽格式不对，请按 300M 或 1G 这样的写法填写"
+_GUI_PLAN_RE = re.compile(
+    r"^(\d+(?:\.\d+)?)\s*"
+    r"(Mbps|兆|MBS|GBPS|Gbps|兆比特|宽带|G|M)?\s*(?:宽带)?\s*$",
+    re.IGNORECASE)
+
 
 def _gui_norm_tested_at(raw):
     """现场检测「检测时间」归一化 (v1.29.1; 判据只此一处, 页面不做格式判断)。
@@ -34023,6 +34315,42 @@ def _gui_norm_tested_at(raw):
     except ValueError:          # 2 月 30 日 / 25 点 这类: strptime 同样会拒
         return None, _GUI_TESTED_AT_BAD
     return dt.strftime("%Y-%m-%d %H:%M"), None
+
+
+def _gui_norm_plan(raw):
+    """现场检测「签约带宽」归一化 (v1.29.2; 判据只此一处, 页面不做判断)。
+
+    **起因 (实机反馈)**: 报告侧的正则 `(\\d+(?:\\.\\d+)?)\\s*M(?:BPS)?` **强制要求
+    M/MBS 后缀** —— 装机人员写「300」「300兆」「1G」(现场极常见习惯) 时全部
+    匹配不上, 报告里就写「**未填写**签约带宽」, 而且**不做达标判定**。用户明明
+    填了, 却被告知没填, 且全程无任何提示 (服务端零校验, 错误只在渲染期静默
+    降级)。
+
+    这里做归一化, 把常见写法统一成「数字 + M」:
+      300 / 300兆 / 300M / 300 Mbps / 300兆宽带 / 1G / 1Gbps → "300M" / "1G"
+    判据只此一处 —— 页面不判、服务端不另判、报告层只认归一化后的值。
+
+    返回 (值, 错误文案):
+      空值    → ("", None): 不做达标判定 (报告只报实测值)
+      合法    → ("300M", None)
+      非法    → (None, 提示): 页面原样显示, 不启动检测
+    """
+    s = str(raw or "").strip()
+    if not s:
+        return "", None
+    m = _GUI_PLAN_RE.match(s)
+    if not m:
+        return None, _GUI_PLAN_BAD
+    val = float(m.group(1))
+    unit = (m.group(2) or "").upper()
+    # G → 折成 M (报告层按 Mbps 判达标)
+    if unit in ("G", "GBPS", "G比特", "G兆"):
+        val *= 1000
+    if val <= 0:
+        return None, _GUI_PLAN_BAD
+    # 整数不带小数尾巴
+    txt = ("%d" % round(val)) if abs(val - round(val)) < 1e-9 else ("%.1f" % val)
+    return txt + "M", None
 
 
 class _GuiHandler(http.server.BaseHTTPRequestHandler):
@@ -34386,6 +34714,38 @@ def _gui_app_profile_dir():
         return None
 
 
+def _gui_linux_ime_args():
+    """Linux 上让 Chromium 窗口能用中文输入法 (v1.29.2)。
+
+    **根因 (实机 GNOME/Wayland, 2026-12-28)**: Wayland 会话里 Chromium 默认走
+    **原生 Wayland 后端** (ozone-platform=wayland), 而它的 IME 只支持
+    `zwp_text_input_v1` —— 该协议只有 weston 实现了, GNOME/Mutter 没有 →
+    **GTK_IM_MODULE / XMODIFIERS 全被绕过, 输入框里只能打英文**。
+    这不是应用页面的问题, 是浏览器进程启动参数选错了合成器后端。
+
+    **修法**: 强制 `--ozone-platform=x11` 走 XWayland。走 X11 后 Chromium 用
+    XIM/GTK IM 模块 (`GTK_IM_MODULE=fcitx` / `XMODIFIERS=@im=fcitx`),
+    fcitx5 / ibus 都能正常接管, 中文可输入。
+
+    **为什么不用 `--enable-features=UseOzonePlatform --ozone-platform=wayland
+    --gtk-version=4`**: 那条路 (fcitx FAQ 建议) 要 GTK4 IM 模块, 在 GNOME 下
+    候选窗位置还会坏 (需 kimpanel), 且 fcitx 仍可能不被 Chromium 选中。
+
+    只在 POSIX + 存在 X11 显示器时追加; 用户显式设了
+    `NETPULSE_CHROME_OZONE` 时以用户为准 (留后门给特殊环境)。
+    """
+    if os.name != "posix":
+        return []
+    # 用户显式指定后端 → 尊重, 不覆写
+    override = os.environ.get("NETPULSE_CHROME_OZONE")
+    if override:
+        return ["--ozone-platform=" + override]
+    # 没有 X11 显示器 (纯 Wayland 无 XWayland) → 追加 x11 反而起不来窗口
+    if not os.environ.get("DISPLAY"):
+        return []
+    return ["--ozone-platform=x11"]
+
+
 def _gui_launch_browser(url):
     """三级降级拉起界面: Chromium --app → 默认浏览器 → "none" (终端打印 URL)。
 
@@ -34402,6 +34762,7 @@ def _gui_launch_browser(url):
     if browser:
         try:
             args = [browser, "--app=" + url, "--window-size=1180,680"]
+            args += _gui_linux_ime_args()
             prof = _gui_app_profile_dir()
             if prof:
                 # 独立 profile 的首次运行会弹欢迎页 → 一并关掉

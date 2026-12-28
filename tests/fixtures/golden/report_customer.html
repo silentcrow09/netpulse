@@ -197,6 +197,17 @@ details.collapse p.muted{color:#94a3b8;font-size:11.5px;margin-top:6px}
 .host-card .val{font-size:13px;font-weight:600;font-family:Cascadia Mono,Consolas,monospace;color:#0f172a;cursor:pointer;word-break:break-all}.host-card .val:hover{color:#2563eb;background:#f1f5f9}.host-card .val.copied{color:#16a34a !important}
 /* v1.15.2 (审查 P2): 公网 IP / 出口位置的第三方查询披露 */
 .host-note{font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.5}
+/* v1.29.2: 现场检测信息 (完整版报告) —— 机房 6 项核对结果 + 现场备注。
+   状态色复用状态语义轴 (绿/红/灰), 不新造第三套色。 */
+.site-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-top:10px}
+.site-it{background:#fff;border:1px solid #e6e9f0;border-radius:12px;padding:10px 14px}
+.site-it .nm{font-size:12.5px;font-weight:600;color:#0f172a;margin-bottom:4px}
+.site-it .sv{font-size:11.5px;color:#64748b;margin-top:3px}
+.site-it .st{display:inline-block;font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:9px;
+  background:#f1f5f9;color:#64748b}
+.site-it .st.ok{background:#dcfce7;color:#15803d}
+.site-it .st.bad{background:#fee2e2;color:#b91c1c}
+.site-it .st.na{background:#f1f5f9;color:#64748b}
 /* v1.18.3: 网口对照表 (端口定位) —— 角色徽章走角色语义轴 (蓝/紫/灰),
    速率档位色走 STATUS_COLORS (状态语义轴), 两轴不混用 */
 .portmap{background:#fff;border:1px solid #e6e9f0;border-radius:16px;padding:6px 22px 14px}
@@ -551,6 +562,7 @@ footer{text-align:center;color:#94a3b8;font-size:12px;margin-top:36px;padding-to
 
 <div class="sec" id="host"><h2><span class="icon">🖥</span>主机信息</h2></div>
 <div class="host-grid"><div class='host-card'><div class='lab'>本机 IP</div><div class='val'>192.168.1.2</div></div><div class='host-card'><div class='lab'>默认网关</div><div class='val'>192.168.1.1</div></div><div class='host-card'><div class='lab'>DNS</div><div class='val'>221.228.255.1</div></div><div class='host-card'><div class='lab'>公网 IP</div><div class='val'>203.0.113.7</div></div></div><div class='host-note'>公网 IP、出口位置与运营商由第三方服务查询 (域名: qifu-api.baidubce.com、myip.ipip.net、ddns.oray.com、api.ipify.org、ifconfig.me、ip.sb、api64.ipify.org、ipv6.icanhazip.com、v6.ident.me、www.cip.cc、ipwho.is); 这些服务会看到你的公网 IP。设 NP_OFFLINE=1 可完全关闭这类查询。</div>
+
 
 
 
