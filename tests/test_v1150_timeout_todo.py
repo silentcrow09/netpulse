@@ -169,7 +169,7 @@ class TestTodoSectionReflectsTimeouts(_AllTimeoutBase):
         self.assertIn(SYNTH_TEXT, todo)
 
     def test_brief_v1_shows_involved_modules(self):
-        """现网现场交付主文档 (选项 6) 同样不能把 24 个模块说成 1 项。"""
+        """现网现场交付主文档 (现场检测模式) 同样不能把 24 个模块说成 1 项。"""
         rep = self._report()
         html = N.render_report_html_brief(rep)
         self.assertIn("涉及 24 个模块", html)

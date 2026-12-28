@@ -247,8 +247,42 @@ class TestSitePageUx(unittest.TestCase):
         self.assertIn("部分交付物生成失败", self.html)
 
 
+class TestMenuNumbering(unittest.TestCase):
+    """「选项 6」编号错误: 客户交付物上不该出现终端菜单键位。"""
+
+    def test_site_is_menu_key_5_not_6(self):
+        """事实依据: 终端工具区键位 = 5 现场检测 / 6 持续盯障 / 7 高级 / A 管理。
+
+        v1.26.0 场景区腾出键位后重排 (原 6/7/9/A → 现 5/6/7/A), 报告模板沿用了
+        重排前的旧编号 —— 客户按 6 去找却找不到入口。
+        """
+        items = dict((k, n) for k, n, _d in np._SCENE_TOOL_ITEMS)
+        self.assertEqual(items.get("5"), "现场检测",
+                         "现场检测应是菜单 [5]")
+        self.assertEqual(items.get("6"), "持续盯障",
+                         "[6] 是持续盯障, 不是现场检测")
+        self.assertNotEqual(items.get("6"), "现场检测",
+                            "[6] 绝不能是现场检测")
+
+    def test_brief_v2_has_no_menu_numbering(self):
+        """一页客户报告里不得出现「选项 N」这类终端菜单编号。"""
+        run = {"app": "NetPulse", "version": "1.29.2",
+               "generated_at": np.datetime.now(), "status": {},
+               "results": {"gateway": {"x": 1}}, "evidence": {},
+               "keys": ["gateway"], "system": {}, "duration_ms": 1,
+               "total_modules": 1}
+        np.LAST_RUN = dict(run)
+        rep = np.build_report(
+            meta_manual={"customer": "张伟", "tested_at": "2026-12-28 18:00",
+                         "plan": "300M"})
+        html = np.render_report_html_brief_v2(rep)
+        self.assertNotIn("选项 6", html, "客户交付物不应出现旧编号「选项 6」")
+        self.assertNotRegex(html, r"选项\s*\d",
+                            "客户交付物不应出现任何终端菜单编号")
+        self.assertIn("现场检测报告", html, "仍应标明是现场检测报告")
+
+
 class TestSiteWizardFlow(unittest.TestCase):
-    """服务端: 归一化后的 plan 要真的落到 _site 里。"""
 
     def test_plan_normalized_on_start(self):
         s = np._GuiSession()

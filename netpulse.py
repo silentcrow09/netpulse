@@ -26699,7 +26699,9 @@ def render_report_html_brief(report):
 </html>
 """
 # ══════════════════════════════════════════════════════════════════════════
-# 模板D 极简报款 (v2, 与 design_ref 同源) — A4 2 页, 选项 6 现场检测模式专用 (本地工作区)
+# 模板D 极简报款 (v2, 与 design_ref 同源) — A4 2 页, 现场检测模式专用 (本地工作区)
+# v1.29.2: 原注释写「选项 6」是 v1.26.0 键位重排前的旧编号 (现现场检测=[5],
+# [6]=持续盯障), 已校正 —— 注释也会误导后来人。
 # ══════════════════════════════════════════════════════════════════════════
 # 设计稿: design_ref/report_templates/模板D_现代仪表盘风.html
 # - 报头藏蓝实色 + 电信 logo (复用现网 _CT_LOGO_BRIEF_B64)
@@ -26708,10 +26710,17 @@ def render_report_html_brief(report):
 # - 续报头 + 检测明细 20 行全表 + 页脚
 # 收口: 与现网 brief 一样从 build_report() 输出读取 (不读 LAST_RUN)。
 # 安全: 文本节点 _html_esc (quote=False), 属性一律 _html_attr (quote=True, v1.5.0 P0)。
-# 现场模式不走 _PRESENT_.. 文案抽离 (现场仅选项 6 用, 第三方不需要抽)。
+# 现场模式不走 _PRESENT_.. 文案抽离 (仅现场检测用, 第三方不需要抽)。
+#
+# v1.29.2 报头右侧: 原写「选项 6 · 现场检测报告」, 已去掉「选项 6」——
+# 那是 v1.26.0 键位重排**之前**的终端菜单编号 (原 6/7/9/A → 现 5/6/7/A:
+# 现场检测 = [5], [6] = 持续盯障)。客户交付物上写一个对客户无意义、且与实际
+# 键位矛盾的编号, 会让人以为按 6 能打开这份报告; 现只留「现场检测报告」。
+# ⚠ 这段说明写在模板**外面** —— 写在 f-string 模板内部会连注释一起渲染进
+# 客户可见的 HTML (v1.29.2 曾因此把「选项 6」四个字漏进报告正文)。
 
 def render_report_html_brief_v2(report):
-    """模板D 极简报款 渲染 (A4 2 页, 选项 6 现场检测模式出口)。
+    """模板D 极简报款 渲染 (A4 2 页, 现场检测模式出口)。
 
     不修改现网 render_report_html_brief; 通过 export_report(layout='brief_v2') 接入。
     """
@@ -27217,7 +27226,7 @@ def render_report_html_brief_v2(report):
         <span>{_html_esc(tested_at)}</span>
         {f'<span>签约带宽 {int(plan_mbps)}M</span>' if plan_mbps else ''}
       </div>
-      <div class="r">选项 6 · 现场检测报告</div>
+      <div class="r">现场检测报告</div>
     </div>
   </div>
   <div class="score">
@@ -33977,7 +33986,7 @@ def _gui_page():
             # v1.25.0: 原生报告容器 (原 iframe #g-frame 现渲退役)。
             # 内容由 JS 从 /api/report 投影渲染, textContent 规则同全页。
             '<div id="g-frame" class="g-rpt" aria-live="polite"></div></main>\n'
-            # ── 现场检测 (设计稿第 5 节, 对应终端菜单 [6]) ──
+            # ── 现场检测 (设计稿第 5 节, 对应终端菜单 [5]) ──
             '<main id="view-site" class="g-view-site" style="display:none">'
             # v1.29.2: 步骤条从 #site-wizard 里提到 #view-site 下 —— 原先它在
             # 向导卡内部, showSiteCheck() 隐藏整个向导卡时步骤条跟着消失, 偏偏
