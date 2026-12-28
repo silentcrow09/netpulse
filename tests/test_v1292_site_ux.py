@@ -266,6 +266,18 @@ class TestSiteWizardFlow(unittest.TestCase):
         self.assertTrue(err)
         self.assertEqual(s.snapshot()["phase"], "idle")
 
+    def test_terminal_site_normalizes_plan(self):
+        """终端 --site 也必须归一化 —— 原先把原文直接传报告层, 报告层正则强制要
+        M/MBS 后缀 → 现场写「300兆」会被判「未填写签约带宽」且不做达标判定。
+        GUI 与终端共用 _gui_norm_plan 这一处判据, 不另立第二套。"""
+        src = open(os.path.join(ROOT, "netpulse.py"), encoding="utf-8").read()
+        # run_site_visit 里必须调用 _gui_norm_plan 并把归一化结果回写
+        body = src.split("def run_site_visit(", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn("_gui_norm_plan(plan)", body,
+                      "终端现场检测应调用 _gui_norm_plan 归一化签约带宽")
+        self.assertIn("plan = plan_norm", body,
+                      "归一化结果必须回写到 plan, 否则报告层拿到的仍是原文")
+
 
 if __name__ == "__main__":
     unittest.main()

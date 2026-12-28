@@ -27807,6 +27807,17 @@ def run_site_visit(customer=None, install=False, pip_mirror=None):
         print(_c("\n  已取消。", C_YELLOW))
         return
     tested_at = raw_t or datetime.now().strftime("%Y-%m-%d %H:%M")
+    # v1.29.2: 签约带宽归一化 —— 终端侧原先把原文直接传给报告层, 而报告层
+    # 正则强制要 M/MBS 后缀 → 现场写「300」「300兆」「1G」会被判「未填写
+    # 签约带宽」且不做达标判定。判据仍是 _gui_norm_plan 这一处, GUI 与终端
+    # 共用 (不另立第二套)。
+    plan_norm, plan_err = _gui_norm_plan(plan)
+    if plan_err:
+        print(_c("  %s (本次留空, 只报实测值, 不做达标判定)。" % plan_err,
+                 C_YELLOW))
+        plan_norm = ""
+    else:
+        plan = plan_norm
 
     # ── 步骤 2: 网络全量诊断 (排除压力级 tcpcc; port/iperf3 无配置自动跳过) ──
     print()
