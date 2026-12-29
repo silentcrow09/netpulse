@@ -171,7 +171,7 @@
       <div class="sub">NETPULSE · 现场检测</div></div>
     </div>
     <div class="doc">
-      <div class="no">报告编号 20260102-现场</div>
+      <div class="no">报告编号 20260102-0304-SC</div>
       检测日期 2026-01-02 03:04<br>
       现场检测 8 项 · 实检 8 项
     </div>
@@ -197,9 +197,9 @@
       <div class="v num"><b>96</b><span>SCORE</span></div>
     </div>
     <div class="verdict">
-      <div class="grade">A 级 · 优秀</div>
+      <div class="grade" style="color:#1e6e44">A 级 · 优秀</div>
       <div class="head">网络检测完成</div>
-      <div class="note">健康分 96 分: 实检 8 项, 6 项参与计分, 2 项评分豁免 (IPv6 检测、iperf3 吞吐; 可选/环境类检查, 不扣分)。</div>
+      <div class="note">健康分 96 分: 共 8 项, 实检出结果 8 项。另有 2 项可选/环境类检查 (IPv6 检测、iperf3 吞吐) 只展示结果、不计入健康分</div>
     </div>
     <div class="plan"><div class="head">签约带宽</div><div class="big num">—</div><div class="desc">未填写签约带宽</div></div>
   </div>
@@ -209,11 +209,11 @@
       <div class="delta">签约 —M</div></div>
     <div><div class="label">上行实测</div>
       <div class="value num">31.2<small>Mbps</small></div>
-      <div class="delta">—</div></div>
+      <div class="delta">国内测速节点</div></div>
     <div><div class="label">网关延迟</div>
       <div class="value num">2.3<small>ms</small></div>
       <div class="delta">优秀(&lt;10ms)</div></div>
-    <div><div class="label">出口重传率</div>
+    <div><div class="label">TCP 重传率</div>
       <div class="value num">—<small>%</small></div>
       <div class="delta">未测到</div></div>
   </div>
@@ -221,7 +221,7 @@
   
   <div class="sec-h"><div class="n">§</div><div class="t">主要发现</div>
     <div class="r">按优先级 · 完整根因链见随单完整版报告</div></div>
-  <div class="findings"><div class="f high"><div class="num">01</div><div><div class="row"><span class="ttl">DNS 解析异常 (失败率 55%)</span><span class="badge high">异常</span></div><div class="obs">公网域名解析失败, 网页/应用可能无法访问; 网关和外网均可达, 故障点在 DNS…</div><div class="act"><span class="lbl">整改建议</span>  1. 换 DNS 服务器 (推荐 223.5.5.5 / 119.29.…</div></div></div></div>
+  <div class="findings"><div class="f high"><div class="num">01</div><div><div class="row"><span class="ttl">DNS 解析异常 (失败率 55%)</span><span class="badge high">异常</span></div><div class="obs">公网域名解析失败, 网页/应用可能无法访问; 网关和外网均可达, 故障点在…</div><div class="act"><span class="lbl">整改建议</span>  换 DNS 为 223.5.5.5 / 119.29.29.29</div></div></div><div class="f mid"><div class="num">02</div><div><div class="row"><span class="ttl">Wi-Fi 信号偏弱（RSSI -72dBm）</span><span class="badge mid">警告</span></div><div class="obs">来源: WiFi 分析</div><div class="act"><span class="lbl">整改建议</span>  详见随附完整报告的待办清单</div></div></div></div>
   <div class="sec-h"><div class="n">§</div><div class="t">机房环境检查</div>
     <div class="r">已核对 0/6 项 · 0 正常 / 0 待整改</div></div>
   <div class="site">
@@ -248,7 +248,7 @@
       <tr><th style="width:22%">模块</th><th>关键结果</th>
           <th style="width:18%">重点指标</th>
           <th style="width:12%;text-align:right">状态</th></tr>
-      <tr><td class="mod">网关检测</td><td>网关 192.168.1.1: 平均 2.3ms, 丢包 0.0%, 抖动 ?ms</td><td class="num">2.3 ms</td><td style="text-align:right"><span class="stat ok">完成</span></td></tr><tr><td class="mod">DNS 诊断</td><td>当前 DNS (221.228.255.1) 平均 118ms · 对比测试 9/20 成功</td><td class="num"></td><td style="text-align:right"><span class="stat mid">警告</span></td></tr><tr><td class="mod">WiFi 分析</td><td>发现 0 个 WiFi 网络, 干扰等级: 正常</td><td class="num"></td><td style="text-align:right"><span class="stat mid">警告</span></td></tr><tr><td class="mod">测速</td><td>测速 (未启用 Ookla 官方测速, 加 --speedtest-net 可对照参考)</td><td class="num">↓ 285 · ↑ 31 Mbps</td><td style="text-align:right"><span class="stat ok">完成</span></td></tr><tr><td class="mod">MTU 检测</td><td>MTU 路径正常</td><td class="num">1500</td><td style="text-align:right"><span class="stat ok">完成</span></td></tr><tr><td class="mod">TCP 传输质量</td><td>TCP 传输质量</td><td class="num"></td><td style="text-align:right"><span class="stat ok">完成</span></td></tr><tr><td class="mod">IPv6 检测</td><td>检测结果未知</td><td class="num"></td><td style="text-align:right"><span class="stat ok">完成</span></td></tr><tr><td class="mod">iperf3 吞吐</td><td>未配置 iperf3 服务器</td><td class="num"></td><td style="text-align:right"><span class="stat na">—</span></td></tr>
+      <tr><td class="mod">网关检测</td><td>网关 192.168.1.1: 平均 2.3ms, 丢包 0.0%, 抖动 ?ms</td><td class="num">2.3 ms</td><td style="text-align:right"><span class="stat ok">完成</span></td></tr><tr><td class="mod">DNS 诊断</td><td>当前 DNS (221.228.255.1) 平均 118ms · 对比测试 9/20 成功</td><td class="num">118.0 ms</td><td style="text-align:right"><span class="stat mid">警告</span></td></tr><tr><td class="mod">WiFi 分析</td><td>发现 0 个 WiFi 网络, 干扰等级: 正常</td><td class="num">—</td><td style="text-align:right"><span class="stat mid">警告</span></td></tr><tr><td class="mod">测速</td><td>测速 (未启用 Ookla 官方测速, 以国内测速源结果为准)</td><td class="num">↓285 · ↑31 Mbps</td><td style="text-align:right"><span class="stat ok">完成</span></td></tr><tr><td class="mod">MTU 检测</td><td>MTU 路径正常</td><td class="num">1500</td><td style="text-align:right"><span class="stat ok">完成</span></td></tr><tr><td class="mod">TCP 传输质量</td><td>TCP 传输质量</td><td class="num">—</td><td style="text-align:right"><span class="stat ok">完成</span></td></tr><tr><td class="mod">IPv6 检测</td><td>检测结果未知</td><td class="num">—</td><td style="text-align:right"><span class="stat ok">完成</span></td></tr><tr><td class="mod">iperf3 吞吐</td><td>未配置 iperf3 服务器</td><td class="num">—</td><td style="text-align:right"><span class="stat na">未检测</span></td></tr>
     </table>
   </div>
   <div class="foot">

@@ -224,7 +224,10 @@ CONFIG = {
                   "use_speedtest_net": False,
                   "ookla_server_id": OOKLA_DEFAULT_SERVER_ID,
                   "node": None, "duration_down": 8.0, "duration_up": 8.0,
-                  "live_ui": False},
+                  "live_ui": False,
+                  # 签约带宽 (Mbps 数值, None=不判达标): 由现场检测流程写入,
+                  # 探针 detect(plan_mbps=...) 读取, 与一页版达标格同一阈值
+                  "plan_mbps": None},
     # NAT 类型模块的运行参数 (由 CLI --nattype-server 写入, runner 读取)
     # 为空时用内置候选 (实测可用的排前), 给 1~2 台则覆盖
     "nattype": {"servers": []},
@@ -7433,18 +7436,89 @@ class _LiveUI:
             sys.stdout.flush()
 
 
-def _speedtest_eff_rates(http_down, http_up, ookla_result):
-    """判档用的有效速率: 优先 Ookla (官方标准), 回退国内 HTTP 下载 / 上行节点。
+def _ookla_usable(ookla_result):
+    """Ookla 结果能否作为本地宽带判档依据 —— 全仓唯一判据。
 
-    探针 issues、结论句、指标行、待办清单四处共用这一处口径 —— 各取各的会让
+    两道关: ①无 error 且有 download_mbps; ②节点在国内 (`valid`)。
+    Ookla 自动选点有时选到海外, 跨境测速偏低; 探针已把这种情况标为
+    `valid=False` 并写明「跨境链路测速结果不代表本地宽带速率」, 但原先
+    判档/指标/图表三处都没读这个标志, 跨境数字照样成了「实测下行」并判
+    未达标 (违反口径第 11 条: 工具/环境产物 ≠ 链路结论)。
+    """
+    if not (isinstance(ookla_result, dict) and "error" not in ookla_result
+            and ookla_result.get("download_mbps")):
+        return False
+    return ookla_result.get("valid") is not False
+
+
+def _parse_plan_mbps(text):
+    """签约带宽文本 → Mbps 数值 (解析不出返回 None)。与 _gui_norm_plan 同源输入。"""
+    s = str(text or "").strip()
+    if not s:
+        return None
+    m = re.search(r"(\d+(?:\.\d+)?)\s*M(?:BPS)?", s, re.IGNORECASE)
+    if m:
+        v = float(m.group(1))
+    else:
+        m2 = re.search(r"(\d+(?:\.\d+)?)\s*(?:G|GBPS)", s, re.IGNORECASE)
+        if m2:
+            v = float(m2.group(1)) * 1000
+        elif re.fullmatch(r"\d+(?:\.\d+)?", s):
+            v = float(s)          # 纯数字按 Mbps
+        else:
+            return None
+    return v if v > 0 else None
+
+
+def _speedtest_method_label(speed_raw):
+    """一页版「上行实测」卡副标题 —— 上行速率的实际来源 (短标签, 防折行)。
+
+    副标题必须与上面的数字同源: 有上行数值却写「未测到」自相矛盾, 所以只在
+    确实无上行数值时写「上行未测到」; 老数据缺 upload_method 时退回「实测上行」。
+    """
+    if not isinstance(speed_raw, dict) or speed_raw.get("measured") is False:
+        return "—"
+    _dl, _up = _speedtest_eff_rates(speed_raw.get("download_mbps"),
+                                    speed_raw.get("upload_mbps"),
+                                    speed_raw.get("speedtest"))
+    if not _up:
+        return "上行未测到"
+    ok = speed_raw.get("speedtest")
+    if _ookla_usable(ok) and ok.get("upload_mbps"):
+        return "Ookla 官方"
+    um = str(speed_raw.get("upload_method") or "").strip()
+    if um and um != "未测":
+        return "国内运营商节点" if um == "speedtest-cn" else um[:12]
+    # 老结果/fixture 有上行数值但缺 upload_method: 非 Ookla 上行均来自国内节点测速
+    return "国内测速节点"
+
+
+def _retrans_delta_text(rate):
+    """TCP 重传率小字说明 — 阈值取 THRESHOLDS['tcpstats'] (warn/err), 不再写死 2%。"""
+    if rate is None:
+        return "未测到"
+    th = THRESHOLDS["tcpstats"]["retrans_rate_pct"]
+    if rate >= th["err"]:
+        return f"异常 (≥{th['err']}% · 开机累计)"
+    if rate >= th["warn"]:
+        return f"偏高 (≥{th['warn']}% · 开机累计)"
+    return f"正常 (开机累计)"
+
+
+def _speedtest_eff_rates(http_down, http_up, ookla_result):
+    """判档用的有效速率: 优先国内 Ookla 官方结果, 回退国内 HTTP 下载 / 上行节点。
+
+    探针 issues、结论句、指标行、待办清单共用这一处口径 —— 各取各的会让
     同一张卡片上并存「Ookla 300 Mbps」与「下载速率仅 0.0 Mbps, 接近不可用」
-    (HTTP 源失败时 download 留 0.0)。
+    (HTTP 源失败时 download 留 0.0)。海外节点 (valid=False) 的 Ookla 结果
+    不采用 (见 `_ookla_usable`)。
     """
     o_dl = o_ul = None
-    if isinstance(ookla_result, dict) and "error" not in ookla_result:
+    if _ookla_usable(ookla_result):
         o_dl = ookla_result.get("download_mbps")
         o_ul = ookla_result.get("upload_mbps")
-    return (o_dl if o_dl else http_down, o_ul if o_ul else http_up)
+    return (o_dl if o_dl is not None else http_down,
+            o_ul if o_ul is not None else http_up)
 
 
 class SpeedTester:
@@ -7621,32 +7695,62 @@ class SpeedTester:
             callback("HTTP 下载测速中...（国内镜像多连接）")
         # 候选列表按实测速率排序: 腾讯主域 > 华为云 > Cloudflare (兜底)。
         # centos 8 已 EOL, 清华/阿里部分路径已下线 (实测 404 / 拒连), 已移除。
-        test_urls = [
+        domestic_urls = [
             "https://mirrors.tencent.com/centos/8/BaseOS/x86_64/os/images/boot.iso",
             "https://mirrors.huaweicloud.com/centos/8/BaseOS/x86_64/os/images/boot.iso",
-            "https://speed.cloudflare.com/__down?bytes=10485760",
         ]
-        for url in test_urls:
+        fallback_url = "https://speed.cloudflare.com/__down?bytes=10485760"
+        # 多源择优 (v1.29.3 审核): 原先第一个源下到 100KB 就返回 —— 若该源
+        # 对当前接入带宽做了限速 (如 CDN 单连接策略/源侧封顶), 千兆线路只测出
+        # 200 Mbps, 报告会据此判「未达标」。改为两个国内源各测一次取**较高者**,
+        # 排除「源侧限速」这一非链路因素; 把各源实测值都记在 sources 里供追溯。
+        domestic_results = []   # [(result, seg_series)]
+
+        def _run_one(url):
             if callback:
                 callback(f"  测速源: {url[:60]}{'...' if len(url) > 60 else ''}")
             seg_series = []
-            result = _download_speed_multi(
+            r = _download_speed_multi(
                 url, threads=4,
                 target_bytes=800 * 1024 * 1024,   # 字节上限 (防失控), 实际窗口由时长决定
                 overall_timeout=20,
                 max_duration=SPEEDTEST_CONFIG.get("duration_down", 8.0),
                 on_sample=on_sample, series=seg_series)
-            if result and result.get("downloaded_mb", 0) > 0.1:
-                # 至少下到 100KB 才认为有效 (避免空响应/被劫持的短响应)
-                # 合并本段采样点到总序列 (时间偏移 = 前面各段累计时长)
-                if series is not None:
-                    base_t = series[-1][0] if series else 0.0
-                    for t, v in seg_series:
-                        series.append((round(base_t + t, 2), v))
-                if "cloudflare" in url:
-                    result["note"] = ("测速源为海外 CDN (Cloudflare), 国内链路下"
-                                      "结果偏低, 不代表真实宽带速率")
-                return result
+            if r and r.get("downloaded_mb", 0) > 0.1:
+                r["url"] = url
+                return r, seg_series
+            return None
+
+        for url in domestic_urls:
+            pair = _run_one(url)
+            if pair:
+                domestic_results.append(pair)
+
+        if domestic_results:
+            best, best_series = max(
+                domestic_results, key=lambda p: p[0].get("download_mbps", 0))
+            # 速率曲线取「最优源」那一段 (不是两段拼接, 不混入被限速源的低曲线)
+            if series is not None:
+                series[:] = [(round(t, 2), v) for t, v in best_series]
+            best["sources"] = [
+                {"host": (r.get("url", "").split("/")[2]
+                          if r.get("url") and "/" in r.get("url") else ""),
+                 "download_mbps": r.get("download_mbps")}
+                for r, _ in domestic_results]
+            best["multi_source"] = len(domestic_results) > 1
+            if callback and best["multi_source"]:
+                callback(f"  多源择优: {best['download_mbps']} Mbps (取各国内源较高值)")
+            return best
+
+        # 两个国内源都失败 → 才用海外兜底源
+        pair = _run_one(fallback_url)
+        if pair:
+            r, seg_series = pair
+            if series is not None:
+                series[:] = [(round(t, 2), v) for t, v in seg_series]
+            r["note"] = ("测速源为海外 CDN (Cloudflare), 国内链路下"
+                         "结果偏低, 不代表真实宽带速率")
+            return r
         return {"error": "所有 HTTP 测速服务器均不可用或太慢", "method": "http_download"}
 
     def test_upload_domestic(self, callback=None, duration=8.0, node=None,
@@ -7720,7 +7824,8 @@ class SpeedTester:
                 "sponsor": node, "cc": "CN", "country": "手动指定"}
 
     def detect(self, use_speedtest_net=False, node=None, live_ui=False,
-               ookla_server_id=None, save_report=True, callback=None):
+               ookla_server_id=None, save_report=True, callback=None,
+               plan_mbps=None):
         """完整测速 (带宽体检) — 纯互联网宽带测速, 不含 iperf3 (iperf3 已是独立模块)。
 
         流程: ① 空闲延迟基线 → ② 下行测速 (国内镜像多连接, 并行采样负载延迟)
@@ -7841,9 +7946,9 @@ class SpeedTester:
         # (徽章与待办互相打架)。同时把「工具没测到」与「测到就是慢」分开 ——
         # 测速源全失败时 download 留 0.0, 原先被报告层判成「下载速率仅 0.0
         # Mbps, 接近不可用」, 工具失败被当成了链路结论。
-        ookla_ok = (isinstance(speedtest_result, dict)
-                    and "error" not in speedtest_result
-                    and speedtest_result.get("download_mbps"))
+        ookla_ok = _ookla_usable(speedtest_result)
+        # Ookla 只测到海外节点时它本身不代表本地宽带; 若国内 HTTP 源也没测到,
+        # 不能拿海外跨境数字宣布「测量成功」(口径第 11 条: 工具产物 ≠ 链路结论)。
         measured = ("error" not in http_result) or bool(ookla_ok)
         # 判档用的速率: 优先 Ookla (官方标准), 回退 HTTP/国内上行
         eff_down, eff_up = _speedtest_eff_rates(download, upload, speedtest_result)
@@ -7896,8 +8001,34 @@ class SpeedTester:
                     "message": f"上传速率仅 {eff_up} Mbps",
                     "detail": "视频通话上传卡、网盘备份慢",
                 })
+            # 签约带宽达标判据 (现场检测核心诉求): 原先只在一页版卡片写
+            # 「未达标」, 探针 issues 里没有它 → 模块状态仍「完成」、健康分仍
+            # 满分, 出现「报告顶部测速不达标 12%, 同页健康分 A 级/模块绿」
+            # 的自相矛盾 (违反判级口径: 探针状态与发现项同源)。
+            # 判据阈值取 SPEEDTEST_PLAN_PASS_RATIO (全仓唯一), 文案阈值同源。
+            plan_unmet = False
+            try:
+                _plan = float(plan_mbps) if plan_mbps else 0.0
+            except (TypeError, ValueError):
+                _plan = 0.0
+            if (_plan > 0 and isinstance(eff_down, (int, float))
+                    and eff_down < _plan * SPEEDTEST_PLAN_PASS_RATIO):
+                plan_unmet = True
+                ratio_pct = eff_down / _plan * 100.0
+                issues.append({
+                    "type": "plan_speed_low",
+                    "severity": "warning",
+                    "message": (f"实测下行 {eff_down:g} Mbps 未达签约带宽 "
+                                f"{_plan:g}M 的 {SPEEDTEST_PLAN_PASS_RATIO:.0%} "
+                                f"标准 (达成率 {ratio_pct:.0f}%)"),
+                    "detail": "按签约带宽判据为未达标; 需先排除 WiFi/网线/终端或单一测速源限制",
+                })
+            if plan_unmet and rate_level == "ok":
+                rate_level = "plan_low"
             if rate_level == "err":
                 assessment = "测速速率严重不足"
+            elif rate_level == "plan_low":
+                assessment = "未达签约带宽"
             elif rate_level == "warn":
                 assessment = "测速速率偏低"
         if grade_text in ("D", "F"):
@@ -19791,7 +19922,7 @@ def run_diagnostics(keys, verbose=False, as_json=False, no_color=False,
 # "超时"并继续, 不再互相拖累; daemon 线程也不会阻塞进程退出。
 DEFAULT_MODULE_TIMEOUT = 120.0  # 秒
 MODULE_TIMEOUTS = {
-    "speedtest":   180.0,  # 国内HTTP(多源×多连接) + 国内上行 + 可选 Ookla CLI (~60s)
+    "speedtest":   240.0,  # 国内HTTP(两源择优) + 国内上行 + Ookla CLI(最长120s): 慢链路需留余量
     "bufferbloat": 120.0,
     "port":        180.0,  # 端口探测自带总时长上限, 这里只兜底
     "dhcp":        150.0,  # 可能等待 Npcap/scapy 抓包
@@ -19812,6 +19943,8 @@ def _module_detect_kwargs(key):
             node=SPEEDTEST_CONFIG.get("node"),
             ookla_server_id=SPEEDTEST_CONFIG.get("ookla_server_id"),
             live_ui=SPEEDTEST_CONFIG.get("live_ui", False),
+            # 现场检测签约带宽 (Mbps, 无则 None): 供探针判「是否达签约 90%」
+            plan_mbps=SPEEDTEST_CONFIG.get("plan_mbps"),
         )
     if key == "iperf3":
         return dict(
@@ -20315,6 +20448,11 @@ THRESHOLDS = {
 WEB_TTFB_WARN_MS = THRESHOLDS["web"]["avg_ttfb_ms"]["warn"]
 WEB_TTFB_ERR_MS = THRESHOLDS["web"]["avg_ttfb_ms"]["err"]
 
+# 现场检测「签约带宽达标」比例阈值 —— 全仓唯一来源 (不进 THRESHOLDS, 因为
+# 报告技术附录按 warn/err 结构遍历 THRESHOLDS)。探针 issues、模块状态、
+# 一页版达标格、报告文案里的「90%」全部引用它, 保证文案阈值 = 触发阈值。
+SPEEDTEST_PLAN_PASS_RATIO = 0.9
+
 # 每个模块的"客户视图"配置: 一句话结论怎么拼、关键指标取哪几个、
 # 阈值提示怎么写。统一格式:
 #   {
@@ -20789,23 +20927,26 @@ def _verdict_speedtest(res):
         # 可上百字符, 原样进结论正是 v1.5.1 要消灭的"像代码崩溃"噪声
         err = _err_short(res.get("error", ""))
         return f"测速失败: {err}" if err else "测速失败"
-    # 优先用 Ookla 结果作为结论 (更具权威性)
+    # 优先用国内 Ookla 结果作为结论 (与 _metrics_speedtest / 判档同源:
+    # 海外节点 valid=False 不参与判档, 否则结论行写 Ookla 8 Mbps、指标行却写
+    # 国内 HTTP 268 Mbps, 同一张卡/同一行明细自相矛盾)。
     ookla = res.get("speedtest")
-    if isinstance(ookla, dict) and "error" not in ookla and ookla.get("download_mbps"):
+    if _ookla_usable(ookla):
         dl = ookla.get("download_mbps", 0)
         ul = ookla.get("upload_mbps", 0)
         lat = ookla.get("server_latency_ms", 0)
         server = ookla.get("server", "—")
-        base = f"Ookla 官方测速: ↓{dl:.1f} Mbps ↑{ul:.1f} Mbps ({lat:.0f}ms, {server})"
-        if ookla.get("valid") is False:
-            base += f" (选点海外 {ookla.get('server_cc', '?')}, 结果仅供参考)"
-        return base
+        return f"Ookla 官方测速: ↓{dl:.1f} Mbps ↑{ul:.1f} Mbps ({lat:.0f}ms, {server})"
     # 回退: HTTP + 国内上行
     base = res.get("summary", "测速")
     if ookla is None:
-        base += " (未启用 Ookla 官方测速, 加 --speedtest-net 可对照参考)"
+        base += " (未启用 Ookla 官方测速, 以国内测速源结果为准)"
     elif isinstance(ookla, dict) and "error" in ookla:
         base += f" (Ookla 测速失败: {_err_short(ookla['error'])})"
+    elif isinstance(ookla, dict) and ookla.get("download_mbps") and not _ookla_usable(ookla):
+        # 海外节点结果不进判档, 仅作为参考信息附注, 不与主结论数字混淆
+        base += (f" (另有海外节点结果 ↓{ookla['download_mbps']:.1f} Mbps 仅供参考,"
+                 f" 跨境链路不代表本地带宽)")
     return base
 
 
@@ -20823,10 +20964,9 @@ def _metrics_speedtest(res):
     th_st = THRESHOLDS["speedtest"]
     dl_warn = th_st["download_mbps"]["warn"]
     ul_warn = th_st["upload_mbps"]["warn"]
-    # 判断 Ookla 结果是否可用 (有数据且无 error)
+    # 判断 Ookla 结果是否可用 (有数据、无 error 且国内节点, 与判档同源)
     ookla = res.get("speedtest")
-    use_ookla = (isinstance(ookla, dict) and "error" not in ookla
-                 and ookla.get("download_mbps"))
+    use_ookla = _ookla_usable(ookla)
 
     if use_ookla:
         down = ookla.get("download_mbps")
@@ -20865,7 +21005,7 @@ def _metrics_speedtest(res):
                             "ok" if idle < 30 else "warn",
                             f"对外网目标 {BUFFERBLOAT_TARGET} 测, 非网关"))
         else:
-            if down:
+            if down is not None:
                 out.append(("下载", f"{down} Mbps",
                             "ok" if down >= dl_warn else "warn"))
             if up is not None:
@@ -22535,6 +22675,10 @@ def _issues_speedtest(res):
                                   "仍低则携本报告报障"),
             "download_low": "确认办理档位; 千兆环境查网线是否八芯、光猫口是否千兆口",
             "upload_low": "部分套餐上传本身限速, 对照办理档位判断是否达标",
+            "plan_speed_low": ("对照环回测速看瓶颈在哪一段: 终端→网关段速率高 → "
+                               "查光猫千兆口/上级链路或联系运营商核查宽带速率; "
+                               "该段也低 → 查网线八芯/水晶头/网卡协商速率, "
+                               "并确认电脑有线直连而非 WiFi"),
             "bufferbloat_grade": ("开启路由器 QoS 限速或更换路由器; "
                                   "光猫路由一体机可改桥接 + 自备路由器"),
         }
@@ -23828,6 +23972,9 @@ HEADER_MAP = {
     "bufferbloat_grade": "缓冲膨胀等级", "bufferbloat_ms": "缓冲膨胀(ms)",
     "down_series": "下行采样", "up_series": "上行采样", "lat_series": "延迟采样",
     "latency_target": "延迟目标",
+    # ping 探针子表常见键 (完整版技术细节表用, 缺了会直接露英文键名)
+    "sent": "发送包数", "received": "接收包数", "min_ms": "最小(ms)",
+    "max_ms": "最大(ms)", "rtts": "往返时延样本", "ttl": "TTL",
 }
 
 
@@ -24188,7 +24335,7 @@ def _resolve_speed_chart_src(raw):
     _svg_speed_bars 判空处理。
     """
     ookla = raw.get("speedtest")
-    if isinstance(ookla, dict) and "error" not in ookla and ookla.get("download_mbps"):
+    if _ookla_usable(ookla):
         d = {k: ookla.get(k) for k in
              ("download_mbps", "upload_mbps", "server_latency_ms",
               "jitter_ms", "packet_loss_pct")}
@@ -24754,7 +24901,7 @@ details.collapse p.muted{color:#94a3b8;font-size:11.5px;margin-top:6px}
 .kw.err{background:#fecaca;color:#991b1b}
 details.collapse .subcap code{background:#fff;padding:1px 6px;border-radius:3px;border:1px solid #cbd5e1;font-size:11.5px;color:#475569}
 @media(max-width:960px){.nav{display:none}.main{margin:0 14px}.hero{flex-wrap:wrap}.gauge{margin:0}.charts{grid-template-columns:1fr}}
-@media print{body{background:#fff;padding:0;font-size:12px}.nav,.sec .cnt,.chart .tag{display:none}.main{margin:0}.hero,.stat-card,.chart,.mod,.todo,.overview,.host-card{box-shadow:none}.hero{background:#f8fafc !important;border:1px solid #ddd !important;-webkit-print-color-adjust:exact;print-color-adjust:exact}.mod,.host-card{break-inside:avoid}.todo{break-inside:auto}.issue{break-inside:avoid}details.mod>summary .arr,details.collapse>summary::before{display:none}details.mod>summary{cursor:default}details.mod,details.collapse{border-style:solid}}
+@media print{body{background:#fff;padding:0;font-size:12px}.nav,.sec .cnt,.chart .tag{display:none}.main{margin:0}.hero,.stat-card,.chart,.mod,.todo,.overview,.host-card{box-shadow:none}.hero{background:#f8fafc !important;border:1px solid #ddd !important;-webkit-print-color-adjust:exact;print-color-adjust:exact}.mod,.host-card{break-inside:avoid}.todo{break-inside:auto}.issue{break-inside:avoid}details.mod>summary .arr,details.collapse>summary::before{display:none}details::details-content{content-visibility:visible !important;display:block !important}details.mod>summary{cursor:default}details.mod,details.collapse{border-style:solid}}
 footer{text-align:center;color:#94a3b8;font-size:12px;margin-top:36px;padding-top:20px;border-top:1px solid #e6e9f0}
 """.replace("%%STAT_COUNT_COLORS%%", _CSS_STAT_COUNT_COLORS)
    .replace("%%DOT_COLORS%%", _CSS_DOT_COLORS)) + _DIAGNOSIS_CSS  # 阶段 C · v1.3.0: 根因摘要 CSS
@@ -26159,6 +26306,73 @@ def _brief_clip(text, limit):
     return text if len(text) <= limit else text[:limit] + "…"
 
 
+def _brief_clip_smart(text, limit):
+    """brief_v2 专用截断: 总长 ≤ limit+1, 超长优先在标点处收尾 (不切在括号中间)。"""
+    text = " ".join(str(text or "").split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    best = -1
+    for p in ("。", "；", "，", "、"):
+        pos = cut.rfind(p, limit // 2)
+        if pos > best:
+            best = pos
+    if best > 0:
+        cut = cut[:best].rstrip("，、；： ")
+    else:
+        cut = cut.rstrip("（([<【「 ")
+        # 切在英文单词 / IP 地址 / 数字中间时, 退到上一个空格或斜杠避免半截 IP
+        if limit < len(text) and (cut[-1:].isalnum() or cut[-1:] in ".") and (text[limit:limit+1].isalnum() or text[limit:limit+1] in "."):
+            for sep in (" / ", " ", "/"):
+                p = cut.rfind(sep, limit // 2)
+                if p > 0:
+                    cut = cut[:p].rstrip()
+                    break
+    # 若截断点留下了未闭合括号 (如 `证书即将到期 (www…`), 退到括号前保持完整词
+    for op, cp in (("（", "）"), ("(", ")")):
+        if cut.count(op) > cut.count(cp):
+            p = cut.rfind(op)
+            if p >= 4:
+                cut = cut[:p].rstrip("，、；： ")
+    return cut + "…"
+
+
+def _brief_clean_advice(text):
+    """面向客户的一页版建议清洗: 去列表序号前缀, 把 CLI 命令行换成可操作描述。
+
+    根因 recommendations 面向技术员编写 (如 `1. 复测确认口径: netpulse --monitor 600 ...`),
+    原样放上交客户的 PDF 既看不懂又会露出半截命令。
+    """
+    t = re.sub(r"^\s*\d+\s*[.、)]\s*", "", str(text or "")).strip()
+    # 整条建议是运行某命令时, 转成中文功能描述 (保留括号外的说明, 避免半截括号)
+    if "netpulse" in t and "--" in t:
+        m = re.search(r"netpulse\s+--monitor\s+(\d+)", t)
+        if m:
+            secs = int(m.group(1))
+            mins = max(1, round(secs / 60))
+            head = t[:m.start()].rstrip(":： ")
+            tail_m = re.search(r"[）)]([^（(]*)$", t[m.end():])
+            extra = tail_m.group(1).strip(" 。；") if tail_m else ""
+            base = f"用 NetPulse「盯障」功能连续观察约 {mins} 分钟确认是否复现"
+            if head and len(head) <= 12 and not head.startswith("复测确认口径"):
+                base = f"{head}: {base}"
+            if extra and len(extra) <= 12:
+                base += f"（{extra}）"
+            return base
+        return "用本工具对应功能复测确认，或携报告交技术人员分析"
+    m_dns_full = re.search(r'换\s*DNS\s*服务器\s*[（(]推荐\s*([^)）]+)[)）]', t)
+    if m_dns_full:
+        ips0 = re.findall(r'(?:\d{1,3}\.){3}\d{1,3}', m_dns_full.group(1))
+        if ips0:
+            return t[:m_dns_full.start()] + "换 DNS 为 " + " / ".join(ips0[:2]) + t[m_dns_full.end():]
+    # 压缩 DNS 多 IP 枚举 (如 4 个 IP 挤满整行): 保留前两个常用 IP 即可指导操作
+    m_dns = re.search(r'((?:\d{1,3}\.){3}\d{1,3}\s*/\s*(?:\d{1,3}\.){3}\d{1,3}(?:\s*/\s*(?:\d{1,3}\.){3}\d{1,3})+)', t)
+    if m_dns:
+        ips = re.findall(r'(?:\d{1,3}\.){3}\d{1,3}', m_dns.group(1))
+        t = t[:m_dns.start()] + " / ".join(ips[:2]) + t[m_dns.end():]
+    return t
+
+
 def _first_rootcause_advice(rc):
     """取根因的首条整改建议 (纯函数, 两个 brief 渲染器共用)。
 
@@ -26748,20 +26962,14 @@ def render_report_html_brief_v2(report):
     def _raw(key):
         return (by_key.get(key) or {}).get("raw") or {}
 
-    customer = _brief_clip(mm.get("customer") or "客户", _BRIEF_CLIP["customer"])
-    tested_at = _brief_clip(mm.get("tested_at") or g, 20)
+    customer = _brief_clip_smart(mm.get("customer") or "客户", _BRIEF_CLIP["customer"])
+    tested_at = _brief_clip_smart(mm.get("tested_at") or g, 20)
     plan_str = str(mm.get("plan") or "").strip()
     # v1.29.2: 签约带宽解析 —— 报告层与 GUI/终端共用同一口径: 服务端
     # (_gui_norm_plan) 已把「300」「300兆」「1G」等写法归一化成「300M」,
     # 这里再兜一层纯数字 (终端 --site 路径不过 _gui_norm_plan)。
-    m_plan = re.search(r"(\d+(?:\.\d+)?)\s*M(?:BPS)?", plan_str, re.IGNORECASE)
-    if m_plan:
-        plan_mbps = float(m_plan.group(1))
-    else:
-        m_plan2 = re.search(r"(\d+(?:\.\d+)?)\s*(?:G|GBPS)", plan_str, re.IGNORECASE)
-        plan_mbps = float(m_plan2.group(1)) * 1000 if m_plan2 else None
-    total_mods = sum(all_counts.values()) or len(by_key)
-    scored_mods = sum(counts.values())
+    plan_mbps = _parse_plan_mbps(plan_str)
+    total_mods = len(modules) or sum(all_counts.values())
     # v1.29.2: 计数口径 —— 原先 n_checked = len(sc) 只数已勾选项, 表头写
     # 「4 项」但下面画了 6 个格子 (含未检查的), 读者按 6 减 4 会算出 2 项
     # 凭空冒出来。改成「已核对 N/6」, 明写分母。
@@ -26774,7 +26982,11 @@ def render_report_html_brief_v2(report):
     spd_download, spd_upload = _speedtest_eff_rates(
         speed_raw.get("download_mbps"), speed_raw.get("upload_mbps"),
         speed_raw.get("speedtest"))
-    spd_method = speed_raw.get("method", "—")
+    # spd_method 渲染在「上行实测」卡副标题 → 给上行来源的短标签。
+    # 原先读 speed_raw.get("method"), 而 results 里根本没有 "method" 键
+    # (只有 download_method / upload_method) → 永远显示「—」(golden 基线
+    # 已固化了这个坏值)。
+    spd_method = _speedtest_method_label(speed_raw)
     # v1.26.6 (复验阻断 1): 测速源全失败 → measured=False、download_mbps 留 0.0。
     # 直接渲染会把「工具失败」写成「下行实测 0.0 Mbps」, 填了签约带宽还会判
     # 「未达标」—— 工具产物被当成链路结论 (C3)。实测值一律以 measured 为准。
@@ -26786,7 +26998,12 @@ def render_report_html_brief_v2(report):
     g_avg = ping.get("avg_ms")
     g_loss = ping.get("loss_pct")
     tcpstats_raw = _raw("tcpstats")
-    retrans_rate = tcpstats_raw.get("retrans_rate_pct") or tcpstats_raw.get("retransmits_pct")
+    # 注意 0.0% 是有效的好成绩, 不能用 `or` 链取值 (0.0 会被当假值跳成 None → 显示「未测到」)
+    retrans_rate = tcpstats_raw.get("retrans_rate_pct")
+    if retrans_rate is None:
+        retrans_rate = tcpstats_raw.get("retransmits_pct")
+    if not isinstance(retrans_rate, (int, float)):
+        retrans_rate = None
 
     def _fmt_mbps(v):
         try: v = float(v)
@@ -26811,14 +27028,15 @@ def render_report_html_brief_v2(report):
     # 与完整版报告「判定标准」表同源 (不另立阈值)。
     _gw_th = THRESHOLDS["gateway"]["ping.avg_ms"]
     _gw_warn, _gw_err = _gw_th["warn"], _gw_th["err"]
+    # 档位用客观延迟描述, 不在「丢包 22%」旁边写「优秀」造成同卡自相矛盾
     if not isinstance(g_avg, (int, float)):
-        gw_band = "未测"
+        gw_band = "延迟未测"
     elif g_avg < _gw_warn:
-        gw_band = f"优秀(<{_gw_warn}ms)"
+        gw_band = f"延迟很低(<{_gw_warn}ms)" if (isinstance(g_loss, (int, float)) and g_loss >= THRESHOLDS["gateway"]["ping.loss_pct"]["warn"]) else f"优秀(<{_gw_warn}ms)"
     elif g_avg < _gw_err:
-        gw_band = f"一般({_gw_warn}-{_gw_err}ms)"
+        gw_band = f"延迟一般({_gw_warn}-{_gw_err}ms)"
     else:
-        gw_band = f"偏高(≥{_gw_err}ms)"
+        gw_band = f"延迟偏高(≥{_gw_err}ms)"
     gw_lat_val = _ms(g_avg)
     gw_lat_delta = _html_esc(gw_band)
     if isinstance(g_loss, (int, float)) and g_loss > 0:
@@ -26826,32 +27044,46 @@ def render_report_html_brief_v2(report):
 
     dl = _fmt_mbps(spd_download)
     ul = _fmt_mbps(spd_upload)
-    plan_ok = (plan_mbps and spd_download and spd_download / plan_mbps >= 0.9)
-    plan_ratio = (spd_download / plan_mbps * 100) if (plan_mbps and spd_download) else None
+    # 用 `is not None` 而非真值判断: 实测 0.0 Mbps 是「测到了但速率为 0」(不达标),
+    # 不能落入 plan_ratio=None 分支被 headline 写成「网络检测完成」。
+    plan_ok = bool(plan_mbps and spd_download is not None
+                   and spd_download / plan_mbps >= SPEEDTEST_PLAN_PASS_RATIO)
+    plan_ratio = (spd_download / plan_mbps * 100
+                  if (plan_mbps and spd_download is not None) else None)
 
+    # 实检口径: 「未检测 / 超时 / 错误」算未测成, 其余 (完成/警告/异常) 算拿到实测结果。
+    # 原先 mast 和 cap 都写「实检 {total_mods} 项」 —— 8 项超时/未检测时仍写「实检 21 项」。
+    summary_st = report.get("summary") or {}
+    by_key_all = by_key
+    n_timeout = sum(1 for st in summary_st.values() if st == "超时")
+    # 「未指定 iperf3 服务器」等主动未配置项属正常跳过, 不算「没做完的检测」;
+    # 但未装 Npcap 导致的环回未检测仍算未测成 (要在 headline 提示)。
+    def _skipped_by_config(m):
+        err = str((m.get("raw") or {}).get("error") or "")
+        return any(mk in err for mk in ("未配置", "未指定"))
+    n_untested = sum(1 for k, st in summary_st.items()
+                     if st in ("未检测", "错误")
+                     and not (st == "未检测" and _skipped_by_config(by_key_all.get(k) or {})))
+    n_ran = max(0, total_mods - n_timeout - n_untested)
     _exm = _exempt_names(report)
     exempt_bad = sorted(
         MODULE_MAP.get(k, (k, k))[0]
-        for k, st in (report.get("summary") or {}).items()
-        if st not in ("完成", "未检测") and k in SCORE_EXEMPT_MODULES)
+        for k, st in summary_st.items()
+        if st in ("警告", "异常", "错误") and k in SCORE_EXEMPT_MODULES)
 
-    cap = (f'健康分 {score} 分: 实检 {total_mods} 项, {scored_mods} 项参与计分')
+    cap = (f'健康分 {score} 分: 共 {total_mods} 项, 实检出结果 {n_ran} 项'
+           + (f', {n_timeout} 项超时' if n_timeout else '')
+           + (f', {n_untested} 项未检测' if n_untested else '') + '。')
     if _exm:
-        cap += (f', {len(_exm)} 项评分豁免 ({_html_esc("、".join(_exm))}; '
-                f'可选/环境类检查, 不扣分)')
-    cap += '。'
-    if exempt_bad:
-        cap += (f'其中 {_html_esc("、".join(exempt_bad))} '
-                f'本次有异常/警告显示, 按豁免规则不计分。')
+        cap += (f'另有 {len(_exm)} 项可选/环境类检查 ({"、".join(_exm)}) '
+                f'只展示结果、不计入健康分')
 
-    # v1.15.2 (审查 P1-15c): 无根因时「主要发现」区不得空着 ——
-    # 23 个模块全超时时根因列表为空, 该区只留一个空标题, 与「健康分 0 分 F 级」
-    # 直接打架 (完整版早有「⚠ 未定位到根因」, 旧 brief v1 早有模块级问题回退,
-    # 只有 brief_v2 缺)。口径与完整版/brief v1 对齐:
-    #   ① 有根因           → 列根因 (维持现状)
-    #   ② 无根因但有模块级问题 → 逐条列问题 (最多 2 条 + 1 行溢出提示, A4 高度预算)
-    #   ③ 两者皆无但有未完成模块 → 「未定位到根因」提示
-    #   ④ 全都没有         → 「未发现明确故障」
+    # v1.29.3 报告审核重构「主要发现」:
+    # 旧版 `if rcs:` 分支只列根因 (rcs[:4])、完全忽略模块级 issues 与超时,
+    # 再挂一张无信息量的「豁免项显示异常(不计分)」灰卡凑位 —— 实测出现 D 级 58 分、
+    # 下载仅 3.2 Mbps 接近不可用, 主要发现却只有「TCP 重传率」+ 豁免灰卡的荒诞组合。
+    # 现统一为: 根因卡 + 未被根因覆盖的模块级问题 (含 _present_module 注入的超时项)
+    # + 机房待整改提示, 按严重度合并排序取前 5 条 (A4 第 1 页高度实测可容纳)。
     _todo = []
     _seen = {}
     for m in modules:
@@ -26864,13 +27096,17 @@ def render_report_html_brief_v2(report):
             nm = m.get("name", "")
             hit = _seen.get(k)
             if hit is not None:
-                # 同一文案在多个模块出现 (如 23 个模块全超时) → 记下波及模块,
-                # 否则会被读成「只有 1 个模块有问题」 (v1.15.0 审查 P1-15)
                 if nm and nm not in hit["_mods"]:
                     hit["_mods"].append(nm)
+                if m.get("key") and m["key"] not in hit["_keys"]:
+                    hit["_keys"].append(m["key"])
+                if iss.get("action") and not hit.get("action"):
+                    hit["action"] = iss.get("action")
                 continue
             entry = {"severity": sev, "text": text, "module": nm,
-                     "_mods": [nm] if nm else []}
+                     "action": iss.get("action") or "",
+                     "_mods": [nm] if nm else [],
+                     "_keys": [m["key"]] if m.get("key") else []}
             _seen[k] = entry
             _todo.append(entry)
     _todo.sort(key=lambda i: 0 if i["severity"] in ("异常", "错误") else 1)
@@ -26881,68 +27117,86 @@ def render_report_html_brief_v2(report):
                 _inv.append(nm)
     _todo_scope = (f"（涉及 {len(_inv)} 个模块）"
                    if len(_inv) > len(_todo) else "")
-    # 未完成检测的模块数 (与完整版「⚠ 未定位到根因」同口径: summary 全量状态)
     _unfinished = sum(1 for st in (report.get("summary") or {}).values()
-                       if st in ("超时", "错误"))
+                      if st in ("超时", "错误"))
 
-    findings = []
-    _fallback = False
-    if rcs:
-        for rc in rcs[:4]:
-            title = _brief_clip(rc.get("title", ""), _BRIEF_CLIP["title"])
-            sev = (rc.get("severity") or "low").lower()
-            desc = _brief_clip(rc.get("description", ""), _BRIEF_CLIP["desc"])
-            # v1.15.0 (审查 P0-3): 建议键是 recommendations (列表), 见 _first_rootcause_advice
-            act = _brief_clip(_first_rootcause_advice(rc), _BRIEF_CLIP["advice"])
-            findings.append({"sev": sev, "title": title, "desc": desc, "act": act})
-    elif _todo:
-        for i in _todo[:2]:
-            mods = i.get("_mods") or []
-            src = i.get("module", "") or ""
-            if len(mods) > 1:
-                src = f"{src} 等 {len(mods)} 个模块"
+    _RC_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 3}
+    candidates = []   # (rank, seq, finding_dict, covered_module_keys)
+    for seq, rc in enumerate(rcs):
+        sev = (rc.get("severity") or "low").lower()
+        rk = _RC_RANK.get(sev, 3)
+        candidates.append((rk, seq, {
+            "sev": sev,
+            "title": _brief_clip_smart(str(rc.get("title", "")).replace("https://", "").replace("http://", ""), _BRIEF_CLIP["title"]),
+            "desc": _brief_clip_smart(rc.get("description", ""), _BRIEF_CLIP["desc"]),
+            "act": _brief_clip_smart(_brief_clean_advice(_first_rootcause_advice(rc)),
+                               _BRIEF_CLIP["advice"]),
+        }, set(rc.get("affected_modules") or []), rk))
+
+    for j, i in enumerate(_todo):
+        is_err = i["severity"] in ("异常", "错误")
+        rk = 1 if is_err else 2
+        keys = set(i.get("_keys") or [])
+        # 若该模块问题已被同级/更高优先级的根因覆盖 (根因卡已带证据链与建议), 不重复占坑
+        covered = any(c[3] and keys and keys.issubset(c[3]) and c[4] <= rk
+                      for c in candidates[:len(rcs)])
+        if covered:
+            continue
+        mods = i.get("_mods") or []
+        src = i.get("module", "") or ""
+        if len(mods) > 1:
+            src = f"{src} 等 {len(mods)} 个模块"
+        desc_txt = f"来源: {src}{_todo_scope if len(mods) <= 1 else ''}"
+        act_txt = i.get("action") or "详见随附完整报告的待办清单"
+        candidates.append((rk, len(rcs) + j, {
+            "sev": "high" if is_err else "medium",
+            "title": _brief_clip_smart(i["text"].replace("https://", "").replace("http://", ""), _BRIEF_CLIP["title"]),
+            "desc": _brief_clip_smart(desc_txt, _BRIEF_CLIP["desc"]),
+            "act": _brief_clip_smart(_brief_clean_advice(act_txt), _BRIEF_CLIP["advice"]),
+        }, keys, rk))
+
+    # 机房环境待整改: 不扣网络健康分, 但属于现场报告的核心交付内容, 在主要发现里点名提示
+    bad_item_labels = [it["label"] for it in SITE_CHECK_ITEMS
+                       if sc.get(it["key"]) in it["bad"]]
+    if bad_item_labels:
+        candidates.append((2, 9999, {
+            "sev": "medium",
+            "title": _brief_clip_smart(f"机房环境 {len(bad_item_labels)} 项待整改", _BRIEF_CLIP["title"]),
+            "desc": _brief_clip_smart("涉及: " + "、".join(bad_item_labels), _BRIEF_CLIP["desc"]),
+            "act": "按下方「待整改」清单逐项处理",
+        }, set(), 9))
+
+    candidates.sort(key=lambda c: (c[0], c[1]))
+    MAX_F = 5
+    if len(candidates) > MAX_F:
+        shown_c = candidates[:MAX_F - 1]
+        rest_n = len(candidates) - (MAX_F - 1)
+        findings = [c[2] for c in shown_c] + [{
+            "sev": "low",
+            "title": f"另有 {rest_n} 项问题或提示未展开",
+            "desc": "详见第 2 页明细表及随附完整版报告",
+            "act": "",
+        }]
+    else:
+        findings = [c[2] for c in candidates]
+
+    if not findings:
+        if _unfinished:
             findings.append({
-                "sev": "high" if i["severity"] in ("异常", "错误") else "medium",
-                "title": _brief_clip(i["text"], _BRIEF_CLIP["title"]),
-                "desc": _brief_clip(f"来源: {src}{_todo_scope}",
-                                    _BRIEF_CLIP["desc"]),
-                "act": "详见随附完整报告的待办清单",
+                "sev": "medium",
+                "title": "未定位到根因",
+                "desc": _brief_clip_smart(
+                    f"{_unfinished} 个模块未完成检测, 现有结论仅供参考。",
+                    _BRIEF_CLIP["desc"]),
+                "act": "请先让未完成模块跑完再判断",
             })
-        if len(_todo) > 2:
+        else:
             findings.append({
                 "sev": "low",
-                "title": f"另有 {len(_todo) - 2} 项模块级问题",
-                "desc": "详见随附完整报告",
+                "title": "未发现明确故障",
+                "desc": "本次网络指标实测未发现明确故障。",
                 "act": "",
             })
-        _fallback = True
-    elif _unfinished:
-        findings.append({
-            "sev": "medium",
-            "title": "未定位到根因",
-            "desc": _brief_clip(
-                f"{_unfinished} 个模块未完成检测, 现有结论仅供参考。",
-                _BRIEF_CLIP["desc"]),
-            "act": "请先让未完成模块跑完再判断",
-        })
-        _fallback = True
-    else:
-        findings.append({
-            "sev": "low",
-            "title": "未发现明确故障",
-            "desc": "本次实测未发现明确故障, 网络状态良好。",
-            "act": "",
-        })
-    # 豁免卡: 根因存在时或真健康时照常显示; 有回退卡时**让位** ——
-    # 否则 23 模块全超时时, 客户在「主要发现」区唯一看到的是
-    # 「豁免项显示异常(不计分)」, 极易被读成「本次只发现豁免项有问题」。
-    if _exm and exempt_bad and not _fallback:
-        findings.append({
-            "sev": "exempt",
-            "title": _brief_clip("豁免项显示异常(不计分)", _BRIEF_CLIP["title"]),
-            "desc": "评分豁免项: 可选/环境类检查, 本次有状态显示但按规则不扣分。",
-            "act": "",
-        })
 
     site_rows = []
     # v1.29.2: bad_row 原是**单变量覆盖式赋值** —— 每遇到一项「待整改」就覆盖
@@ -27050,37 +27304,42 @@ def render_report_html_brief_v2(report):
     _lb = _raw("loopback")
     if _lb:
         if "error" in _lb:
+            # 把具体原因带出来 (未装 Npcap / 无权限 / VPN 接管默认路由等),
+            # 原先只写「未检测」, 装维看不出要装驱动还是改用有线。
+            _lb_reason = str(_lb.get("reason") or "").strip()
+            if not _lb_reason:
+                _lb_err = str(_lb.get("error") or "").strip()
+                _lb_reason = _lb_err.split(":", 1)[-1].strip() if ":" in _lb_err else _lb_err
             loopline_html = ('<div class="loopline"><span class="k">环回</span>'
-                             '未检测 · 本次未能测出终端→网关这一段的速率</div>')
+                             + _html_esc("未检测 · " + _brief_clip_smart(
+                                 _lb_reason or "本次未能测出终端→网关这一段的速率", 46))
+                             + '</div>')
         else:
             try:
                 _lbm = float(_lb.get("mbps") or 0)
             except (TypeError, ValueError):
                 _lbm = 0.0
+            # 与上方 KPI / 签约判档共用同一个有效下行值 spd_download (避免环回行取
+            # 图表源 A、上方卡片用来源 B 出现两个不同「外网速度」)。
+            # 首段已写明「终端→网关」, 不再重复「测的是终端→默认网关这一段」挤占行宽。
             _lbbits = [f"终端→网关 {_lbm:.1f} Mbps"]
-            _spd_dl = None
-            try:
-                _spd_src, _ = _resolve_speed_chart_src(_raw("speedtest"))
-                if _spd_src.get("download_mbps") is not None:
-                    _spd_dl = float(_spd_src.get("download_mbps"))
-            except (TypeError, ValueError):
-                _spd_dl = None
+            _spd_dl = spd_download if (spd_measured and isinstance(spd_download, (int, float)) and spd_download > 0) else None
             if _spd_dl:
-                # 接入侧数字不可判读时不做大小对照 (无线 / 没跑满 / 撞工具上限的
-                # 数字是参考值或下限, 拿来比大小会得出反向结论)
-                _lb_judgeable = (_loopback_verdict_kind(_lb)
-                                 in LOOPBACK_JUDGEABLE_KINDS)
-                if _lb_judgeable and _lbm >= _spd_dl * 1.5:
-                    _lbbits.append(f"接入侧高于使用侧 {_spd_dl:.1f} Mbps")
-                else:
-                    _lbbits.append(f"使用侧 {_spd_dl:.1f} Mbps")
-            if _lb.get("scope") != "access":
-                _lbbits.append("测的是终端→默认网关这一段")
+                _lbbits.append(f"外网实测 {_spd_dl:.1f} Mbps")
             # 数字不可判读时必须在一页版就说明: 否则客户只看到「环回 0.8 Mbps」,
             # 会以为线路坏了 (完整版里才有注解就晚了)。与完整版章节同口径。
             _lb_brief = _loopback_kind_text(_loopback_verdict_kind(_lb), _lb)["brief"]
             if _lb_brief:
                 _lbbits.append(_lb_brief)
+            # 瓶颈段定位 (现场验收最关心的「慢在哪一段」): 仅当外网实测确实
+            # 未达签约标准、且环回本身可判读时给结论; 措辞只陈述这一段的能力,
+            # 不替运营商承诺带宽下「接入段不足」的结论 (遵守 scope 判级口径)。
+            if (plan_ratio is not None and not plan_ok
+                    and _loopback_verdict_kind(_lb) in LOOPBACK_JUDGEABLE_KINDS):
+                if _lbm >= plan_mbps * SPEEDTEST_PLAN_PASS_RATIO:
+                    _lbbits.append("本段能力足够, 慢点不在本机到网关这段")
+                else:
+                    _lbbits.append("本段也偏低, 优先查网线/网口协商")
             loopline_html = ('<div class="loopline"><span class="k">环回</span>'
                              f'{" · ".join(_lbbits)}</div>')
 
@@ -27125,7 +27384,7 @@ def render_report_html_brief_v2(report):
                 # 专门留了 site_advice=24 却被全仓 0 引用 —— 建议文案一超 24 字
                 # 就静默破掉"恒单行"的一页高度锁 (现有测试只挡常量, 挡不住渲染)。
                 f'<span class="lab">建议</span>'
-                f'{_html_esc(_brief_clip(br["advice"], _BRIEF_CLIP["site_advice"]))}'
+                f'{_html_esc(_brief_clip_smart(br["advice"], _BRIEF_CLIP["site_advice"]))}'
                 f'</div>')
         if hidden:
             parts.append(
@@ -27147,15 +27406,16 @@ def render_report_html_brief_v2(report):
     if site_note:
         site_note_html = (
             f'<div class="note"><b>现场备注(装维手输):</b>'
-            f'{_html_esc(_brief_clip(site_note, 90))}</div>')
+            f'{_html_esc(_brief_clip_smart(site_note, 90))}</div>')
 
     detail_html = ""
     for d in detail_rows:
-        st_text = d["stat"] if d["stat"] != "未检测" else "—"
+        # 「未检测」如实写「未检测」, 不用「—」让人分不清是没测还是没指标
+        st_text = d["stat"]
         detail_html += (
             f'<tr><td class="mod">{_html_esc(d["nm"])}</td>'
             f'<td>{_html_esc(d["verdict"])}</td>'
-            f'<td class="num">{_html_esc(d["metric"])}</td>'
+            f'<td class="num">{_html_esc(d["metric"] or "—")}</td>'
             f'<td style="text-align:right">'
             f'<span class="stat {d["stat_class"]}">{_html_esc(st_text)}</span>'
             f'</td></tr>')
@@ -27187,14 +27447,37 @@ def render_report_html_brief_v2(report):
                     f'<div class="head">签约带宽</div>'
                     f'<div class="big num">{_html_esc(plan_str or f"{int(plan_mbps)}M")}</div>'
                     f'<div class="desc">实测下行 {_html_esc(dl or "?")} Mbps'
-                    f'<br>阈值 ≥90% → {"达标" if plan_ok else "未达标"}</div></div>')
+                    f'<br>阈值 ≥{SPEEDTEST_PLAN_PASS_RATIO:.0%} → '
+                    f'{"达标" if plan_ok else "未达标"}</div></div>')
 
     logo = _CT_LOGO_BRIEF_B64
-    # v1.14.11: plan_ratio 为 None (签约带宽未填或测速无数据) 时不能进 :.0f —
-    # 曾在此抛 TypeError 使 export_report 截断后留下 0 字节 HTML/PDF
-    headline = ("网络检测完成" if plan_ratio is None else
-                f'网络可用、测速<span class="ok">达标 {plan_ratio:.0f}%</span>'
-                if plan_ok else f'测速不达标 {plan_ratio:.0f}%')
+    # headline 必须与全报告结论一致: 不能 F 级 36 分 / 8 项未测成还写「网络检测完成」,
+    # 也不能外网中断但测速达标时只给绿色「测速达标」让客户以为全好。
+    has_err_mod = any(st in ("异常", "错误") for st in summary_st.values())
+    low_score = (str(grade) in ("D", "F") or (isinstance(score, (int, float)) and score < 60))
+    def _nontest_untested():
+        # 非豁免模块的未检测 (排除环回等已单列摘要行的豁免项, 避免环回未装 Npcap 盖过主结论)
+        return sum(1 for k, st in summary_st.items()
+                   if st == "未检测" and k not in SCORE_EXEMPT_MODULES
+                   and not _skipped_by_config(by_key_all.get(k) or {}))
+    unran_cnt = n_timeout + n_untested
+    if plan_ratio is not None:
+        if plan_ok:
+            inner = f'测速达标签约带宽 · 达成率<span class="ok"> {plan_ratio:.0f}%</span>'
+            if has_err_mod or low_score or unran_cnt:
+                inner = f'有项目未测成 · {inner}'
+        else:
+            inner = f'测速未达签约带宽 (达成率 {plan_ratio:.0f}%)'
+            if has_err_mod or low_score:
+                inner = f'网络存在异常 · {inner}'
+        headline = inner
+    elif n_timeout or _nontest_untested():
+        headline = f'{unran_cnt} 项未完成检测 · 现有结果仅供参考'
+    elif has_err_mod or low_score:
+        headline = '网络存在异常项 · 详见下方主要发现'
+    else:
+        # 无异常/未测成 (如 _fake_report 全测成或有警告) 保持原表述兼容
+        headline = "网络检测完成"
 
     html = f'''<!DOCTYPE html>
 <html lang="zh-CN">
@@ -27214,9 +27497,9 @@ def render_report_html_brief_v2(report):
       <div class="sub">NETPULSE · 现场检测</div></div>
     </div>
     <div class="doc">
-      <div class="no">报告编号 {_html_esc((g[:10].replace("-","") if g else "现场") + "-现场")}</div>
+      <div class="no">报告编号 {_html_esc(((g[:16].replace("-","").replace(" ","-").replace(":","")) if len(g) >= 16 else (g[:10].replace("-","") if g else "现场")) + "-SC")}</div>
       检测日期 {_html_esc(tested_at)}<br>
-      现场检测 {total_mods} 项 · 实检 {total_mods} 项
+      现场检测 {total_mods} 项 · 实检 {n_ran} 项
     </div>
   </div>
   <div class="title">
@@ -27240,7 +27523,7 @@ def render_report_html_brief_v2(report):
       <div class="v num"><b>{score}</b><span>SCORE</span></div>
     </div>
     <div class="verdict">
-      <div class="grade">{_html_esc(grade)} 级 · {_html_esc(label)}</div>
+      <div class="grade" style="color:{score_color}">{_html_esc(grade)} 级 · {_html_esc(label)}</div>
       <div class="head">{headline}</div>
       <div class="note">{_html_esc(cap)}</div>
     </div>
@@ -27256,9 +27539,9 @@ def render_report_html_brief_v2(report):
     <div><div class="label">网关延迟</div>
       <div class="value num">{_html_esc(gw_lat_val) if gw_lat_val else "—"}<small>ms</small></div>
       <div class="delta">{gw_lat_delta}</div></div>
-    <div><div class="label">出口重传率</div>
-      <div class="value num">{_fmt_pct(retrans_rate) or "—"}<small>%</small></div>
-      <div class="delta">{('偏高(&lt;2% 优)' if retrans_rate > 2 else '正常') if retrans_rate is not None else '未测到'}</div></div>
+    <div><div class="label">TCP 重传率</div>
+      <div class="value num">{_html_esc(_fmt_pct(retrans_rate)) if retrans_rate is not None else "—"}<small>%</small></div>
+      <div class="delta">{_html_esc(_retrans_delta_text(retrans_rate))}</div></div>
   </div>
   {portline_html}
   {loopline_html}
@@ -27306,76 +27589,153 @@ def render_report_html_brief_v2(report):
 
 
 def _fmt_kpi_for_detail(key, raw):
-    """检测明细表“重点指标”列: 按模块 key 取一个紧凑指标串。
+    """检测明细表「重点指标」列: 按模块 key 取一个紧凑指标串。
 
-    仅取有意义的标量, 拼不出就空字符串 — 不为追求统一字段名造空值。
+    字段名必须取自各探针真实 results / _metrics_* 同源键 —— 曾因读取不存在的
+    字段 (web.ttb_ms、nattype.type、dns.items、proxy.detected 等) 导致一页版第 2 页
+    「重点指标」列大面积空白, 甚至开着代理也显示「无」。拼不出返回 "" (模板兜底「—」)。
     """
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or "error" in raw:
         return ""
     if key == "speedtest":
+        if raw.get("measured") is False:
+            return "未测到"
         dl, ul = _speedtest_eff_rates(raw.get("download_mbps"),
                                       raw.get("upload_mbps"),
                                       raw.get("speedtest"))
-        if dl is not None and ul is not None:
-            return f"↓ {dl:.0f} · ↑ {ul:.0f} Mbps"
+        parts = []
+        if dl is not None:
+            parts.append(f"↓{dl:.0f}")
+        if ul is not None:
+            parts.append(f"↑{ul:.0f}")
+        return f"{' · '.join(parts)} Mbps" if parts else ""
+    if key == "loopback":
+        mb = raw.get("mbps")
+        return f"{mb:.1f} Mbps" if isinstance(mb, (int, float)) else ""
+    if key == "linkspeed":
+        ups = [a.get("speed_mbps") for a in (raw.get("adapters") or [])
+               if isinstance(a, dict) and a.get("status") in ("Up", "已启用")
+               and isinstance(a.get("speed_mbps"), (int, float)) and a.get("speed_mbps") > 0]
+        if ups:
+            return f"最低 {min(ups):.0f}M"
+        return ""
+    if key == "dhcp":
+        if raw.get("method") == "static":
+            return "静态IP"
+        srv = raw.get("servers")
+        if isinstance(srv, list):
+            return f"{len(srv)} 个服务器"
+        return ""
+    if key == "egress":
+        me = raw.get("multiple_egress")
+        if isinstance(me, bool):
+            return "多出口" if me else "单出口"
+        n = raw.get("wan_count")
+        return f"{n} 个" if n is not None else ""
     if key == "gateway":
         p = raw.get("ping") or {}
-        if p.get("avg_ms") is not None:
-            return f"{p['avg_ms']:.1f} ms"
+        if isinstance(p.get("avg_ms"), (int, float)):
+            s = f"{p['avg_ms']:.1f} ms"
+            loss = p.get("loss_pct")
+            if isinstance(loss, (int, float)) and loss > 0:
+                s += f" 丢{loss:.0f}%"
+            return s
+        return ""
     if key == "tcpstats":
         r = raw.get("retrans_rate_pct")
-        if r is not None: return f"{r:.1f} %"
+        if r is None:
+            r = raw.get("retransmits_pct")
+        return f"{r:.1f}%" if isinstance(r, (int, float)) else ""
     if key == "dns":
-        items = raw.get("items") or raw.get("results") or []
-        if items and isinstance(items, list):
-            ms = [it.get("avg_ms") for it in items
-                  if isinstance(it, dict) and it.get("avg_ms") is not None]
-            if ms: return f"{min(ms):.0f} ms"
+        ms = raw.get("current_avg_ms")
+        if ms is None:
+            ms = raw.get("avg_time_ms")
+        return f"{ms:.1f} ms" if isinstance(ms, (int, float)) else ""
     if key == "wifi":
-        ch = raw.get("current_channel"); n = raw.get("network_count")
-        if ch and n: return f"信道 {ch} · {n} AP"
-    if key == "dhcp":
-        avail = raw.get("available"); tot = raw.get("total")
-        if avail is not None and tot: return f"{avail}/{tot}"
+        ch = raw.get("current_channel")
+        n = raw.get("network_count")
+        if ch and n:
+            return f"信道 {ch} · {n} AP"
+        if n is not None:
+            return f"{n} 个 AP"
+        return ""
     if key == "lan":
-        n = raw.get("device_count") or raw.get("online_count")
-        if n is not None: return f"{n} 台"
+        n = raw.get("device_count")
+        if n is None:
+            devs = raw.get("devices")
+            n = len(devs) if isinstance(devs, list) else None
+        return f"{n} 台" if n is not None else ""
     if key == "arp":
-        bad = raw.get("anomaly_count")
-        if bad is not None: return f"{bad} 异常"
+        n = raw.get("total_entries")
+        return f"{n} 条" if n is not None else ""
     if key == "loop":
-        bad = raw.get("loop_count")
-        if bad is not None: return f"{bad} 环路"
+        ld = raw.get("loop_detected")
+        if isinstance(ld, bool):
+            return "发现环路" if ld else "无环路"
+        return ""
+    if key == "tcp":
+        n = raw.get("total")
+        return f"{n} 条连接" if n is not None else ""
     if key == "route":
         n = raw.get("route_count")
-        if n is not None: return f"{n} 条"
+        if n is None and isinstance(raw.get("routes"), list):
+            n = len(raw["routes"])
+        return f"{n} 条" if n is not None else ""
     if key == "mtu":
+        vals = [x.get("path_mtu") for x in (raw.get("path_mtus") or [])
+                if isinstance(x, dict) and isinstance(x.get("path_mtu"), (int, float))]
+        if vals:
+            return f"最小 {min(vals)}"
         m = raw.get("path_mtu") or raw.get("mtu")
-        if m is not None: return f"{int(m)}"
-    if key == "multiwan":
-        n = raw.get("wan_count")
-        if n is not None: return f"{n}"
+        return f"{int(m)}" if m is not None else ""
     if key == "ipv6":
-        reachable = raw.get("reachable_count"); total = raw.get("total_count")
-        if reachable is not None and total: return f"{reachable}/{total}"
+        if raw.get("ipv6_connectivity"):
+            return "IPv6 可达"
+        if raw.get("has_global_ipv6") is True:
+            return "有地址未连通"
+        if raw.get("has_global_ipv6") is False:
+            return "无原生IPv6"
+        return ""
     if key == "proxy":
-        return (raw.get("detected") and "检测到") or "无"
+        # 与 _metrics_proxy 同源: 看 wininet 开关/PAC 地址, 而非不存在的 detected 键
+        wi = raw.get("wininet") or {}
+        pac = wi.get("auto_config_url")
+        ep = wi.get("proxy_endpoint") if wi.get("proxy_enable") else None
+        if pac:
+            return "PAC 代理"
+        if ep or raw.get("proxy_source") not in (None, "", "none"):
+            return f"开 → {ep}"[:22] if ep else "开启"
+        return "关"
     if key == "nattype":
-        return raw.get("type") or "—"
+        return raw.get("nat_behavior") or raw.get("type") or ""
     if key == "bufferbloat":
         # 与结论句同口径: 模块判「无法判定」时不出增量 (否则同一行结论写
         # 「无法评估」、指标列却写「+150 ms」)
         if _bufferbloat_unusable(raw):
             return "无法评估"
-        b = raw.get("bloat_ms") or raw.get("added_ms")
-        if b is not None: return f"+{b:.0f} ms"
+        b = raw.get("bloat_ms")
+        if b is None:
+            b = raw.get("added_ms")
+        return f"+{b:.0f} ms" if b is not None else ""
     if key == "web":
-        ttfb = raw.get("ttfb_ms") or raw.get("l7_ttfb")
-        if ttfb is not None: return f"TTFB {ttfb:.0f} ms"
+        ttfb = raw.get("avg_ttfb_ms")
+        if ttfb is None:
+            ttfb = raw.get("ttfb_ms")
+        return f"TTFB {ttfb:.0f} ms" if isinstance(ttfb, (int, float)) else ""
     if key == "external":
+        rtt = raw.get("avg_rtt_ms")
+        loss = raw.get("avg_loss_pct")
+        if isinstance(rtt, (int, float)):
+            s = f"{rtt:.1f} ms"
+            if isinstance(loss, (int, float)) and loss > 0:
+                s += f" 丢{loss:.0f}%"
+            return s
         n = raw.get("reachable_count"); t = raw.get("total_count")
-        if n is not None and t: return f"{n}/{t} 目标"
+        if n is not None and t:
+            return f"{n}/{t} 目标"
     return ""
+
+
 
 
 # CSS_BRIEF_V2 与 design_ref/report_templates/模板D_现代仪表盘风.html 同源。
@@ -27783,16 +28143,19 @@ def run_site_visit(customer=None, install=False, pip_mirror=None):
     if not sys.stdout.isatty():
         print(_c("  错误: 现场检测模式需要交互终端 (直接运行 netpulse --site)。", C_RED))
         sys.exit(4)
-    # 与交互菜单同口径: 默认启用 Ookla 官方测速 (上海电信节点)
+    # 现场模式启用 Ookla 官方测速, 但改为**自动选点**而非固定 3633 上海电信:
+    # 装维全国上门, 固定上海节点会把跨省/跨网瓶颈算到客户宽带上, 测速偏低
+    # 还会被判成「未达标」。未手动 --speedtest-node 指定数字 ID 时交 Ookla
+    # 自动选最近节点; 万一选到海外节点, 该结果也不会参与判档 (_ookla_usable)。
     SPEEDTEST_CONFIG["use_speedtest_net"] = True
-    if not SPEEDTEST_CONFIG.get("ookla_server_id"):
-        SPEEDTEST_CONFIG["ookla_server_id"] = OOKLA_DEFAULT_SERVER_ID
+    if not str(SPEEDTEST_CONFIG.get("node") or "").strip().isdigit():
+        SPEEDTEST_CONFIG["ookla_server_id"] = None
 
     bar = "=" * 60
     print(_c(bar, C_BLUE))
     print(_c(f"  {APP_NAME} v{APP_VERSION}    现场检测模式 (客户报告)", C_BOLD))
     print(_c(bar, C_BLUE))
-    print(_c("  流程: 填基本信息 → 网络全量诊断 (约 2~3 分钟, 不含压测) → "
+    print(_c("  流程: 填基本信息 → 网络全量诊断 (约 5~8 分钟, 不含压测) → "
              "机房 6 项勾选 → 生成报告文件 (检测到 Chrome 自动含 PDF)",
              C_WHITE))
 
@@ -27831,11 +28194,25 @@ def run_site_visit(customer=None, install=False, pip_mirror=None):
     # ── 步骤 2: 网络全量诊断 (排除压力级 tcpcc; port/iperf3 无配置自动跳过) ──
     print()
     print(_c("─" * 60, C_BLUE))
-    print(_c("  [1/3] 网络全量诊断 (排除 tcpcc NAT 压测; 含 5 秒环回测速, "
+    print(_c("  [1/3] 网络全量诊断 (排除 tcpcc NAT 压测; 含环回测速与外网测速, "
              "独占串行不影响其它模块)", C_BOLD))
     keys = [k for k in all_module_keys() if k not in ("port", "iperf3")]
-    run_diagnostics(keys, banner=False, parallel=True, install=install,
-                    pip_mirror=pip_mirror, print_modules=False)
+    # 环回测速 (终端→网关段) 依赖 Npcap 二层注入: 提前告知, 避免跑完 5-10 分钟
+    # 才发现报告上环回是「未检测」。
+    if os.name == "nt" and _npcap_dll() is None:
+        print(_c("  ⚠ 未检测到 Npcap 抓包驱动: 环回测速 (终端→网关段) 将无法执行, "
+                 "报告中该项显示「未检测」。", C_YELLOW))
+        print(_c("    可先用管理员权限运行 netpulse --install-npcap 安装驱动后重跑现场检测。",
+                 C_YELLOW))
+    # 把签约带宽交给测速探针: 使「未达签约 90%」同时体现在探针 issues、模块
+    # 状态与一页版达标格上 (此前只在页面判达标, 模块徽章仍绿/健康分仍满分)。
+    _prev_plan = SPEEDTEST_CONFIG.get("plan_mbps")
+    SPEEDTEST_CONFIG["plan_mbps"] = _parse_plan_mbps(plan_norm)
+    try:
+        run_diagnostics(keys, banner=False, parallel=True, install=install,
+                        pip_mirror=pip_mirror, print_modules=False)
+    finally:
+        SPEEDTEST_CONFIG["plan_mbps"] = _prev_plan
     if not LAST_RUN or not LAST_RUN.get("results"):
         print(_c("  诊断未产生数据, 已中止 (可重跑或用普通模式排查)。", C_RED))
         return
@@ -30046,6 +30423,12 @@ class _GuiSession:
             self._site = {"customer": cust,
                           "tested_at": ta,
                           "plan": pl}
+        # 现场模式默认跑 Ookla 官方测速 (自动选本地节点) —— 与终端 --site 同口径。
+        # 原先只有终端 run_site_visit 开 Ookla, GUI 现场检测没开, 导致一线装维
+        # 主用路径少了官方标准测速, 只用国内镜像 HTTP 兜底值判达标。
+        SPEEDTEST_CONFIG["use_speedtest_net"] = True
+        if not str(SPEEDTEST_CONFIG.get("node") or "").strip().isdigit():
+            SPEEDTEST_CONFIG["ookla_server_id"] = None
         self._thread = threading.Thread(target=self._run_diag_site,
                                         args=(keys, install, pip_mirror),
                                         daemon=True, name="np-gui-site")
@@ -30053,12 +30436,20 @@ class _GuiSession:
         return True, None
 
     def _run_diag_site(self, keys, install, pip_mirror):
+        # 签约带宽注入测速探针 (与终端 --site 同口径), 跑完即复原, 不污染后续
+        # 普通诊断对测速的判档。
+        _prev_plan = SPEEDTEST_CONFIG.get("plan_mbps")
+        SPEEDTEST_CONFIG["plan_mbps"] = _parse_plan_mbps(
+            (self._site or {}).get("plan"))
         try:
-            run = run_diagnostics(keys, banner=False, parallel=True,
-                                  max_workers=4, install=install,
-                                  pip_mirror=pip_mirror, print_modules=False,
-                                  progress_cb=self.on_progress,
-                                  cancel_evt=self._cancel_evt)
+            try:
+                run = run_diagnostics(keys, banner=False, parallel=True,
+                                      max_workers=4, install=install,
+                                      pip_mirror=pip_mirror, print_modules=False,
+                                      progress_cb=self.on_progress,
+                                      cancel_evt=self._cancel_evt)
+            finally:
+                SPEEDTEST_CONFIG["plan_mbps"] = _prev_plan
             with self._lock:
                 stopped = self._stop_requested
             if not (run.get("results") or {}):

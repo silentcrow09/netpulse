@@ -43,8 +43,11 @@ class TestNormTestedAt(unittest.TestCase):
         self.assertIsNone(err)
         self.assertTrue(val.startswith("2026-12-24 "), val)
         got = datetime.strptime(val, "%Y-%m-%d %H:%M")
-        self.assertLessEqual(abs((got - datetime.now().replace(
-            second=0, microsecond=0)).total_seconds()), 60)
+        # 只比较时分: 日期是入参里写死的 2026-12-24, 与「今天」无关 (原断言直接
+        # 跟 datetime.now() 相减, 非 12-24 当天跑必失败, 2026-12-29 实测差 5 天)。
+        now = datetime.now().replace(second=0, microsecond=0)
+        diff_min = abs((got.hour * 60 + got.minute) - (now.hour * 60 + now.minute))
+        self.assertTrue(diff_min <= 1 or diff_min >= 1438, val)
 
     def test_invalid_returns_single_error_text(self):
         for raw in ("2026-02-30 10:00", "2026-12-24 25:00",
