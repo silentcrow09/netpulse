@@ -204,8 +204,8 @@ jobs:
           # 链命中 (查找键为 speedtest, 无 .exe — v1.29.0 平台化)
           mkdir -p speedtest
           curl -fsSL -o /tmp/ookla.tgz \
-            "https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux64.tgz"
-          tar -xzf /tmp/ookla.tgz -C speedtest ./speedtest
+            "https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-x86_64.tgz"
+          tar -xzf /tmp/ookla.tgz -C speedtest speedtest
           test -x speedtest/speedtest
           echo "speedtest 就绪: $(wc -c < speedtest/speedtest) bytes"
 
