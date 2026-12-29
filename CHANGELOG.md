@@ -18,6 +18,61 @@
 成功后清除 `_NPCAP_STATE` 的 wpcap.dll 失败缓存，无需重启 GUI 即可跑环回测速。
 新增 `GET /api/npcap/status`、`POST /api/npcap/install`（均过 token 闸）。
 
+### Linux 托盘图标 + 关窗转后台 (KDE 桌面集成,用户主诉)
+
+用户反馈:NetPulse 不像其他程序一样在 KDE 状态栏(托盘)显示,看不到它是否还在
+后台跑。根因:程序从未注册 StatusNotifierItem(托盘是应用主动注册才出现的,
+pywebview 也没有托盘 API)。本次按用户拍板的「关窗转后台」语义实现:
+
+- **托盘图标**(仅 Linux):`_gui_tray_create()` 走 AyatanaAppIndicator3 →
+  StatusNotifierItem(Plasma 6 原生渲染,不走 KDE Wayland 已不支持的 XEmbed)。
+  菜单:「显示主窗口」/「退出」。图标用安装器装好的 hicolor PNG 主题名,
+  开发树回落 ICO 抽帧 PNG 绝对路径(`set_icon_full` 两者都认,实机探针验证)。
+- **关窗转后台**:× = 收进托盘(`_hide_to_tray`),诊断/盯障不打断,不弹确认框;
+  几何同时落盘(隐藏期被强杀也能按上回几何恢复)。**真退出唯一入口是托盘
+  「退出」**;忙态退出复用既有 `_ask_and_maybe_close` 确认流(先亮窗再确认),
+  不另写第二套确认。收托盘时停止(挂起)的所有关窗确认状态与托盘路径互不干扰。
+- **降级硬契约**:`_gui_tray_create` 返回 None(缺 gir 包/非 Linux/初始化失败)
+  → × 维持 v1.29.1 关窗确认流。绝不在无托盘的机器上开「关窗转后台」——
+  × 收起来后没有任何退路,程序会变成隐形僵尸。Windows 托盘(NotifyIcon)未实现,
+  同样回落。
+- **二次启动激活补真**(v1.29.3):`_gui_activate_existing_window` 在 POSIX
+  原先是空操作(只实现 Windows FindWindowW),窗口收进托盘后点启动器唤不回。
+  现 POSIX 单实例锁文件写入持有者 pid,二次启动读 pid、经 /proc cmdline 验明
+  是 netpulse(pid 回用防误伤)后发 SIGUSR1;前实例经 `GLib.unix_signal_add`
+  在 GTK 主循环里收(Python 层 signal 在 C 循环里收不到)→ show+present。
+  `_run_gui` 入口先把 SIGUSR1 置 SIG_IGN:内核默认处置是终止进程,浏览器回落
+  形态没挂 GLib 处理器,激活码不得误杀。
+- 测试:`tests/test_v1293_tray.py`(× 收托盘/托盘显示/空闲退出/忙退出确认与
+  取消/无托盘降级/激活守卫/源码级接线闸);`test_v1280_desktop_shell.py`
+  生命周期用例补托盘 mock,继续锁定降级流(v1.29.1 语义)。
+
+### Linux 中文输入法追补:主窗口 (pywebview/WebKitGTK) 补上 IME 环境
+
+v1.29.2 的「Linux 输入法修复」只修在**降级路径**上,用户实见的窗口没被修到,
+KDE/Wayland 实机 (2026-12-29) 仍复现「应用里只能打英文」:
+
+- **根因**:Linux 主窗口是 pywebview/WebKitGTK(`_gui_launch_webview`,
+  `GDK_BACKEND=x11` 走 XWayland),而 v1.29.2 的 `_gui_linux_ime_args`
+  (`--ozone-platform=x11`) 挂在 `_gui_launch_browser`(Chromium `--app`)——
+  pywebview 起得来时该路径根本不执行。GTK 窗口的输入法走 **GTK IM 模块**
+  选择链路,与 Chromium 启动参数无关;v1.29.2 当时只实机验证了浏览器路径。
+- **故障链(本机实证)**:`GTK_IM_MODULE` 未设置时 GTK3 退到 **xim** 模块
+  (`Gtk.IMMulticontext.get_context_id()` == "xim");而 `XMODIFIERS=@im=fcitx`
+  指向的 fcitx XIM 服务器并不在跑(会话活着的是 ibus-daemon,fcitx5 装而
+  未启)→ XIM 连不上 → 只能英文。同一会话 Qt 应用(`QT_IM_MODULE=ibus`
+  由桌面设好)输入正常,表现为「只有这个应用切不了输入法」。
+- **修法**:新增 `_gui_linux_ime_env()`:Linux 上 `GTK_IM_MODULE` 未显式设置时,
+  扫描 `/proc/*/comm` 检测活着的输入法守护进程(fcitx5 → fcitx → ibus
+  优先,`_IME_DAEMON_MODULES` 唯一来源),按实测补设 `GTK_IM_MODULE`;
+  **主窗口与浏览器降级两条启动路径都调用**。用户显式设置过则尊重不覆写
+  (同 `NETPULSE_CHROME_OZONE` 惯例);没有任何守护进程在跑则不动环境。
+  QT_IM_MODULE 故意不补:Qt 应用由桌面负责设置。
+- **验证**:补设后 `get_context_id()` 由 "xim" 正确切到 "ibus" / "fcitx5"
+  (实机 KDE/Wayland,`GDK_BACKEND=x11` 同应用环境)。测试
+  `tests/test_v1292_ime_webview.py`(映射纯函数 + /proc 扫描失败安全 +
+  显式设置尊重 + 两条启动路径的源码级接线闸)。
+
 ### 现场检测审核：外网测速与环回测速口径修正
 
 交付一线装维前的审核结论：环回测速（终端→网关段）**已包含**在现场检测中（21 个

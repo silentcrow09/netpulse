@@ -35560,6 +35560,79 @@ def _gui_linux_ime_args():
     return ["--ozone-platform=x11"]
 
 
+# 活着的输入法守护进程 → GTK IM 模块名 (immodules.cache 里的 context id)。
+# fcitx5 优先于 ibus: 双活时 fcitx5 几乎总是用户有意启动的那个 (ibus 常被
+# 桌面默认拉起)。注意模块名 fcitx5 ≠ XMODIFIERS 惯用值 @im=fcitx —— GTK
+# 找的是 im-fcitx5.so 注册的 context id "fcitx5", 不是 XIM 服务器名。
+_IME_DAEMON_MODULES = (("fcitx5", "fcitx5"), ("fcitx", "fcitx"),
+                       ("ibus-daemon", "ibus"))
+
+
+def _gui_linux_ime_module(running):
+    """守护进程名集合 → 应补设的 GTK IM 模块名; 没有匹配返回 None (纯函数)。"""
+    for daemon, module in _IME_DAEMON_MODULES:
+        if daemon in running:
+            return module
+    return None
+
+
+def _gui_linux_ime_running():
+    """Linux 上当前会话活着的进程名集合 (/proc/*/comm 扫描)。
+
+    扫不出 (/proc 缺失 / 权限) 返回空集合 —— 调用方按「没有可补的」处理,
+    不猜、不动环境。
+    """
+    running = set()
+    try:
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open("/proc/%s/comm" % pid, "r",
+                          encoding="utf-8", errors="replace") as f:
+                    running.add(f.read().strip())
+            except OSError:
+                continue
+    except OSError:
+        return set()
+    return running
+
+
+def _gui_linux_ime_env():
+    """pywebview/WebKitGTK 主窗口的中文输入法环境 (v1.29.2 追补)。
+
+    **为什么 v1.29.2 的 ozone 修复没生效 (实机 KDE/Wayland, 2026-12-29)**:
+    那条修复 (`_gui_linux_ime_args`) 只挂在**降级路径** `_gui_launch_browser`
+    (Chromium --app) 上; 而 Linux 主窗口走的是 **pywebview/WebKitGTK**
+    (`_gui_launch_webview`, GDK_BACKEND=x11 走 XWayland) —— pywebview 起得来
+    时浏览器路径根本不执行, 修复从未被踩到。GTK 窗口的输入法是另一条链路:
+    **GTK 选 IM 模块**, 与 Chromium 启动参数无关。
+
+    **实机故障链**: `GTK_IM_MODULE` 未设置时 GTK3 在 X11 display 上退到
+    **xim** 模块 (实机 `Gtk.IMMulticontext.get_context_id()` == "xim");
+    而 `XMODIFIERS=@im=fcitx` 指向的 fcitx XIM 服务器并不在跑 (该机会话活的
+    是 ibus-daemon, fcitx5 装而未启) → XIM 连不上 → 只能英文。同一会话 Qt
+    应用 (QT_IM_MODULE=ibus 由桌面设好) 正常输入 → 表现为「只有这个应用
+    切不了输入法」。
+
+    **修法**: `GTK_IM_MODULE` 未显式设置时, 按活着的输入法守护进程补设之
+    (`_gui_linux_ime_module`, fcitx5 → fcitx → ibus)。实测补设后
+    `get_context_id()` 正确切到 ibus / fcitx5, 中文输入恢复。只动本进程环境;
+    用户显式设置了 GTK_IM_MODULE 时尊重不覆写 (同 NETPULSE_CHROME_OZONE
+    惯例); 任何守护进程都没在跑 → 不动环境 (没东西可补, 强设反而破坏默认)。
+    Chromium 降级路径同样消费 GTK_IM_MODULE (X11 下走 GTK IM 模块), 一并
+    调用。QT_IM_MODULE 故意不补: pywebview GTK 后端只读 GTK 侧; Qt 应用
+    由桌面 (KDE/GNOME) 负责设置。
+    """
+    if sys.platform != "linux":
+        return
+    if os.environ.get("GTK_IM_MODULE"):
+        return    # 用户显式设置 → 尊重
+    module = _gui_linux_ime_module(_gui_linux_ime_running())
+    if module:
+        os.environ["GTK_IM_MODULE"] = module
+
+
 def _gui_launch_browser(url):
     """三级降级拉起界面: Chromium --app → 默认浏览器 → "none" (终端打印 URL)。
 
@@ -35568,6 +35641,7 @@ def _gui_launch_browser(url):
     (实测落成 945x1012, 主页底下空四百多像素)。独立 profile 是让
     `--window-size=1180,680` 真正生效的唯一可靠办法。
     """
+    _gui_linux_ime_env()    # Chromium X11 下也靠 GTK IM 模块接管输入法
     browser = None
     try:
         browser = _find_pdf_browser()
@@ -35710,6 +35784,75 @@ def _gui_virtual_screen_bounds():
     return None
 
 
+def _gui_tray_create(icon, on_show, on_quit):
+    """Linux 托盘图标 (v1.29.3): AyatanaAppIndicator3 → StatusNotifierItem。
+
+    Plasma 6 / GNOME(appindicator 扩展) 都经 StatusNotifierWatcher 显示,
+    不走已淘汰的 XEmbed (Gtk.StatusIcon 在 KDE Wayland 上不渲染)。
+    **返回 None = 托盘不可用**, 调用方据此维持 v1.29.1 关窗确认流 ——
+    绝不能在无托盘的机器上开「关窗转后台」(× 收起来后没有任何退路,
+    程序会变成隐形僵尸)。图标优先用图标主题名 (安装器已装 hicolor PNG,
+    分辨率自适应), 开发树回落 ICO 抽帧 PNG 的绝对路径 (set_icon_full
+    对主题名与绝对路径都认, v1.29.3 实机探针验证)。库自身对 stderr 打的
+    deprecation 警告无碍 (桌面项启动看不见 stderr)。
+    """
+    if sys.platform != "linux":
+        return None
+    try:
+        import gi
+        gi.require_version("AyatanaAppIndicator3", "0.1")
+        from gi.repository import AyatanaAppIndicator3, Gtk
+        if not Gtk.init_check()[0]:
+            return None
+        menu = Gtk.Menu()
+        for label, cb in (("显示主窗口", on_show), ("退出", on_quit)):
+            item = Gtk.MenuItem(label=label)
+            item.connect("activate", lambda _w, cb=cb: cb())
+            menu.append(item)
+        menu.show_all()
+        name = "netpulse"
+        if not Gtk.IconTheme.get_default().has_icon("netpulse"):
+            name = icon or "netpulse"    # 未安装时: 抽帧 PNG 绝对路径
+        ind = AyatanaAppIndicator3.Indicator.new(
+            "netpulse", name,
+            AyatanaAppIndicator3.IndicatorCategory.APPLICATION_STATUS)
+        ind.set_title("NetPulse")
+        if name != "netpulse":
+            ind.set_icon_full(name, "NetPulse")
+        ind.set_status(AyatanaAppIndicator3.IndicatorStatus.ACTIVE)
+        ind.set_menu(menu)
+        return ind
+    except Exception:
+        return None
+
+
+def _gui_posix_install_show_handler(show_cb):
+    """Linux 二次启动激活 (v1.29.3): 挂 SIGUSR1 → 显示/唤起窗口。
+
+    `_gui_activate_existing_window` 老实现在 POSIX 是空操作 —— 二次启动只
+    打印「已切换到现有窗口」但窗口纹丝不动; 窗口收进托盘后必须真能唤回。
+    Python 层 signal 回调在 gtk_main (C 循环) 里收不到, 必须经
+    GLib.unix_signal_add 挂进 GLib 主循环; 回调与托盘菜单同一出口
+    (show + present)。失败静默返回 False —— 激活是便利性, 不挡启动。
+    前提: `_run_gui` 入口先把 SIGUSR1 置 SIG_IGN (进程收激活码的默认处置
+    是终止, 浏览器回落路径没挂本处理器, 不兜住就会误杀)。
+    """
+    if sys.platform != "linux" or show_cb is None:
+        return False
+    try:
+        import signal
+        from gi.repository import GLib
+
+        def _on_show():
+            show_cb()
+            return True                 # 常驻源: 下次 SIGUSR1 还能收
+
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, _on_show)
+        return True
+    except Exception:
+        return False
+
+
 def _gui_geometry_path():
     return os.path.join(_gui_state_dir(), _GUI_GEOMETRY_FILE)
 
@@ -35805,19 +35948,41 @@ def _gui_geometry_save(window, path=None):
 
 
 def _gui_activate_existing_window(title=None):
-    """把已在运行的 GUI 窗口拉到前台 (单实例二次启动)。返回是否找到。"""
-    if sys.platform != "win32":
-        return False
-    try:
-        u = ctypes.windll.user32
-        hwnd = u.FindWindowW(None, title or _GUI_WINDOW_TITLE)
-        if not hwnd:
+    """把已在运行的 GUI 窗口拉到前台 (单实例二次启动)。返回是否找到。
+
+    v1.29.3: POSIX 补上真激活 —— 读 gui.lock 里前实例写的 pid 发 SIGUSR1
+    (前实例在 GLib 主循环里收, show+present); 老实现在 POSIX 是空操作,
+    窗口收进托盘后二次启动唤不回。pid 须经 /proc cmdline 验明是 netpulse
+    才发 (pid 回用误伤无关进程的默认处置是终止)。
+    """
+    if sys.platform == "win32":
+        try:
+            u = ctypes.windll.user32
+            hwnd = u.FindWindowW(None, title or _GUI_WINDOW_TITLE)
+            if not hwnd:
+                return False
+            u.ShowWindow(hwnd, 9)          # SW_RESTORE (最小化也能拉出来)
+            u.SetForegroundWindow(hwnd)
+            return True
+        except Exception:
             return False
-        u.ShowWindow(hwnd, 9)          # SW_RESTORE (最小化也能拉出来)
-        u.SetForegroundWindow(hwnd)
-        return True
-    except Exception:
-        return False
+    if sys.platform == "linux":
+        try:
+            import signal
+            path = os.path.join(_gui_state_dir(), "gui.lock")
+            with open(path, "r", encoding="utf-8") as f:
+                pid = int(f.read().strip() or 0)
+            if pid <= 0 or pid == os.getpid():
+                return False
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                cmd = f.read().replace(b"\x00", b" ").decode("utf-8", "replace")
+            if "netpulse" not in cmd:
+                return False
+            os.kill(pid, signal.SIGUSR1)
+            return True
+        except (OSError, ValueError):
+            return False
+    return False
 
 
 def _gui_release_single_instance():
@@ -35878,6 +36043,15 @@ def _gui_acquire_single_instance(name=None):
         except OSError:
             f.close()
             return False
+        # 记下本实例 pid (v1.29.3): 二次启动读它发 SIGUSR1 激活窗口
+        # (POSIX 没有跨进程 FindWindow, 锁文件就是唯一的进程间通道)。
+        try:
+            f.seek(0)
+            f.truncate()
+            f.write(str(os.getpid()))
+            f.flush()
+        except OSError:
+            pass
 
         def _release_posix():
             global _GUI_SINGLE_RELEASE
@@ -35966,6 +36140,7 @@ def _gui_launch_webview(url, shutdown_evt=None, session=None, monitor=None,
         # 主循环存活但窗口不可见, 无任何报错); X11 后端走 XWayland 正常
         # (v1.29.0 实机)。尊重用户显式设置的 GDK_BACKEND。
         os.environ["GDK_BACKEND"] = "x11"
+    _gui_linux_ime_env()    # v1.29.2 追补: WebKitGTK 窗口的 IME (ozone 修复够不到的路径)
     try:
         import webview
     except Exception:
@@ -35999,6 +36174,7 @@ def _gui_launch_webview(url, shutdown_evt=None, session=None, monitor=None,
     # 直接放行); asking = 同时只允许一个确认在途 (连点 × 不重复弹框)。
     approved = threading.Event()
     asking = threading.Lock()
+    tray = None                     # 托盘可用才开「关窗转后台」(创建在 start 前)
 
     def _bg(fn):
         threading.Thread(target=fn, daemon=True, name="np-gui-close").start()
@@ -36077,9 +36253,13 @@ def _gui_launch_webview(url, shutdown_evt=None, session=None, monitor=None,
 
     def _on_closing():
         # UI 线程: 只碰纯内存状态。这里出现任何 pywebview 窗口 API 调用
-        # 都会把 GTK 主循环锁死 (见函数 docstring)。
+        # 都会把 GTK 主循环锁死 (见函数 docstring)。win.hide 虽是 idle_add
+        # 火忘式调度, 仍按本函数的既有规矩丢后台线程。
         if approved.is_set():
-            return None                # 已确认: 几何已在后台线程存过, 放行
+            return None                # 已确认 (托盘退出/Ctrl+C): 放行销毁
+        if tray is not None:
+            _bg(_hide_to_tray)         # 关窗 = 收进托盘: 诊断/盯障不打断
+            return False
         msg = _gui_busy_close_message(session, monitor)
         if not msg:
             _bg(_close_now)            # 空闲: 直接走已确认路径
@@ -36087,6 +36267,46 @@ def _gui_launch_webview(url, shutdown_evt=None, session=None, monitor=None,
         if asking.acquire(blocking=False):
             _bg(lambda msg=msg: _ask_and_maybe_close(msg))
         return False                   # 这一次先取消, 去留由用户在确认框里定
+
+    def _hide_to_tray():
+        """× 收进托盘 (v1.29.3) —— 后台线程。真退出唯一入口是托盘「退出」。
+
+        诊断/盯障照常在后台跑 (本地服务与页面都不动, 只是窗口隐藏)。
+        几何在这里也存一份: 程序若在隐藏期被强杀, 下次仍能按上回几何恢复。
+        """
+        try:
+            win.hide()
+        except Exception:
+            pass
+        try:
+            _gui_geometry_save(win)
+        except Exception:
+            pass
+
+    def _tray_show():
+        """托盘「显示主窗口」/ 二次启动 SIGUSR1 —— UI 线程或 GLib 回调。
+
+        show (隐藏态重映射) + restore (deiconify + present 抢前台), 两者都是
+        idle_add 火忘式调度, 覆盖隐藏/最小化/被遮挡三种状态。
+        """
+        try:
+            win.show()
+            win.restore()
+        except Exception:
+            pass
+
+    def _tray_quit():
+        """托盘「退出」—— 真正退出 (UI 线程)。忙态走既有确认流, 不硬杀。"""
+        msg = _gui_busy_close_message(session, monitor)
+        if not msg:
+            _bg(_close_now)
+            return
+        try:
+            win.show()                 # 忙态确认框在页面里, 窗口得先露出来
+        except Exception:
+            pass
+        if asking.acquire(blocking=False):
+            _bg(lambda msg=msg: _ask_and_maybe_close(msg))
 
     def _on_closed():
         if shutdown_evt is not None:
@@ -36105,6 +36325,10 @@ def _gui_launch_webview(url, shutdown_evt=None, session=None, monitor=None,
     # 绑成方法, 调用时多传一个 self 直接 TypeError (v1.29.1 实机踩过)。
     _GuiHandler.close_request = staticmethod(_close_request)   # 浏览器回落路径保持 None
     icon = _gui_icon_path()
+    # 托盘 + 关窗转后台 (v1.29.3): 创建失败返回 None → _on_closing 自动
+    # 回落 v1.29.1 确认流。必须在 start 前 (GLib 主循环起来之前) 建好。
+    tray = _gui_tray_create(icon, _tray_show, _tray_quit)
+    _gui_posix_install_show_handler(_tray_show)
     try:
         if icon:
             webview.start(icon=icon)
@@ -36145,6 +36369,15 @@ def _run_gui(install=True, pip_mirror=None, shutdown_evt=None, force_browser=Fal
         except Exception:
             pass
         return
+    try:
+        import signal
+        if sys.platform != "win32":
+            # SIGUSR1 是 POSIX 二次启动的激活码 (v1.29.3); 内核默认处置是
+            # 终止进程。GLib 接管 (webview 路径) 在其后安装; 浏览器回落路径
+            # 没有接管 —— 必须先置忽略, 激活码不能误杀任何运行形态。
+            signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+    except Exception:
+        pass
     try:
         _run_gui_main(install=install, pip_mirror=pip_mirror,
                       shutdown_evt=shutdown_evt, force_browser=force_browser)

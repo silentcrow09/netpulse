@@ -251,6 +251,9 @@ class TestWebviewLaunch(unittest.TestCase):
              mock.patch.object(np, "_gui_geometry_path", return_value=self.geom_path), \
              mock.patch.object(np, "_gui_window_is_maximized", return_value=False), \
              mock.patch.object(np, "_gui_icon_path", return_value=None), \
+             mock.patch.object(np, "_gui_tray_create", return_value=None), \
+             mock.patch.object(np, "_gui_posix_install_show_handler",
+                               return_value=False), \
              mock.patch.object(np, "_gui_virtual_screen_bounds",
                                return_value=(0, 0, 1920, 1080)):
             how = np._gui_launch_webview(
@@ -280,7 +283,10 @@ class TestWebviewLaunch(unittest.TestCase):
              mock.patch.object(np, "_gui_geometry_load", return_value={}), \
              mock.patch.object(np, "_gui_geometry_path", return_value=self.geom_path), \
              mock.patch.object(np, "_gui_window_is_maximized", return_value=False), \
-             mock.patch.object(np, "_gui_icon_path", return_value=None):
+             mock.patch.object(np, "_gui_icon_path", return_value=None), \
+             mock.patch.object(np, "_gui_tray_create", return_value=None), \
+             mock.patch.object(np, "_gui_posix_install_show_handler",
+                               return_value=False):
             how = np._gui_launch_webview(
                 "http://127.0.0.1:1/?t=x", shutdown_evt=evt,
                 session=session, monitor=None)
@@ -300,7 +306,10 @@ class TestWebviewLaunch(unittest.TestCase):
                                              "maximized": True}), \
              mock.patch.object(np, "_gui_geometry_path", return_value=self.geom_path), \
              mock.patch.object(np, "_gui_window_is_maximized", return_value=True), \
-             mock.patch.object(np, "_gui_icon_path", return_value=None):
+             mock.patch.object(np, "_gui_icon_path", return_value=None), \
+             mock.patch.object(np, "_gui_tray_create", return_value=None), \
+             mock.patch.object(np, "_gui_posix_install_show_handler",
+                               return_value=False):
             np._gui_launch_webview("http://127.0.0.1:1/?t=x",
                                    shutdown_evt=threading.Event())
         kw = fw.created_kwargs

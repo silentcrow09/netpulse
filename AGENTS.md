@@ -329,7 +329,19 @@
 - **单实例锁**：`_gui_acquire_single_instance()` 在 `_run_gui` 入口拿
   `Local\NetPulse.GUI.SingleInstance`，`finally` 释放（`_GUI_RESET_FOR_TEST`
   也会释放）。CLI 分支不走它 —— **别把锁加到 main() 顶部**，否则已开 GUI
-  会挡掉终端 `--json`/模块诊断。
+  会挡掉终端 `--json`/模块诊断。POSIX 用 flock 锁文件并把持有者 pid 写进
+  文件（v1.29.3 二次启动激活靠它：读 pid → /proc cmdline 验明 netpulse →
+  SIGUSR1 → 前实例 GLib 主循环里 show+present；**`_run_gui` 入口必须先把
+  SIGUSR1 置 SIG_IGN**——内核默认处置是终止，浏览器回落形态没挂 GLib
+  处理器，激活码会误杀）。
+- **托盘 + 关窗转后台（v1.29.3，仅 Linux）**：`_gui_tray_create()`
+  （AyatanaAppIndicator3 → StatusNotifierItem，Plasma 6 原生）。**降级硬
+  契约：返回 None（缺 gir/初始化失败）时 × 必须维持 v1.29.1 关窗确认流**
+  ——无托盘开「关窗转后台」，× 收起来后没有任何退路，程序变隐形僵尸。
+  托盘可用时 × = `_hide_to_tray`（后台线程；hide/show/restore 都是 idle_add
+  火忘式，不碰「调度回 UI 线程 + 等信号量」那批 API）；**真退出唯一入口是
+  托盘「退出」**，忙态复用 `_ask_and_maybe_close`，不许另写确认。测试
+  `tests/test_v1293_tray.py`。
 - **无控制台构建**：`NetPulse.spec` 是 `console=False`。`_cli_entry()` 第一步
   调 `_ensure_console_stdio()`：沿父进程链 `AttachConsole` 接回祖先控制台
   （PyInstaller onefile 有两层进程，`ATTACH_PARENT_PROCESS` 拿不到），用

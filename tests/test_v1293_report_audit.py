@@ -10,9 +10,13 @@
      「豁免项显示异常」灰卡凑位; 根因建议把 CLI 命令截成半截给客户看。
 """
 import datetime
+import os
 import re
+import sys
 import unittest
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
 import netpulse as np
 
 
@@ -202,3 +206,7 @@ class TestFullReportPrintCss(unittest.TestCase):
         html = np.render_report_html_customer(rep)
         self.assertIn("details::details-content", html)
         self.assertIn("@media print", html)
+
+
+if __name__ == "__main__":
+    unittest.main()
