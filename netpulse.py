@@ -3449,8 +3449,11 @@ def _verify_authenticode_signer(path, keywords=None, timeout=45):
     return False, last_err or "签名校验不可用"
 
 
-def _install_npcap():
+def _install_npcap(progress_cb=None):
     """下载并以静默方式安装 Npcap (需管理员权限)。返回 (ok, msg)。
+
+    progress_cb: 可选回调 progress_cb(stage), 在「开始下载」("download") 与
+      「开始静默安装」("install") 两个阶段触发 (GUI 一键安装进度展示用)。
 
     v1.9.7 PR-3: 保留管理员守卫 (函数语义不变)。交互路径的「一键提权重启」
     在调用方 ensure_scapy 的失败分支里做 (_offer_elevation_relaunch)。
@@ -3475,6 +3478,11 @@ def _install_npcap():
         return False, f"创建临时目录失败: {e}"
     tmp = os.path.join(tmp_dir, "npcap-install.exe")
     try:
+        if progress_cb:
+            try:
+                progress_cb("download")
+            except Exception:
+                pass
         ok, msg = _download_file(NPCAP_INSTALL_URL, tmp)
         if not ok:
             return False, f"{msg}\n可手动下载: https://npcap.com/#download"
@@ -3494,6 +3502,11 @@ def _install_npcap():
             print(_c(f"  ⚠ Npcap 安装器版本已更新 (哈希与内置基线不符), "
                      f"已通过厂商签名校验放行: {detail}", C_YELLOW))
         try:
+            if progress_cb:
+                try:
+                    progress_cb("install")
+                except Exception:
+                    pass
             proc = subprocess.run([tmp, "/S"], capture_output=True, text=True, timeout=300)
         except Exception as e:
             return False, f"Npcap 安装异常: {e}"
@@ -3524,6 +3537,270 @@ def _run_install_npcap_entry():
         print(_c(f"  ✓ {msg}", C_GREEN))
     else:
         print(_c(f"  ✗ Npcap 安装失败: {msg.splitlines()[0]}", C_RED))
+
+
+# ── GUI 一键安装 Npcap (含非管理员 UAC 一次性子进程提权) ──
+# 设计要点:
+#  1. GUI 进程本身不重启: 非管理员时弹一次系统 UAC 框 (用户只需点「是」),
+#     拉起带 --install-npcap-once 的提权子进程, 静默装完即退出 (不进菜单/不弹黑窗)。
+#  2. 子进程与 GUI 进程经临时目录下的状态 JSON 文件通信, GUI 后台监督线程
+#     读文件同步进度, HTTP 接口立即返回、前端每 1.5s 轮询状态 (ShellExecuteW
+#     在 UAC 弹窗期间会阻塞, 绝不能放在 HTTP 处理线程里同步调)。
+#  3. 装好后清掉 _NPCAP_STATE 失败缓存, 无需重启 NetPulse 即可跑环回测速。
+_NPCAP_GUI_LOCK = threading.Lock()
+_NPCAP_GUI_JOB = {"state": "idle", "msg": "", "job_id": "",
+                  "started_at": 0.0, "status_file": ""}
+_NPCAP_GUI_TRACK = {"installed": None}
+_NPCAP_GUI_TIMEOUT_S = 480.0      # 覆盖 180s 下载超时 + 300s 安装超时
+
+
+def _npcap_supported_os():
+    """Npcap 仅 Windows 适用 (独立小封装便于测试替身替换, 不改全局 os.name)。"""
+    return os.name == "nt"
+
+
+def _npcap_reset_dll_cache():
+    """清 wpcap.dll 加载缓存 (刚装完 Npcap 后允许重新加载, 不必重启程序)。"""
+    try:
+        _NPCAP_STATE["loaded"] = False
+        _NPCAP_STATE["dll"] = None
+        _NPCAP_STATE["err"] = ""
+    except Exception:
+        pass
+
+
+def _npcap_gui_status_file():
+    return os.path.join(tempfile.gettempdir(),
+                        "netpulse-npcap-job-%d.json" % os.getpid())
+
+
+def _npcap_job_write_file(path, payload):
+    """原子写状态文件 (先写 .tmp 再 replace, 防读到半截 JSON)。"""
+    if not path:
+        return
+    try:
+        tmp = path + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _npcap_job_read_file(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            obj = json.load(fh)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _npcap_clean_err(msg):
+    """把安装器报错整理成一句装维能看懂的短文案 (保留主因与兜底链接)。"""
+    lines = [ln.strip() for ln in str(msg or "").replace("\r", "").splitlines()
+             if ln.strip()]
+    if not lines:
+        return "安装失败，请检查网络后重试，或到 https://npcap.com 手动下载安装"
+    out = lines[0][:140]
+    if "手动" not in out and "取消" not in out and "管理员" not in out:
+        out += "（也可到 https://npcap.com 手动下载安装）"
+    return out
+
+
+def _npcap_job_publish(job_id, state, msg, status_file="", memory=True):
+    payload = {"job_id": job_id, "state": state, "msg": msg,
+               "pid": os.getpid(), "updated_at": time.time()}
+    _npcap_job_write_file(status_file, payload)
+    if memory:
+        with _NPCAP_GUI_LOCK:
+            if _NPCAP_GUI_JOB.get("job_id") == job_id:
+                _NPCAP_GUI_JOB["state"] = state
+                _NPCAP_GUI_JOB["msg"] = msg
+                _NPCAP_GUI_JOB["updated_at"] = payload["updated_at"]
+
+
+def _npcap_exec_install(job_id, status_file, memory=True):
+    """在已具管理员权限的进程里执行安装并回报阶段/结果。返回 ok 布尔。"""
+    try:
+        def _cb(stage):
+            text = ("正在从官网下载 Npcap 驱动（约 1.2 MB）…" if stage == "download"
+                    else "下载完成，正在静默安装驱动…")
+            _npcap_job_publish(job_id, "running", text, status_file, memory)
+        ok, msg = _install_npcap(progress_cb=_cb)
+    except Exception as e:
+        ok, msg = False, "安装异常: %s" % e
+    if ok:
+        _npcap_reset_dll_cache()
+        _npcap_job_publish(job_id, "ok", "Npcap 驱动安装完成", status_file, memory)
+        return True
+    clean = _npcap_clean_err(msg)
+    _npcap_job_publish(job_id, "fail", clean, status_file, memory)
+    return False
+
+
+def _npcap_elevated_cmd(status_file, job_id):
+    """构造 UAC 提权子进程 (lp_file, lp_params) —— 纯函数便于测试。
+
+    不经 wt.exe / cmd: windowed 打包的 NetPulse.exe 本身无控制台窗口;
+    源码运行优先用 pythonw.exe, 避免弹命令行黑框。参数经 list2cmdline 安全转义。
+    """
+    tail = ["--install-npcap-once",
+            "--npcap-status-file", str(status_file),
+            "--npcap-job-id", str(job_id)]
+    if getattr(sys, "frozen", False):
+        return sys.executable, subprocess.list2cmdline(tail)
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    exe = pyw if os.path.isfile(pyw) else sys.executable
+    return exe, subprocess.list2cmdline([os.path.abspath(__file__)] + tail)
+
+
+def _launch_npcap_elevated_child(status_file, job_id):
+    """ShellExecuteW runas 拉起一次性安装子进程。返回 (ok, msg)。
+
+    注意: 本函数会阻塞到用户回应 UAC 弹窗为止 (取消返回 False), 必须在后台线程调用。
+    """
+    if not _npcap_supported_os():
+        return False, "Npcap 仅适用于 Windows"
+    lp_file, lp_params = _npcap_elevated_cmd(status_file, job_id)
+    prev_reset = os.environ.get("PYINSTALLER_RESET_ENVIRONMENT")
+    os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    try:
+        ret = ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", lp_file, lp_params, None, 0)  # SW_HIDE: 后台静默
+    finally:
+        if prev_reset is None:
+            os.environ.pop("PYINSTALLER_RESET_ENVIRONMENT", None)
+        else:
+            os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = prev_reset
+    if ret and ret > 32:
+        return True, "已发起管理员授权"
+    # ShellExecuteW 契约: 返回值 <=32 为错误码 (用户取消 UAC 返回 SE_ERR_ACCESSDENIED=5)
+    return False, ("未获得管理员授权。请点击「一键安装」重试，"
+                   "并在 Windows 弹出的「用户账户控制」窗口中点「是」。")
+
+
+def _run_install_npcap_once(status_file=None, job_id=None):
+    """--install-npcap-once 子进程入口: 装完即退出 (返回退出码 0/1)。
+
+    非 Windows / 非管理员直接写失败状态并返回 1, 绝不降级去跑交互菜单。
+    """
+    job_id = job_id or "direct"
+    if not status_file:
+        status_file = os.path.join(tempfile.gettempdir(),
+                                   "netpulse-npcap-once-%d.json" % os.getpid())
+    _npcap_job_publish(job_id, "running", "正在准备安装 Npcap 驱动…",
+                       status_file, memory=False)
+    if not _npcap_supported_os():
+        _npcap_job_publish(job_id, "fail", "Npcap 仅适用于 Windows",
+                           status_file, memory=False)
+        return 1
+    if not _is_admin():
+        _npcap_job_publish(job_id, "fail", "安装驱动需要管理员权限",
+                           status_file, memory=False)
+        return 1
+    ok = _npcap_exec_install(job_id, status_file, memory=False)
+    return 0 if ok else 1
+
+
+def _npcap_supervise_elevated(job_id, status_file):
+    """GUI 后台监督线程: 发起 UAC → 跟子进程状态文件直到 ok/fail/超时。"""
+    ok, msg = _launch_npcap_elevated_child(status_file, job_id)
+    if not ok:
+        _npcap_job_publish(job_id, "fail", msg, status_file, memory=True)
+        return
+    _npcap_job_publish(job_id, "running",
+                       "授权成功，正在下载并安装驱动（约 1–2 分钟）…",
+                       status_file, memory=True)
+    deadline = time.time() + _NPCAP_GUI_TIMEOUT_S
+    last_sync = ""
+    while time.time() < deadline:
+        with _NPCAP_GUI_LOCK:
+            if (_NPCAP_GUI_JOB.get("job_id") != job_id
+                    or _NPCAP_GUI_JOB.get("state") != "running"):
+                return
+        data = _npcap_job_read_file(status_file)
+        if data and data.get("job_id") == job_id:
+            st, m = data.get("state"), str(data.get("msg") or "")
+            if st in ("ok", "fail") and m != last_sync:
+                _npcap_job_publish(job_id, st, m, status_file, memory=True)
+                if st == "ok":
+                    _npcap_reset_dll_cache()
+                return
+            if st == "running" and m and m != last_sync:
+                last_sync = m
+                with _NPCAP_GUI_LOCK:
+                    if _NPCAP_GUI_JOB.get("job_id") == job_id:
+                        _NPCAP_GUI_JOB["msg"] = m
+        time.sleep(1.0)
+    # 超时兜底 (仅当任务仍是本次在跑态才置失败)
+    with _NPCAP_GUI_LOCK:
+        if (_NPCAP_GUI_JOB.get("job_id") == job_id
+                and _NPCAP_GUI_JOB.get("state") == "running"):
+            _NPCAP_GUI_JOB["state"] = "fail"
+            _NPCAP_GUI_JOB["msg"] = ("安装超时未完成，请检查网络后重试，"
+                                     "或到 https://npcap.com 手动下载安装")
+
+
+def _npcap_gui_status_payload():
+    """GET /api/npcap/status 载荷 (纯读取 + 安装标记首次翻转时清 dll 缓存)。"""
+    if not _npcap_supported_os():
+        return {"supported": False, "installed": False, "admin": False,
+                "job": {"state": "idle", "msg": ""}}
+    try:
+        installed = bool(_npcap_installed())
+    except Exception:
+        installed = False
+    with _NPCAP_GUI_LOCK:
+        prev = _NPCAP_GUI_TRACK["installed"]
+        _NPCAP_GUI_TRACK["installed"] = installed
+        job = {"state": _NPCAP_GUI_JOB.get("state", "idle"),
+               "msg": _NPCAP_GUI_JOB.get("msg", "")}
+    # 外部装完 (手动装或上一轮装好) 且进程内曾缓存过「未加载」→ 清缓存重试
+    if installed and prev is False:
+        _npcap_reset_dll_cache()
+    return {"supported": True, "installed": installed,
+            "admin": bool(_is_admin()), "job": job}
+
+
+def _npcap_gui_start_install():
+    """POST /api/npcap/install 入口: 立即返回, 后台线程执行安装。返回 (code, dict)。"""
+    if not _npcap_supported_os():
+        return 400, {"ok": False, "err": "Npcap 驱动仅 Windows 需要，当前系统无需安装"}
+    if _npcap_installed():
+        _npcap_reset_dll_cache()
+        with _NPCAP_GUI_LOCK:
+            _NPCAP_GUI_JOB.update(state="ok", msg="Npcap 驱动已安装",
+                                  job_id=_NPCAP_GUI_JOB.get("job_id") or "already")
+        return 200, {"ok": True, "already": True, "installed": True}
+    status_file = _npcap_gui_status_file()
+    is_adm = bool(_is_admin())
+    with _NPCAP_GUI_LOCK:
+        age = time.time() - float(_NPCAP_GUI_JOB.get("started_at") or 0)
+        if _NPCAP_GUI_JOB.get("state") == "running" and age < _NPCAP_GUI_TIMEOUT_S:
+            return 200, {"ok": True, "running": True,
+                         "need_uac": not is_adm}
+        job_id = "%x-%s" % (int(time.time() * 1000), os.getpid())
+        init_msg = ("正在准备下载 Npcap 驱动…" if is_adm
+                    else "请在 Windows 弹出的「用户账户控制」窗口中点「是」…")
+        _NPCAP_GUI_JOB.update(state="running", msg=init_msg, job_id=job_id,
+                              started_at=time.time(), status_file=status_file,
+                              updated_at=time.time())
+    try:
+        if os.path.exists(status_file):
+            os.remove(status_file)
+    except Exception:
+        pass
+    _npcap_job_write_file(status_file,
+                          {"job_id": job_id, "state": "running", "msg": init_msg,
+                           "updated_at": time.time()})
+    if is_adm:
+        target, args = _npcap_exec_install, (job_id, status_file, True)
+    else:
+        target, args = _npcap_supervise_elevated, (job_id, status_file)
+    threading.Thread(target=target, args=args, daemon=True,
+                     name="np-npcap-install").start()
+    return 200, {"ok": True, "started": True, "need_uac": not is_adm}
 
 
 def _download_iperf3(target_dir=None):
@@ -3799,7 +4076,7 @@ def ensure_scapy(auto_yes=False, mirror=None, force_non_tty=False,
 # ============================================================
 
 APP_NAME = "NetPulse"
-APP_VERSION = "1.29.2"
+APP_VERSION = "1.29.3"
 # JSON 结果 Schema 版本 (对应 schema/netpulse-result-v{主.次}.json 文件)。
 # 唯一来源 — build_report / --json-schema / debug-bundle 三处统一消费。
 SCHEMA_VERSION = "1.2.0"
@@ -31287,6 +31564,16 @@ input,select{ font-family:inherit; }
 .g-resume .rd{ font-size:12.5px; color:var(--dim); margin-top:2px; }
 .g-resume .ops{ margin-left:auto; display:flex; align-items:center; gap:10px; }
 
+.g-npcap{ display:flex; align-items:center; gap:14px; margin-top:12px; padding:12px 16px;
+          background:#fffdf5; border:1px solid #e0c98a; border-left:3px solid var(--amber);
+          border-radius:10px; }
+.g-npcap.ok{ background:#f3faf5; border-color:#bfe3c8; border-left-color:var(--green); }
+.g-npcap .ninfo{ flex:1; min-width:0; }
+.g-npcap .nt{ font-size:13.5px; font-weight:700; color:var(--text); }
+.g-npcap .nd{ font-size:12px; color:var(--dim); margin-top:3px; line-height:1.5; }
+.g-npcap .nd.err{ color:var(--red); }
+.g-npcap .nbtn{ flex:none; margin-left:auto; }
+
 /* ── 按钮族 (设计稿 .btn / .btn-primary / .btn-line-navy) ── */
 .g-btn{ display:inline-flex; align-items:center; gap:8px; border-radius:7px; font-size:13px;
         font-weight:600; padding:9px 18px; letter-spacing:.3px;
@@ -31864,6 +32151,8 @@ _GUI_JS = r"""(function () {
     siteStart: Q("/api/site/start"),
     siteFinish: Q("/api/site/finish"),
     netstatus: Q("/api/netstatus"),
+    npcapStatus: Q("/api/npcap/status"),
+    npcapInstall: Q("/api/npcap/install"),
     shutdown: Q("/api/shutdown"),
     monProgress: Q("/api/monitor/progress"),
     monCurve: Q("/api/monitor/curve"),
@@ -31922,6 +32211,111 @@ _GUI_JS = r"""(function () {
       .then(function (r) { return r.json(); });
   }
   function get(url) { return fetch(url).then(function (r) { return r.json(); }); }
+
+  // ── Npcap 驱动一键安装 (Windows 专属; 非 Windows 不显示) ──
+  // 非管理员点击 → 服务端弹系统 UAC 授权框 (用户只点「是」) → 一次性子进程
+  // 自动下载静默安装。全程无需终端/命令行; 轮询由 running 状态自动启停。
+  var npcapUi = { supported: null, installed: false,
+                  job: { state: "idle", msg: "" },
+                  timer: null, lastFetch: 0, inflight: false };
+
+  function npcapBusy() { return !!(npcapUi.job && npcapUi.job.state === "running"); }
+
+  function npcapStartPolling() {
+    if (npcapUi.timer) return;
+    npcapUi.timer = setInterval(function () { npcapFetchStatus(true); }, 1500);
+  }
+  function npcapStopPolling() {
+    if (npcapUi.timer) { clearInterval(npcapUi.timer); npcapUi.timer = null; }
+  }
+  function npcapRenderAll() {
+    if (npcapBusy()) npcapStartPolling(); else npcapStopPolling();
+    npcapRenderBox("home-npcap", true);
+    npcapRenderBox("site-npcap", false);
+  }
+  function npcapRenderBox(boxId, isHome) {
+    var box = document.getElementById(boxId);
+    if (!box) return;
+    if (npcapUi.supported !== true) {
+      box.style.display = "none"; box.textContent = ""; return;
+    }
+    var running = npcapBusy();
+    var st = (npcapUi.installed && !running) ? "ok"
+             : (npcapUi.job ? npcapUi.job.state : "idle");
+    var msg = (npcapUi.job && npcapUi.job.msg) || "";
+    if (isHome && st === "ok") {
+      box.style.display = "none"; box.textContent = ""; return;   // 主页装好不占地方
+    }
+    var sig = st + "|" + (running ? "1" : "0") + "|" + msg;
+    if (box.getAttribute("data-sig") === sig) return;   // 状态没变不重绘, 保住按钮焦点
+    box.setAttribute("data-sig", sig);
+    box.textContent = "";
+    box.className = "g-npcap" + (st === "ok" ? " ok" : "");
+    box.style.display = "flex";
+
+    var wrap = el("div", "ninfo");
+    var title, desc;
+    if (st === "ok") {
+      title = "✓ Npcap 驱动已就绪";
+      desc = "环回测速已可用，直接开始检测即可";
+    } else if (running) {
+      title = "正在自动安装 Npcap 驱动…";
+      desc = msg || "请稍候，装好后会自动更新状态";
+    } else if (st === "fail") {
+      title = "Npcap 驱动还没装好";
+      desc = msg;
+    } else {
+      title = "未安装 Npcap 驱动（环回测速需要）";
+      desc = "不装也能出报告，只是环回测速无法检测。点右侧按钮自动下载安装";
+    }
+    wrap.appendChild(el("div", "nt", title));
+    if (desc) wrap.appendChild(el("div", "nd" + (st === "fail" ? " err" : ""), desc));
+    box.appendChild(wrap);
+
+    if (st !== "ok") {
+      var label = running ? "安装中…" : (st === "fail" ? "重新安装" : "一键安装 Npcap");
+      var btn = el("button", "g-btn nbtn", label);
+      btn.type = "button";
+      btn.disabled = running;
+      btn.id = isHome ? "btn-npcap-home" : "btn-npcap-site";
+      btn.addEventListener("click", startNpcapInstall);
+      box.appendChild(btn);
+    }
+  }
+  function npcapFetchStatus(force) {
+    if (npcapUi.inflight) return;
+    var now = Date.now();
+    if (!force && now - npcapUi.lastFetch < 3000) return;
+    npcapUi.lastFetch = now;
+    npcapUi.inflight = true;
+    get(API.npcapStatus).then(function (r) {
+      npcapUi.inflight = false;
+      if (!r) return;
+      npcapUi.supported = !!r.supported;
+      npcapUi.installed = !!r.installed;
+      if (r.job) npcapUi.job = r.job;
+      npcapRenderAll();
+    }).catch(function () { npcapUi.inflight = false; });
+  }
+  function startNpcapInstall() {
+    if (npcapBusy()) return;
+    npcapUi.job = { state: "running",
+                    msg: "如弹出 Windows 授权窗口请点「是」；随后在后台自动下载安装" };
+    npcapRenderAll();
+    post(API.npcapInstall, {}).then(function (r) {
+      if (!r || !r.ok) {
+        npcapUi.job = { state: "fail", msg: (r && r.err) || "启动安装失败，请重试" };
+        npcapRenderAll();
+        return;
+      }
+      npcapFetchStatus(true);
+      npcapStartPolling();
+    }).catch(function (e) {
+      npcapUi.job = { state: "fail",
+                      msg: "无法连接后台服务：" + (e && e.message || e) };
+      npcapRenderAll();
+    });
+  }
 
   // ── 通用确认弹层 (v1.29.1) ──
   // window.confirm 在原生壳里是引擎自带的脚本对话框 (WebKitGTK 的标题还带
@@ -31997,6 +32391,7 @@ _GUI_JS = r"""(function () {
       var n = $("#view-" + v);
       if (n) n.style.display = (v === view) ? "" : "none";
     });
+    if (view === "site") npcapFetchStatus(false);   // 进现场检测页顺手核对 Npcap 状态
   }
 
   // ── 主页: 场景卡渲染 (来自 /api/scenarios) ──
@@ -33807,6 +34202,7 @@ _GUI_JS = r"""(function () {
     // 顶栏联网状态: 首帧即测, 与服务端探测同周期刷新
     refreshNet();
     setInterval(refreshNet, 30000);
+    npcapFetchStatus(true);   // 首帧检查 Npcap 驱动 (Windows 未装则主页提示一键安装)
     // 盯障轮询首拍即启动: 刷新页面时盯障进行中/已完成都能恢复入口
     startMonPoll();
     get(API.scenarios).then(function (meta) {
@@ -34282,6 +34678,7 @@ def _gui_page():
             '<main id="view-home" class="g-view-home">'
             '<h1 class="g-h1">今天网络哪里不舒服？</h1>'
             '<div class="g-sub">点一张卡片就开始测，测完直接出报告。</div>'
+            '<div id="home-npcap" class="g-npcap" style="display:none"></div>'
             '<button id="g-runbar" class="g-runbar" type="button" style="display:none">'
             '诊断进行中 · 点击查看进度</button>'
             # v1.24.0: 续跑横幅 (跨重启后出现 —— 上次那轮没跑完)
@@ -34407,6 +34804,7 @@ def _gui_page():
             'spellcheck="false" placeholder="如 300M，填写后报告自动判达标">'
             '<div class="g-fhint">可空：留空时报告只报实测值，不做达标判定。'
             '支持 300M / 300 Mbps / 300兆 / 1G 写法。</div></div>'
+            '<div id="site-npcap" class="g-npcap" style="display:none"></div>'
             '<div class="g-form-foot">'
             '<button id="btn-site-start" class="g-btn" type="button" disabled>开始检测</button>'
             '<span class="g-dim">大约 5–10 分钟，测完进入机房核对。</span>'
@@ -34853,6 +35251,8 @@ class _GuiHandler(http.server.BaseHTTPRequestHandler):
                 with _GUI_NET_LOCK:
                     ok = _GUI_NET["ok"]
                 return self._send(200, {"ok": ok})
+            if p == "/api/npcap/status":
+                return self._send(200, _npcap_gui_status_payload())
             if p == "/api/report":
                 # v1.25.0: 报告原生视图的数据通道 (投影 JSON), iframe 现渲退役
                 view = self.session.report_view()
@@ -35003,6 +35403,9 @@ class _GuiHandler(http.server.BaseHTTPRequestHandler):
                 ok, err = self.session.finalize_site(
                     d.get("checks") or {}, note=d.get("note") or "")
                 return self._send(200 if ok else 400, {"ok": ok, "err": err})
+            if p == "/api/npcap/install":
+                code, obj = _npcap_gui_start_install()
+                return self._send(code, obj)
             if p == "/api/monitor/start":
                 # v1.22.0: 忙检放 _GUI_ACT_LOCK 内, 只做 409/400 状态码
                 # 分诊; 真正的「查忙+置位」原子闸在 monitor.start() 内
@@ -35868,6 +36271,11 @@ def main():
     parser.add_argument("--install-npcap", action="store_true",
                         help="仅安装 Npcap 抓包驱动后进入菜单 (v1.9.7 PR-3; "
                              "自提权重启的落点 — 需管理员权限, 普通权限下仅提示)")
+    parser.add_argument("--install-npcap-once", action="store_true",
+                        help="仅静默安装一次 Npcap 并立即退出 (GUI 一键安装/UAC "
+                             "提权子进程专用, 需管理员权限, 不进菜单)")
+    parser.add_argument("--npcap-status-file", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--npcap-job-id", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--no-scapy", action="store_true",
                         help="禁用 scapy 二层抓包 (部分机器 Npcap 不稳定会崩溃), "
                              "DHCP 检测降级为仅读取当前 DHCP 服务器")
@@ -35987,6 +36395,12 @@ def main():
     if args.gui and args.cli:
         print(_c("  错误: --gui 与 --cli 不能同时使用", C_RED))
         sys.exit(4)
+
+    # GUI 一键安装的 UAC 提权子进程落点: 放在最前, 不预载 scapy、不跑续跑清理、
+    # 不进 _gui_wanted / 交互菜单 —— 装完立即退出 (windowed exe 下无窗口闪现)。
+    if args.install_npcap_once:
+        sys.exit(_run_install_npcap_once(args.npcap_status_file,
+                                         args.npcap_job_id))
 
     # v1.15.0 (审查 P2): 抓包切片的保留期清理在**每次运行**都做, 不只在下次
     # 抓包时做 —— 旧版只在 _PcapCaptureSession.start() 里调, 于是「下次运行

@@ -38,8 +38,8 @@ body {
 }
 h1 { font-size: 21pt; font-weight: 800; letter-spacing: .3px;
      margin: 0 0 6pt; padding-bottom: 8pt; border-bottom: 2.5px solid var(--navy); }
-h2 { font-size: 14.5pt; font-weight: 800; color: var(--navy);
-     margin: 20pt 0 8pt; padding-left: 9pt; border-left: 4px solid var(--navy);
+h2 { font-size: 14pt; font-weight: 800; color: var(--navy);
+     margin: 13pt 0 6pt; padding-left: 9pt; border-left: 4px solid var(--navy);
      break-after: avoid; }
 h3 { font-size: 11.8pt; font-weight: 700; color: var(--text);
      margin: 13pt 0 5pt; break-after: avoid; }
@@ -62,13 +62,18 @@ blockquote { margin: 0 0 9pt; padding: 8pt 11pt; background: var(--soft);
 blockquote p:last-child { margin-bottom: 0; }
 table { width: 100%; border-collapse: collapse; margin: 0 0 11pt;
         font-size: 9.6pt; break-inside: avoid; }
-th, td { border: 1px solid var(--rule); padding: 5pt 7pt; text-align: left;
+th, td { border: 1px solid var(--rule); padding: 4pt 6pt; text-align: left;
          vertical-align: top; }
 th { background: var(--soft); font-weight: 700; }
 tr:nth-child(even) td { background: #fbfcfd; }
 hr { border: none; border-top: 1px solid var(--rule); margin: 14pt 0; }
-img { max-width: 100%; max-height: 205mm; display: block; margin: 7pt auto 3pt;
-      border: 1px solid var(--rule); border-radius: 4px; break-inside: avoid; }
+img { max-width: 100%; max-height: 72mm; display: block; margin: 5pt auto 2pt;
+      border: 1px solid var(--rule); border-radius: 4px; break-inside: avoid;
+      break-after: avoid; }
+img[alt="填写信息"] { max-height: 86mm; }
+img[alt="自动诊断进度"],
+img[alt="机房核对"] { max-height: 76mm; }
+.pb { break-after: page; height: 0; margin: 0; }
 /* 图注: Markdown 里紧跟图片的斜体行 */
 p > em:only-child { display: block; text-align: center; color: var(--mute);
                     font-size: 9pt; margin: 0 0 12pt; }
@@ -168,6 +173,13 @@ def md_to_html(md, base_dir):
             headings.append((lvl, txt, tid))
             out.append('<h%d id="%s">%s</h%d>'
                        % (lvl, tid, _inline(txt), lvl))
+            i += 1
+            continue
+        # 显式分页符: <!-- pagebreak -->
+        if ln.strip() == "<!-- pagebreak -->":
+            flush_para()
+            close_lists()
+            out.append('<div class="pb"></div>')
             i += 1
             continue
         # 分隔线
@@ -305,16 +317,17 @@ def md_to_pdf(md_path, pdf_path=None):
             "<title>%s</title>\n<style>%s</style>\n</head>\n<body>\n%s\n"
             "</body>\n</html>\n"
             % (_html.escape(os.path.basename(md_path)), CSS, body))
-    tmp_html = os.path.join(tempfile.mkdtemp(prefix="md2pdf_"),
-                             "doc.html")
+    tmp_dir = tempfile.mkdtemp(prefix="md2pdf_")
+    tmp_html = os.path.join(tmp_dir, "doc.html")
     open(tmp_html, "w", encoding="utf-8").write(html)
     chrome = _find_chrome()
     if not chrome:
         raise RuntimeError("未找到 Chrome/Edge, 无法打印 PDF")
-    prof = os.path.join(tempfile.gettempdir(), "md2pdf_profile")
-    os.makedirs(prof, exist_ok=True)
+    prof = os.path.join(tmp_dir, "profile")
     cmd = [chrome, "--headless=new", "--disable-gpu", "--no-sandbox",
            "--no-pdf-header-footer", "--no-first-run",
+           "--no-default-browser-check", "--no-proxy-server",
+           "--disable-crash-reporter", "--disable-breakpad",
            "--disable-extensions", "--disable-background-networking",
            "--disable-component-update", "--disable-sync",
            "--user-data-dir=" + prof, "--print-to-pdf=" + pdf_path,
@@ -323,7 +336,7 @@ def md_to_pdf(md_path, pdf_path=None):
     if not os.path.exists(pdf_path):
         raise RuntimeError("PDF 生成失败: %s"
                            % ((r.stderr or "")[-400:] or "未知错误"))
-    shutil.rmtree(os.path.dirname(tmp_html), ignore_errors=True)
+    shutil.rmtree(tmp_dir, ignore_errors=True)
     return pdf_path
 
 

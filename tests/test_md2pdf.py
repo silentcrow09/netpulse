@@ -60,6 +60,11 @@ class TestMd2Pdf(unittest.TestCase):
         self.assertEqual(html.count("<tr>"), 3)   # 表头 + 2 行
         self.assertIn("<th>字段</th>", html)
 
+    def test_pagebreak_marker(self):
+        html, _ = md2pdf.md_to_html("第一段\n\n<!-- pagebreak -->\n\n第二段\n", ROOT)
+        self.assertIn('<div class="pb"></div>', html)
+        self.assertNotIn("&lt;!--", html)
+
     def test_code_block_escaped(self):
         md = "```\n<script>alert(1)</script>\n```\n"
         html, _ = md2pdf.md_to_html(md, ROOT)
@@ -86,16 +91,16 @@ class TestMd2Pdf(unittest.TestCase):
         self.assertIn('href="#3-第-1-步--填写信息"', html)
 
     def test_image_resolved_to_file_url(self):
-        img = os.path.join(ROOT, "docs", "manual", "images", "01-home.png")
+        img = os.path.join(ROOT, "docs", "manual", "images", "02-site-fill.png")
         if not os.path.exists(img):
             self.skipTest("手册截图不在 (未生成)")
-        html, _ = md2pdf.md_to_html("![图 1](images/01-home.png)\n",
+        html, _ = md2pdf.md_to_html("![图 1](images/02-site-fill.png)\n",
                                     os.path.join(ROOT, "docs", "manual"))
         self.assertIn("file:///", html)
-        self.assertIn("01-home.png", html)
+        self.assertIn("02-site-fill.png", html)
 
     def test_real_manual_converts(self):
-        """真手册必须能转, 且产出里不含「选项 6」这类旧编号。"""
+        """真手册: 只面向 Windows 装维速查 (去 Linux 说明/旧编号, 截图都存在)。"""
         src = os.path.join(ROOT, "docs", "manual", "site-check-guide.md")
         if not os.path.exists(src):
             self.skipTest("手册不在")
@@ -103,13 +108,18 @@ class TestMd2Pdf(unittest.TestCase):
             md = fh.read()
         html, _ = md2pdf.md_to_html(md, os.path.dirname(src))
         self.assertIn("<h1", html)
-        self.assertNotIn("选项 6", html,
-                         "客户交付物不应出现旧编号「选项 6」")
-        # 目录的 8 项必须在同一个 <ol> 里
-        toc = html[html.find('<h2 id="目录"'):]
-        toc = toc[:toc.find("</ol>") + 5]
-        self.assertEqual(toc.count("<ol"), 1)
-        self.assertEqual(toc.count("<li>"), 8)
+        for bad in ("选项 6", "Linux", "linux", "NETPULSE_CHROME_OZONE",
+                    "XWayland", "/media/", "Wayland"):
+            self.assertNotIn(bad, md, "Windows 装维手册不应出现: %s" % bad)
+        # 篇幅收敛: 正文字符数远短于旧版 (旧版 > 8000 字符)
+        plain = re.sub(r"\s+", "", re.sub(r"!\[[^\]]*\]\([^)]+\)", "", md))
+        self.assertLess(len(plain), 3200, "装维速查手册应保持简短")
+        # 引用的截图全部真实存在
+        imgs = re.findall(r"!\[[^\]]*\]\(([^)]+)\)", md)
+        self.assertGreaterEqual(len(imgs), 4)   # 四个步骤各至少一张真实截图
+        for rel in imgs:
+            self.assertTrue(os.path.exists(os.path.join(os.path.dirname(src), rel)),
+                            "缺少截图: %s" % rel)
 
 
 if __name__ == "__main__":

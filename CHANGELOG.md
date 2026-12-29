@@ -7,6 +7,17 @@
 
 ## [Unreleased]
 
+### Windows GUI 一键安装 Npcap 驱动
+
+面向不懂命令行的现场装维：Windows 下未检测到 Npcap 时，GUI 主页与现场检测第 1 步
+填写页自动显示黄色提示条和「一键安装 Npcap」按钮。点击后在后台线程发起安装：
+当前已是管理员则进程内直接调 `_install_npcap()`；普通权限则经
+`ShellExecuteW(runas)` 弹系统 UAC 框（用户只点「是」），拉起一次性子进程
+`--install-npcap-once` 静默下载安装并立即退出（不进交互菜单、不弹控制台黑窗，
+经状态 JSON 文件回报进度/结果）。接口立即返回、前端每 1.5s 轮询自动更新状态，
+成功后清除 `_NPCAP_STATE` 的 wpcap.dll 失败缓存，无需重启 GUI 即可跑环回测速。
+新增 `GET /api/npcap/status`、`POST /api/npcap/install`（均过 token 闸）。
+
 ### 现场检测审核：外网测速与环回测速口径修正
 
 交付一线装维前的审核结论：环回测速（终端→网关段）**已包含**在现场检测中（21 个
