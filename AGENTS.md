@@ -353,9 +353,10 @@
     （CI 里跑）。**形态回退或 v1.29.5 的输入法修复丢失 → CI 直接红**。
   - **构建环境 = 实机环境**：CI 用 `debian:13` 容器（= 开发机同发行版同
     Python 3.13）。**PyGObject 在 PyPI 上没有任何 linux wheel** → 只能源码编译
-    （脆）；容器里用 apt 的 `python3-gi` + `venv --system-site-packages` 装
-    pywebview/pyinstaller，版本天然匹配。**容器里不能用 `setup-python`**（它装在
-    runner 上而非容器内）。
+    （脆）；容器里用 apt 的 `python3-gi` + `pip --break-system-packages` 装
+    pywebview/pyinstaller，版本天然匹配。**不建 venv**（Debian 的 venv 要额外的
+    `python3-venv` 包，多一个失败点；容器一次性，污染系统 site-packages 无所谓）。
+    **容器里不能用 `setup-python`**（它装在 runner 上而非容器内）。
   - **运行依赖**：产物内含 GTK3 及其 typelib，但 **WebKit2GTK 的 typelib 与共享库
     来自宿主机**（文件名是 `WebKit2-4.1.typelib`，不是 `WebKit-4.1`）→ 目标机
     需装 `gir1.2-webkit2-4.1`。**不要**把它打进包：+30MB 且 glibc 耦合，换发行版

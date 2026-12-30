@@ -216,20 +216,21 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             git ca-certificates curl tar \
-            python3 python3-venv python3-pip \
+            python3 python3-pip \
             python3-gi python3-gi-cairo libgtk-3-0 gir1.2-webkit2-4.1 \
             python3-scapy
           python3 -V
 
-      - name: 装 pip 依赖 (venv --system-site-packages)
+      - name: 装 pip 依赖 (系统 python3)
         run: |
-          # --system-site-packages: 复用 apt 装的 PyGObject —— 它是 C 扩展,
-          # 必须与解释器同版本 (系统 python3), 不能从 pip 装 (PyPI 上 PyGObject
-          # **没有** linux wheel, 只能源码编译)。venv 隔离其余 pip 包。
-          python3 -m venv --system-site-packages .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install "pyinstaller>=6.10" "pywebview>=5.0"
-          .venv/bin/python -c "import gi, webview; print('gi+pywebview 就位')"
+          # **不建 venv**: Debian 的 venv 需要额外的 python3-venv 包, 多一个失败点;
+          # 容器是一次性的, 直接装进系统 site-packages 即可 (PEP 668 需
+          # --break-system-packages)。
+          # PyGObject 用 **apt 的** python3-gi —— 它是 C 扩展, 必须与解释器同版本,
+          # 不能从 pip 装 (PyPI 上 PyGObject **没有** linux wheel, 只能源码编译)。
+          python3 -m pip install --break-system-packages --upgrade pip
+          python3 -m pip install --break-system-packages "pyinstaller>=6.10" "pywebview>=5.0"
+          python3 -c "import gi, webview; print('gi+pywebview 就位')"
 
       - name: 下载 Ookla Speedtest CLI (linux64)
         run: |
@@ -248,7 +249,6 @@ jobs:
           # (Trying determine the default backend → MESA/EGL 阻塞);
           # NetPulse 不依赖 matplotlib 渲染, 强制 Agg 无头后端即可。
           MPLBACKEND: Agg
-          PY: .venv/bin/python
         run: bash build_linux.sh
 
       - name: 校验产物 (可执行 + 原生壳 + 输入法修复在包内)
@@ -258,14 +258,14 @@ jobs:
           echo "NetPulse-linux-x64 大小: $(du -h dist/NetPulse-linux-x64 | cut -f1)"
           # 静态闸: 断言产物里确实有原生 GTK 壳 (Gtk typelib + libgtk + pywebview)
           # 与 v1.29.5 的输入法修复 —— 形态回退或修复丢失, 这里直接红。
-          .venv/bin/python tests/_frozen_inspect.py dist/NetPulse-linux-x64
+          python3 tests/_frozen_inspect.py dist/NetPulse-linux-x64
 
       - name: 输入法修复的行为级回归 (真 GTK3)
         run: |
           # tests/test_v1295_ime_frozen.py 的行为级用例在真 GTK3 上验证
           # 「模拟冻结环境 → 补设 GTK_IM_MODULE → 解析回对应模块」。
           # 需要 PyGObject + GTK3 (本 job 已装)。不需要显示器。
-          .venv/bin/python tests/test_v1295_ime_frozen.py
+          python3 tests/test_v1295_ime_frozen.py
 
       - name: 计算 SHA256
         run: |

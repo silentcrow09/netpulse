@@ -30,7 +30,8 @@
     Python 3.13)。此前是 `ubuntu-latest` + setup-python 3.13, 而 **PyGObject 在
     PyPI 上没有任何 linux wheel** (实测最新版 3.58.2 无一个 linux wheel) → 只能
     源码编译 (脆)。容器里用 apt 的 `python3-gi` (C 扩展必须与解释器同版本) +
-    `venv --system-site-packages` 装 pywebview/pyinstaller, 版本天然匹配;
+    `pip --break-system-packages` 装 pywebview/pyinstaller, 版本天然匹配
+    (不建 venv: Debian 的 venv 要额外的 python3-venv 包, 多一个失败点);
   - **静态闸** (新增 `tests/_frozen_inspect.py`): 断言产物里**确实有**
     `Gtk-3.0.typelib` + `libgtk-3.so.0` + `webview/js/*` (原生壳) 与
     `_gui_linux_gtk_hook_env` (v1.29.5 的输入法修复)。此前所有测试都是源码级,
