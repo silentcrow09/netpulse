@@ -18,6 +18,7 @@
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -164,6 +165,22 @@ class TestGeometry(unittest.TestCase):
 
 
 class TestSingleInstance(unittest.TestCase):
+    """单实例锁: 拿锁 → 第二次失败 → 释放后可再拿。
+
+    **锁目录必须隔离** (v1.29.5 修): POSIX 分支用固定锁文件
+    (<应用数据目录>/NetPulse/gui.lock), 只有 Windows 的命名互斥体才认 `name`
+    参数 —— 测试传的 `name` 在 POSIX 上毫无作用, 于是测试与**正在运行的真实
+    实例**抢同一把锁: 用户开着 GUI 跑测试时本组必红 (2026-12-30 实机撞到;
+    v1.29.4 源码上同样红, 与输入法修复无关)。把状态目录指到临时目录, 测试与
+    真实例各锁各的 —— 这也正是本文件 docstring 写的「不挡真实例」。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="np_lock_")
+        self._patch = mock.patch.object(np, "_gui_state_dir", return_value=self.tmp)
+        self._patch.start()
+        self.addCleanup(self._patch.stop)
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
 
     def tearDown(self):
         np._gui_release_single_instance()
@@ -175,6 +192,17 @@ class TestSingleInstance(unittest.TestCase):
             self.assertFalse(np._gui_acquire_single_instance(name))
             np._gui_release_single_instance()
             self.assertTrue(np._gui_acquire_single_instance(name))
+        finally:
+            np._gui_release_single_instance()
+
+    def test_lock_file_is_not_the_real_one(self):
+        """锁必须落在隔离目录里, 不得碰到真实实例的 gui.lock。"""
+        np._gui_acquire_single_instance("Local\\NetPulse.Test.Iso")
+        try:
+            self.assertTrue(os.path.isfile(os.path.join(self.tmp, "gui.lock")))
+            real_dir = os.path.join(np._app_data_dir(), "NetPulse")
+            self.assertNotEqual(
+                os.path.realpath(self.tmp), os.path.realpath(real_dir))
         finally:
             np._gui_release_single_instance()
 
