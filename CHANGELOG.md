@@ -5,7 +5,28 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [1.29.4] - 2026-12-30
+
+### 修复: GUI 一键安装 Npcap 改走官方安装向导 (实机反馈)
+
+实机反馈: 点「一键安装 Npcap」必失败, 报「仅 OEM 版支持静默安装」。根因: 静默
+安装 (`/S`) 是 **Npcap OEM 版专属参数**, 免费版安装器带 `/S` 只会弹报错框,
+`_install_npcap()` 拿到非零退出码报「安装返回错误码」, 一键安装必失败。
+
+- `_install_npcap()` 不再带 `/S`: 下载与完整性校验 (SHA256 基线 / Authenticode
+  签名) 逻辑不变, 校验通过后直接拉起**官方交互向导**, 用户点完
+  I Agree → Install → Finish 即装上。
+- 成败以向导退出后的 `_npcap_installed()` 实测为准, 安装器退出码**不作判据**
+  (NSIS 取消/失败码不统一; 向导已退出但没装上 → 如实报「向导被取消或安装
+  未成功」, 不假装成功)。
+- 等待上限: 安装器 300s → `NPCAP_INSTALL_TIMEOUT_S = 600` (向导由人工点击),
+  GUI 监督超时 480s → 900s。
+- 同步文案: 安装阶段提示「请在弹出的 Npcap 安装向导中点完 …」、GUI 初始/就绪
+  提示、`--install-npcap-once` 帮助、CLI `--install-npcap` 入口、装维速查手册。
+- 回归: `test_v1152_npcap_integrity.py` 新增三闸 (不得带 /S · 退出码不作判据 ·
+  向导退出未装上如实报失败), `test_gui_npcap_install.py` 阶段文案闸。
+
+## [1.29.3] - 2026-12-29
 
 ### Windows GUI 一键安装 Npcap 驱动
 
@@ -72,6 +93,8 @@ KDE/Wayland 实机 (2026-12-29) 仍复现「应用里只能打英文」:
   (实机 KDE/Wayland,`GDK_BACKEND=x11` 同应用环境)。测试
   `tests/test_v1292_ime_webview.py`(映射纯函数 + /proc 扫描失败安全 +
   显式设置尊重 + 两条启动路径的源码级接线闸)。
+
+## [1.29.2] - 2026-12-29
 
 ### 现场检测审核：外网测速与环回测速口径修正
 

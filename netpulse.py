@@ -3383,6 +3383,12 @@ NPCAP_INSTALL_URL = "https://npcap.com/dist/npcap-1.80.exe"
 NPCAP_SHA256 = "ac4f26d7d9f994d6f04141b2266f02682def51af63c09c96a7268552c94a6535"
 # 认可的签名者关键词 (Subject 里出现任一即认可; 全小写比较)
 NPCAP_SIGNER_KEYWORDS = ("nmap software llc",)
+# 免费版 Npcap 安装器**不支持静默安装** —— /S 是 Npcap OEM 版专属参数, 免费版
+# 带 /S 只会弹「仅 OEM 版支持静默安装」的报错 (v1.29.3 GUI 一键安装实机踩坑)。
+# 因此 _install_npcap 拉起的是**官方交互向导**, 完成耗时由用户点击决定, 等待
+# 上限放宽到 10 分钟; 成败以向导退出后的 `_npcap_installed()` 实测为准, 不信
+# 安装器退出码 (NSIS 的取消/失败码不统一, 装没装上只有系统里的驱动说了算)。
+NPCAP_INSTALL_TIMEOUT_S = 600
 
 
 def _file_sha256(path, chunk=1 << 16):
@@ -3450,10 +3456,10 @@ def _verify_authenticode_signer(path, keywords=None, timeout=45):
 
 
 def _install_npcap(progress_cb=None):
-    """下载并以静默方式安装 Npcap (需管理员权限)。返回 (ok, msg)。
+    """下载并拉起 Npcap 官方安装向导 (需管理员权限)。返回 (ok, msg)。
 
     progress_cb: 可选回调 progress_cb(stage), 在「开始下载」("download") 与
-      「开始静默安装」("install") 两个阶段触发 (GUI 一键安装进度展示用)。
+      「开始向导安装」("install") 两个阶段触发 (GUI 一键安装进度展示用)。
 
     v1.9.7 PR-3: 保留管理员守卫 (函数语义不变)。交互路径的「一键提权重启」
     在调用方 ensure_scapy 的失败分支里做 (_offer_elevation_relaunch)。
@@ -3465,6 +3471,13 @@ def _install_npcap(progress_cb=None):
       现改为: 唯一临时目录 + SHA256 基线钉死; 基线不命中时退到 Authenticode
       签名校验 (签名者须为 Nmap Software LLC)。两者都不通过 → **拒绝执行**,
       并给出手动下载链接兜底。
+
+    v1.29.3 实机反馈 (免费版不支持静默安装): 旧版带 /S 静默参数, 而静默安装是
+      Npcap OEM 版专属功能 —— 免费版安装器只弹「仅 OEM 版支持静默安装」报错,
+      一键安装必失败。现改为不带参数拉起**官方交互向导**, 用户点完
+      (I Agree → Install → Finish) 即装上; 向导退出后以 `_npcap_installed()`
+      的实测结果判成败 —— 安装器退出码不作判据 (NSIS 取消/失败码不统一,
+      用户取消向导也常有返回 0 的形态, 只有驱动目录/注册表说了算)。
     """
     if _npcap_installed():
         return True, "Npcap 已安装"
@@ -3507,12 +3520,20 @@ def _install_npcap(progress_cb=None):
                     progress_cb("install")
                 except Exception:
                     pass
-            proc = subprocess.run([tmp, "/S"], capture_output=True, text=True, timeout=300)
+            # 不带 /S: 静默安装是 Npcap OEM 版专属参数, 免费版只认交互向导
+            subprocess.run([tmp], capture_output=True, text=True,
+                           timeout=NPCAP_INSTALL_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            return False, ("等待 Npcap 安装向导超时（向导已关闭）。"
+                           "请重新安装并在向导中点完 I Agree → Install → Finish，"
+                           "或手动下载: https://npcap.com/#download")
         except Exception as e:
             return False, f"Npcap 安装异常: {e}"
-        if proc.returncode != 0:
-            return False, f"Npcap 安装返回错误码 {proc.returncode}"
-        return True, "Npcap 安装完成 (可能需要重启后生效)"
+        if _npcap_installed():
+            return True, "Npcap 安装完成 (可能需要重启后生效)"
+        return False, ("Npcap 安装向导已退出，但未检测到驱动装上（向导被取消或"
+                       "安装未成功）。可重新安装并点完向导，"
+                       "或手动下载: https://npcap.com/#download")
     finally:
         # 装完即清 (安装器自解包子进程可能还占着文件 → ignore_errors 兜住)
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -3531,7 +3552,8 @@ def _run_install_npcap_entry():
     if not _is_admin():
         print(_c("  ✘ --install-npcap 需要管理员权限 (请以管理员身份运行)", C_RED))
         return
-    print(_c("  正在安装 Npcap 抓包驱动...", C_GRAY))
+    print(_c("  正在下载 Npcap 抓包驱动 (免费版不支持静默安装, 下载完会弹出"
+             "官方安装向导, 请在向导中点完安装)...", C_GRAY))
     ok, msg = _install_npcap()
     if ok:
         print(_c(f"  ✓ {msg}", C_GREEN))
@@ -3542,7 +3564,10 @@ def _run_install_npcap_entry():
 # ── GUI 一键安装 Npcap (含非管理员 UAC 一次性子进程提权) ──
 # 设计要点:
 #  1. GUI 进程本身不重启: 非管理员时弹一次系统 UAC 框 (用户只需点「是」),
-#     拉起带 --install-npcap-once 的提权子进程, 静默装完即退出 (不进菜单/不弹黑窗)。
+#     拉起带 --install-npcap-once 的提权子进程; 子进程下载完**弹出 Npcap 官方
+#     安装向导**, 用户点完 (I Agree → Install → Finish) 即装上并退出 —— 免费版
+#     Npcap 不支持静默安装 (/S 是 OEM 版专属参数), 不进菜单/不弹控制台黑窗
+#     (SW_HIDE 只作用于我们自己的子进程, 向导自己的窗口照常显示)。
 #  2. 子进程与 GUI 进程经临时目录下的状态 JSON 文件通信, GUI 后台监督线程
 #     读文件同步进度, HTTP 接口立即返回、前端每 1.5s 轮询状态 (ShellExecuteW
 #     在 UAC 弹窗期间会阻塞, 绝不能放在 HTTP 处理线程里同步调)。
@@ -3551,7 +3576,7 @@ _NPCAP_GUI_LOCK = threading.Lock()
 _NPCAP_GUI_JOB = {"state": "idle", "msg": "", "job_id": "",
                   "started_at": 0.0, "status_file": ""}
 _NPCAP_GUI_TRACK = {"installed": None}
-_NPCAP_GUI_TIMEOUT_S = 480.0      # 覆盖 180s 下载超时 + 300s 安装超时
+_NPCAP_GUI_TIMEOUT_S = 900.0      # 覆盖 180s 下载超时 + 600s 向导等待 (人工点向导)
 
 
 def _npcap_supported_os():
@@ -3625,7 +3650,8 @@ def _npcap_exec_install(job_id, status_file, memory=True):
     try:
         def _cb(stage):
             text = ("正在从官网下载 Npcap 驱动（约 1.2 MB）…" if stage == "download"
-                    else "下载完成，正在静默安装驱动…")
+                    else "下载完成，请在弹出的 Npcap 安装向导中点完 "
+                         "「I Agree → Install → Finish」…")
             _npcap_job_publish(job_id, "running", text, status_file, memory)
         ok, msg = _install_npcap(progress_cb=_cb)
     except Exception as e:
@@ -3710,7 +3736,7 @@ def _npcap_supervise_elevated(job_id, status_file):
         _npcap_job_publish(job_id, "fail", msg, status_file, memory=True)
         return
     _npcap_job_publish(job_id, "running",
-                       "授权成功，正在下载并安装驱动（约 1–2 分钟）…",
+                       "授权成功，正在下载驱动；随后请在弹出的安装向导中点完安装…",
                        status_file, memory=True)
     deadline = time.time() + _NPCAP_GUI_TIMEOUT_S
     last_sync = ""
@@ -3738,8 +3764,9 @@ def _npcap_supervise_elevated(job_id, status_file):
         if (_NPCAP_GUI_JOB.get("job_id") == job_id
                 and _NPCAP_GUI_JOB.get("state") == "running"):
             _NPCAP_GUI_JOB["state"] = "fail"
-            _NPCAP_GUI_JOB["msg"] = ("安装超时未完成，请检查网络后重试，"
-                                     "或到 https://npcap.com 手动下载安装")
+            _NPCAP_GUI_JOB["msg"] = ("安装超时未完成。若 Npcap 安装向导还开着，"
+                                     "点完 Finish 后状态会自动更新；"
+                                     "否则请重试或到 https://npcap.com 手动下载安装")
 
 
 def _npcap_gui_status_payload():
@@ -4051,7 +4078,8 @@ def ensure_scapy(auto_yes=False, mirror=None, force_non_tty=False,
         if _npcap_installed():
             print(_c("  ✓ Npcap 已安装", C_GREEN))
         else:
-            print(_c("  正在准备安装 Npcap 抓包驱动...", C_GRAY))
+            print(_c("  正在准备安装 Npcap 抓包驱动 (下载后会弹出官方安装向导, "
+                     "请在向导中点完安装)...", C_GRAY))
             ok2, msg2 = _install_npcap()
             if ok2:
                 print(_c("  ✓ " + msg2, C_GREEN))
@@ -4076,7 +4104,7 @@ def ensure_scapy(auto_yes=False, mirror=None, force_non_tty=False,
 # ============================================================
 
 APP_NAME = "NetPulse"
-APP_VERSION = "1.29.3"
+APP_VERSION = "1.29.4"
 # JSON 结果 Schema 版本 (对应 schema/netpulse-result-v{主.次}.json 文件)。
 # 唯一来源 — build_report / --json-schema / debug-bundle 三处统一消费。
 SCHEMA_VERSION = "1.2.0"
@@ -32214,7 +32242,9 @@ _GUI_JS = r"""(function () {
 
   // ── Npcap 驱动一键安装 (Windows 专属; 非 Windows 不显示) ──
   // 非管理员点击 → 服务端弹系统 UAC 授权框 (用户只点「是」) → 一次性子进程
-  // 自动下载静默安装。全程无需终端/命令行; 轮询由 running 状态自动启停。
+  // 自动下载并弹出 Npcap 官方安装向导 (免费版不支持静默安装, /S 是 OEM 版
+  // 专属参数), 用户点完向导即装好。全程无需终端/命令行; 轮询由 running 状态
+  // 自动启停。
   var npcapUi = { supported: null, installed: false,
                   job: { state: "idle", msg: "" },
                   timer: null, lastFetch: 0, inflight: false };
@@ -32259,14 +32289,14 @@ _GUI_JS = r"""(function () {
       title = "✓ Npcap 驱动已就绪";
       desc = "环回测速已可用，直接开始检测即可";
     } else if (running) {
-      title = "正在自动安装 Npcap 驱动…";
-      desc = msg || "请稍候，装好后会自动更新状态";
+      title = "正在安装 Npcap 驱动…";
+      desc = msg || "如弹出安装向导，请在向导中点完安装";
     } else if (st === "fail") {
       title = "Npcap 驱动还没装好";
       desc = msg;
     } else {
       title = "未安装 Npcap 驱动（环回测速需要）";
-      desc = "不装也能出报告，只是环回测速无法检测。点右侧按钮自动下载安装";
+      desc = "不装也能出报告，只是环回测速无法检测。点右侧按钮自动下载并弹出官方安装向导";
     }
     wrap.appendChild(el("div", "nt", title));
     if (desc) wrap.appendChild(el("div", "nd" + (st === "fail" ? " err" : ""), desc));
@@ -32300,7 +32330,7 @@ _GUI_JS = r"""(function () {
   function startNpcapInstall() {
     if (npcapBusy()) return;
     npcapUi.job = { state: "running",
-                    msg: "如弹出 Windows 授权窗口请点「是」；随后在后台自动下载安装" };
+                    msg: "如弹出 Windows 授权窗口请点「是」；下载完成后请在 Npcap 安装向导中点完安装" };
     npcapRenderAll();
     post(API.npcapInstall, {}).then(function (r) {
       if (!r || !r.ok) {
@@ -36505,8 +36535,9 @@ def main():
                         help="仅安装 Npcap 抓包驱动后进入菜单 (v1.9.7 PR-3; "
                              "自提权重启的落点 — 需管理员权限, 普通权限下仅提示)")
     parser.add_argument("--install-npcap-once", action="store_true",
-                        help="仅静默安装一次 Npcap 并立即退出 (GUI 一键安装/UAC "
-                             "提权子进程专用, 需管理员权限, 不进菜单)")
+                        help="仅安装一次 Npcap 并立即退出 (GUI 一键安装/UAC "
+                             "提权子进程专用, 需管理员权限, 不进菜单; 免费版 "
+                             "Npcap 无静默安装, 会弹出官方安装向导)")
     parser.add_argument("--npcap-status-file", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--npcap-job-id", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--no-scapy", action="store_true",

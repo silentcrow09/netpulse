@@ -79,15 +79,22 @@ class TestNpcapInstallUnit(unittest.TestCase):
                 fh.write(b"MZ")
             return True, ""
 
-        with mock.patch.object(np, "_npcap_installed", return_value=False), \
+        with mock.patch.object(np, "_npcap_installed",
+                               side_effect=[False, True]) as m_ins, \
              mock.patch.object(np, "_is_admin", return_value=True), \
              mock.patch.object(np, "_download_file", side_effect=fake_dl), \
              mock.patch.object(np, "_file_sha256", return_value=np.NPCAP_SHA256), \
              mock.patch.object(np.subprocess, "run",
-                               return_value=types.SimpleNamespace(returncode=0)):
+                               return_value=types.SimpleNamespace(returncode=0)) as m_run:
             ok, _ = np._install_npcap(progress_cb=stages.append)
         self.assertTrue(ok)
         self.assertEqual(stages, ["download", "install"])
+        # 成败以向导退出后的 _npcap_installed() 实测为准 (第 2 次调用)
+        self.assertEqual(2, m_ins.call_count)
+        # 免费版 Npcap 不支持 /S 静默安装 (OEM 专属参数) —— 不得再带任何参数
+        argv = m_run.call_args[0][0]
+        self.assertEqual(1, len(argv),
+                         "不得给免费版 Npcap 安装器传 /S, 须以交互向导方式拉起")
 
     def test_install_npcap_cleanup_on_progress_cb_exception(self):
         # progress_cb 抛错不能打断安装主流程
@@ -96,7 +103,7 @@ class TestNpcapInstallUnit(unittest.TestCase):
                 fh.write(b"MZ")
             return True, ""
 
-        with mock.patch.object(np, "_npcap_installed", return_value=False), \
+        with mock.patch.object(np, "_npcap_installed", side_effect=[False, True]), \
              mock.patch.object(np, "_is_admin", return_value=True), \
              mock.patch.object(np, "_download_file", side_effect=fake_dl), \
              mock.patch.object(np, "_file_sha256", return_value=np.NPCAP_SHA256), \
@@ -105,6 +112,25 @@ class TestNpcapInstallUnit(unittest.TestCase):
             ok, _ = np._install_npcap(
                 progress_cb=lambda s: (_ for _ in ()).throw(RuntimeError("boom")))
         self.assertTrue(ok)
+
+    def test_exec_install_stage_text_mentions_wizard(self):
+        # 免费版 Npcap 无静默安装: 安装阶段提示必须说明要在弹出的向导里完成
+        msgs = []
+
+        def fake_install(progress_cb=None):
+            progress_cb("download")
+            progress_cb("install")
+            return True, "Npcap 安装完成"
+
+        with mock.patch.object(np, "_install_npcap", side_effect=fake_install), \
+             mock.patch.object(np, "_npcap_job_publish",
+                               side_effect=lambda *a, **k: msgs.append(a)):
+            ok = np._npcap_exec_install("j-wiz", "", memory=False)
+        self.assertTrue(ok)
+        texts = [a[2] for a in msgs if len(a) >= 3]
+        install_stage = [t for t in texts if "向导" in t]
+        self.assertTrue(install_stage,
+                        "安装阶段提示必须说明要在弹出的官方向导中点完安装")
 
     def test_once_requires_admin_and_writes_file(self):
         with mock.patch.object(np, "_npcap_supported_os", return_value=True), \

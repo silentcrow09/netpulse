@@ -18,6 +18,9 @@
   - 基线不命中时退到 Authenticode 签名校验 (签名者须为 Nmap Software LLC)
   - 两者都不通过 → **拒绝执行**, 并给手动下载链接兜底
   - 装完即清临时目录
+  - v1.29.3 追加 (免费版不支持静默安装): 不再带 /S —— 那是 Npcap OEM 版专属
+    参数, 免费版带 /S 只弹报错框; 改为拉起官方交互向导, 成败以向导退出后的
+    `_npcap_installed()` 实测为准 (退出码不作判据)
 
 跑用: cd 到项目根目录, `py -3.13 tests/test_v1152_npcap_integrity.py`
 """
@@ -43,10 +46,12 @@ class _RunRecorder:
     """代替 subprocess.run, 分流「签名校验」与「执行安装器」两类调用。"""
 
     def __init__(self, sign_status="Valid",
-                 subject="CN=Nmap Software LLC, O=Nmap Software LLC, L=Beaverton, C=US"):
+                 subject="CN=Nmap Software LLC, O=Nmap Software LLC, L=Beaverton, C=US",
+                 installer_returncode=0):
         self.calls = []          # [(argv, kwargs)]
         self.sign_status = sign_status
         self.subject = subject
+        self.installer_returncode = installer_returncode
 
     def __call__(self, argv, **kw):
         argv = list(argv) if isinstance(argv, (list, tuple)) else [str(argv)]
@@ -59,7 +64,7 @@ class _RunRecorder:
                 out += "SUBJECT=%s\n" % self.subject
             return mock.Mock(returncode=0, stdout=out, stderr="")
         # 执行安装器 (真实场景是 .exe)
-        return mock.Mock(returncode=0, stdout="", stderr="")
+        return mock.Mock(returncode=self.installer_returncode, stdout="", stderr="")
 
     @property
     def installer_calls(self):
@@ -81,8 +86,13 @@ class TestNpcapInstallIntegrity(unittest.TestCase):
     """Npcap 安装器: 校验不通过就不许执行。"""
 
     def _install(self, recorder, payload=_PAYLOAD, sha_value=None, is_admin=True,
-                 download_ok=True):
-        """跑一次 _install_npcap, 返回 (返回值, 下载目标路径列表, recorder)。"""
+                 download_ok=True, installed_after=True):
+        """跑一次 _install_npcap, 返回 (返回值, 下载目标路径列表, stdout)。
+
+        installed_after: 安装器 (向导) 退出后系统里是否真的装上了 Npcap ——
+        v1.29.3 起 `_install_npcap` 以向导退出后的 `_npcap_installed()` 实测
+        判成败 (用户点完向导 = True; 取消/未点完/安装被拦 = False)。
+        """
         dests = []
 
         def _fake_download(url, dest, timeout=180):
@@ -94,8 +104,12 @@ class TestNpcapInstallIntegrity(unittest.TestCase):
                 f.write(payload)
             return True, ""
 
+        def _installed():
+            # 向导没跑到之前必然是「未安装」(第一次调用是安装前的短路检查)
+            return bool(recorder.installer_calls) and installed_after
+
         patches = [
-            mock.patch.object(N, "_npcap_installed", return_value=False),
+            mock.patch.object(N, "_npcap_installed", side_effect=_installed),
             mock.patch.object(N, "_is_admin", return_value=is_admin),
             mock.patch.object(N, "_download_file", side_effect=_fake_download),
             mock.patch("netpulse.subprocess.run", side_effect=recorder),
@@ -183,7 +197,34 @@ class TestNpcapInstallIntegrity(unittest.TestCase):
         self.assertTrue(ret[0], "哈希命中内置基线时应正常安装")
         self.assertEqual(1, len(rec.installer_calls))
         self.assertEqual([], rec.sign_calls, "哈希命中时不必再起 PowerShell 验签")
-        self.assertTrue(rec.installer_calls[0][1], "应带 /S 静默参数")
+
+    # ── v1.29.3 实机修复: 免费版安装器不得带 /S 静默参数 ──
+    def test_installer_runs_without_silent_flag(self):
+        """静默安装 (/S) 是 Npcap OEM 版专属功能 —— 免费版带 /S 只弹「仅 OEM
+        版支持静默安装」报错, 一键安装必失败。现必须以交互向导方式拉起。"""
+        rec = _RunRecorder()
+        self._install(rec, sha_value=_PAYLOAD_SHA)
+        self.assertEqual(1, len(rec.installer_calls))
+        argv, kw = rec.calls[0]
+        self.assertEqual([argv[0]], argv,
+                         "不得给免费版 Npcap 安装器传 /S (静默安装仅 OEM 版支持)")
+        self.assertTrue(kw, "安装器调用应保留超时等运行参数")
+
+    # ── v1.29.3 实机修复: 成败以向导退出后的实测为准, 不信安装器退出码 ──
+    def test_installed_reality_decides_success_not_exit_code(self):
+        """旧版只看 returncode==0 —— NSIS 取消/失败码不统一, 装没装上只有
+        `_npcap_installed()` 说了算。驱动实测已装上时退出码不作判据。"""
+        rec = _RunRecorder(installer_returncode=1)
+        ret, _, _ = self._install(rec, sha_value=_PAYLOAD_SHA)
+        self.assertTrue(ret[0], "驱动实测已装上时应判成功 (退出码不作判据)")
+
+    # ── v1.29.3 实机修复: 用户取消向导 / 安装未生效 → 如实报失败 ──
+    def test_wizard_without_installed_driver_reports_failure(self):
+        rec = _RunRecorder()
+        ret, _, _ = self._install(rec, sha_value=_PAYLOAD_SHA,
+                                  installed_after=False)
+        self.assertFalse(ret[0], "向导退出后实测未装上必须报失败")
+        self.assertIn("向导", ret[1], "失败文案应说明是向导安装流程没走完")
 
     # ── 正向回归: 下载失败不执行 ──
     def test_download_failure_blocks_execution(self):
