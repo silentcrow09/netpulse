@@ -1,10 +1,14 @@
 name: release
 
 # 触发条件：推送 v*.*.* 形式的 tag 时自动构建并发布 Release
+# 另可手动触发 (workflow_dispatch): 只跑构建与校验, **不发 Release** ——
+# 用来在打 tag 之前先验证产物 (v1.29.6 加: Linux 产物形态变更较大,
+# 容器环境与本机不同, 不想让「首次跑红 = tag 已发布」)。
 on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
 
 permissions:
   contents: write   # 允许创建/上传 Release 资源
@@ -144,6 +148,9 @@ jobs:
           }
 
       - name: 创建 Release 并上传
+        # 手动触发 (workflow_dispatch) 只跑构建与校验, 不发 Release ——
+        # 用来在打 tag 之前先验证产物。
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
@@ -177,26 +184,52 @@ jobs:
             完整变更见 [CHANGELOG.md](./CHANGELOG.md)。
 
   build-linux:
-    # Linux x64 发布产物 (v1.29.0): 与 Windows job 同 tag 发布, 资源合并进
-    # 同一个 Release。不含 pywebview — 运行时 GUI 三级降级链自动走
-    # Chromium --app / 默认浏览器; 需要原生 GTK 壳的用户用源码运行。
+    # Linux x64 发布产物 (v1.29.0; v1.29.6 改为**原生 GTK 窗口**形态)。
+    #
+    # **v1.29.6 的形态统一**: 此前本 job **不装 pywebview** → 官方 Linux 包的 GUI
+    # 退回 Chromium --app 浏览器窗口, 而本机 build_linux.sh 打出的含 pywebview
+    # (原生 GTK 窗口), Windows 包也是原生窗口 (WebView2) —— 同一个产品三种形态,
+    # 且**没有任何测试发现** (现有测试全是源码级, 产物的「装了什么」没人查)。
+    # 现在: ① 装 pywebview → 与 Windows/本机一致; ② 构建改为调用仓库里的
+    # build_linux.sh (官方与本地**同一入口**, 不再两处各写一份命令);
+    # ③ 构建环境换成 debian:13 容器 (= 开发机的发行版与 Python 3.13);
+    # ④ 加静态闸 (tests/_frozen_inspect.py) 断言产物里确实有原生壳与输入法修复。
+    #
     # needs: build — 两个 job 并发调 action-gh-release 写同一 Release 会竞态
     # (Linux 先建则 Windows 的自定义 body / release notes 不生效), 串行更稳。
     needs: build
     runs-on: ubuntu-latest
+    container:
+      # debian:13 = 开发机同发行版 (Python 3.13 + apt 的 PyGObject), 构建环境
+      # 与实机一致 → 形态与行为都可复现。容器里**不能**用 setup-python
+      # (它装在 runner 上而非容器内), 直接用容器自带的 python3。
+      image: debian:13
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: 设置 Python 3.13
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-
-      - name: 安装构建依赖
+      - name: 装系统依赖
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install "pyinstaller>=6.10" scapy
+          # python3-gi / gir1.2-webkit2-4.1 是**原生 GTK 窗口**的前提:
+          # pywebview 的 GTK 后端靠 PyGObject, WebKit2GTK 的 typelib 与共享库
+          # 不进包 (宿主提供), 缺了窗口起不来。
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git ca-certificates curl tar \
+            python3 python3-venv python3-pip \
+            python3-gi python3-gi-cairo libgtk-3-0 gir1.2-webkit2-4.1 \
+            python3-scapy
+          python3 -V
+
+      - name: 装 pip 依赖 (venv --system-site-packages)
+        run: |
+          # --system-site-packages: 复用 apt 装的 PyGObject —— 它是 C 扩展,
+          # 必须与解释器同版本 (系统 python3), 不能从 pip 装 (PyPI 上 PyGObject
+          # **没有** linux wheel, 只能源码编译)。venv 隔离其余 pip 包。
+          python3 -m venv --system-site-packages .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install "pyinstaller>=6.10" "pywebview>=5.0"
+          .venv/bin/python -c "import gi, webview; print('gi+pywebview 就位')"
 
       - name: 下载 Ookla Speedtest CLI (linux64)
         run: |
@@ -206,36 +239,33 @@ jobs:
           curl -fsSL -o /tmp/ookla.tgz \
             "https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-x86_64.tgz"
           tar -xzf /tmp/ookla.tgz -C speedtest speedtest
-          test -x speedtest/speedtest
+          chmod +x speedtest/speedtest
           echo "speedtest 就绪: $(wc -c < speedtest/speedtest) bytes"
 
-      - name: PyInstaller 打包 (linux x64)
+      - name: 构建 (调用仓库里的 build_linux.sh)
         env:
           # 无 GPU/DRM 的 runner 上 matplotlib backend 自动探测会卡死
           # (Trying determine the default backend → MESA/EGL 阻塞);
           # NetPulse 不依赖 matplotlib 渲染, 强制 Agg 无头后端即可。
           MPLBACKEND: Agg
-        run: |
-          # --specpath 会把 --add-data 相对路径的解析基准改成 spec 所在目录
-          # (build_exe.ps1 同坑, 见 AGENTS.md「--specpath build」节): 相对路径
-          # 会被解析成 build/pyi-linux/netpulse.ico → 找不到文件直接退出 1。
-          # v1.29.2/v1.29.3 的 build-linux 三连挂皆因此。与 Windows 本地脚本
-          # 同一修法: 路径一律写绝对。
-          ROOT="$(pwd)"
-          python -m PyInstaller --onefile --clean -y \
-            --name NetPulse-linux-x64 \
-            --distpath dist \
-            --workpath build/pyi-linux \
-            --specpath build/pyi-linux \
-            --add-data "$ROOT/netpulse.ico:." \
-            --add-data "$ROOT/speedtest/speedtest:speedtest" \
-            "$ROOT/netpulse.py"
+          PY: .venv/bin/python
+        run: bash build_linux.sh
 
-      - name: 校验产物
+      - name: 校验产物 (可执行 + 原生壳 + 输入法修复在包内)
         run: |
           test -x dist/NetPulse-linux-x64
           ./dist/NetPulse-linux-x64 --list --no-update-check > /dev/null
           echo "NetPulse-linux-x64 大小: $(du -h dist/NetPulse-linux-x64 | cut -f1)"
+          # 静态闸: 断言产物里确实有原生 GTK 壳 (Gtk typelib + libgtk + pywebview)
+          # 与 v1.29.5 的输入法修复 —— 形态回退或修复丢失, 这里直接红。
+          .venv/bin/python tests/_frozen_inspect.py dist/NetPulse-linux-x64
+
+      - name: 输入法修复的行为级回归 (真 GTK3)
+        run: |
+          # tests/test_v1295_ime_frozen.py 的行为级用例在真 GTK3 上验证
+          # 「模拟冻结环境 → 补设 GTK_IM_MODULE → 解析回对应模块」。
+          # 需要 PyGObject + GTK3 (本 job 已装)。不需要显示器。
+          .venv/bin/python tests/test_v1295_ime_frozen.py
 
       - name: 计算 SHA256
         run: |
@@ -245,6 +275,9 @@ jobs:
           echo "linux hash: $hash"
 
       - name: 创建 Release 并上传 (Linux 资源)
+        # 手动触发 (workflow_dispatch) 只跑构建与校验, 不发 Release ——
+        # 用来在打 tag 之前先验证 Linux 产物。
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: false

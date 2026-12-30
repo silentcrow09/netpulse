@@ -342,6 +342,27 @@
   火忘式，不碰「调度回 UI 线程 + 等信号量」那批 API）；**真退出唯一入口是
   托盘「退出」**，忙态复用 `_ask_and_maybe_close`，不许另写确认。测试
   `tests/test_v1293_tray.py`。
+- **Linux 构建入口唯一，且产物形态必须与官方一致（v1.29.6）**：
+  `build_linux.sh` 是 Linux 产物的**唯一**构建入口 —— 官方 Release 的
+  build-linux job 直接调用它，**不再在 workflow 里内联另一份 PyInstaller 命令**
+  （v1.29.6 前两份命令各写一份 → 漂移成「官方包没装 pywebview = 浏览器窗口形态，
+  本机装了 = 原生 GTK 窗口」，且**没有任何测试发现**：测试全是源码级，产物的
+  「装了什么」没人查）。改构建命令只改 `build_linux.sh` 一处。
+  - **形态闸**：产物必须含 `Gtk-3.0.typelib` + `libgtk-3.so.0` + `webview/js/*`
+    + 主脚本里的 `_gui_linux_gtk_hook_env`，由 `tests/_frozen_inspect.py` 断言
+    （CI 里跑）。**形态回退或 v1.29.5 的输入法修复丢失 → CI 直接红**。
+  - **构建环境 = 实机环境**：CI 用 `debian:13` 容器（= 开发机同发行版同
+    Python 3.13）。**PyGObject 在 PyPI 上没有任何 linux wheel** → 只能源码编译
+    （脆）；容器里用 apt 的 `python3-gi` + `venv --system-site-packages` 装
+    pywebview/pyinstaller，版本天然匹配。**容器里不能用 `setup-python`**（它装在
+    runner 上而非容器内）。
+  - **运行依赖**：产物内含 GTK3 及其 typelib，但 **WebKit2GTK 的 typelib 与共享库
+    来自宿主机**（文件名是 `WebKit2-4.1.typelib`，不是 `WebKit-4.1`）→ 目标机
+    需装 `gir1.2-webkit2-4.1`。**不要**把它打进包：+30MB 且 glibc 耦合，换发行版
+    即坏。
+  - **speedtest 打包判据用 ELF 魔数**，不用「文件存在」：本地 `speedtest/` 里可能
+    躺着 `#!/bin/sh; exit 0` 的占位脚本，打进产物 → 测速拿到什么都不做的二进制，
+    误报成「网络问题」。
 - **PyInstaller GTK 钩子会架空 GTK 输入法（v1.29.5，仅 Linux 冻结包）**：
   `pyi_rth_gtk` 在冻结进程里设 `GTK_EXE_PREFIX=_MEIPASS`，GTK3 据此去
   `<_MEIPASS>/lib/gtk-3.0/3.0.0/immodules.cache` 找输入法模块表（包里没有）→
@@ -882,6 +903,10 @@ RFC 3849 文档前缀、假 hostname/GUID）；真实抓包或含隐私的本地
   国内用户永远检查不到新版本）+ README 头部；然后 tag + 双 remote 推送
   （**推 tag 到 `github` remote 会自动触发 Actions 出 Release**，见
   「发版流程（GitHub Actions 自动出包）」节）
+- **发版前可先验证（v1.29.6）**：workflow 有 `workflow_dispatch` → 手动触发
+  只跑构建与校验、**不发 Release**（发布步骤带
+  `if: startsWith(github.ref, 'refs/tags/')`）。**Linux 产物形态变更较大时，
+  先手动触发跑绿，再打 tag** —— 避免「首次跑红 = tag 已发布」而要追加版本号重发。
 - **自动检查更新 (v1.12.0)**：`_start_update_check()` 在 main() 参数解析
   后开 daemon 线程（**不阻塞启动**，失败静默）；双源
   `UPDATE_CHECK_API`(GitHub Releases) → `UPDATE_CHECK_FALLBACK`(jsDelivr

@@ -1,6 +1,6 @@
 # NetPulse
 
-> 单文件 Windows / Linux 网络诊断工具（命令行 + 桌面窗口）· 内置 24 项诊断模块 · v1.29.5
+> 单文件 Windows / Linux 网络诊断工具（命令行 + 桌面窗口）· 内置 24 项诊断模块 · v1.29.6
 
 [![GitHub release](https://img.shields.io/github/v/release/silentcrow09/netpulse)](https://github.com/silentcrow09/netpulse/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
@@ -13,6 +13,19 @@
 直接下载 `NetPulse.exe`（约 43 MB，单文件可执行，免安装；v1.28.0 桌面窗口壳 WebView2 使体积增加），双击即可运行。老机器 / 32 位系统下 `NetPulse_x86.exe`（约 13 MB，最后一个支持 Win7 的版本）同样在 Releases 里。
 
 > SHA256 见 [Releases 页面](https://github.com/silentcrow09/netpulse/releases/latest)，下载后可对照 `*.sha256.txt` 校验。
+
+**Linux x64**：Releases 里的 `NetPulse-linux-x64`（约 110 MB，单文件，与 Windows 版同形态 —— 原生桌面窗口，非浏览器窗口）。桌面环境需 GTK3 与 WebKit2GTK：
+
+```bash
+# Debian / Ubuntu
+sudo apt install python3-gi libgtk-3-0 gir1.2-webkit2-4.1 libwebkit2gtk-4.1-0
+```
+
+装到本机（改名后 `netpulse --gui` 即可启动）：
+
+```bash
+install -m 755 NetPulse-linux-x64 ~/.local/bin/netpulse
+```
 
 NetPulse 是一个面向 Windows 平台的便携网络诊断工具。**单个 `netpulse.py` 文件即可运行**（核心功能仅依赖 Python 标准库），覆盖局域网、网关、DNS、外网、WiFi、测速、TCP、路由等常见排障场景，并可将结果导出为 HTML / JSON 报告（HTML 支持浏览器打印/另存为 PDF）。
 

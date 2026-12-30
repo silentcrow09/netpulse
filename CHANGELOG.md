@@ -5,6 +5,52 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.29.6] - 2026-12-30
+
+### 修复: 官方 Linux 包与本机形态不一致 — 统一为原生 GTK 窗口
+
+用户反馈「官方的 Linux 跟我的不是同一个形态」。核查属实, 且比预想的更糟:
+**同一个产品三种形态**, 而**没有任何测试发现**:
+
+| 产物 | GUI 形态 | 原因 |
+|---|---|---|
+| Windows 官方包 | 原生窗口 (WebView2) | build job 装了 `pywebview>=5.0` |
+| Linux 官方包 | **浏览器窗口** (Chromium `--app`) | build-linux job **没装 pywebview** |
+| 本机 `build_linux.sh` | 原生窗口 (GTK/WebKitGTK) | 装了 pywebview |
+
+- **根因**: `.github/workflows/release.yml` 的 build-linux job **在 workflow 里内联了
+  自己的 PyInstaller 命令**, 与仓库里的 `build_linux.sh` 两处各写一份 → 必然漂移。
+  两份命令一多一少地差在「装不装 pywebview」上, 于是官方包少了原生壳。
+  v1.29.2~v1.29.5 的官方 Linux 包全是浏览器形态。
+- **修法**:
+  - **单一构建入口**: build-linux job 改为调用仓库里的 `build_linux.sh` ——
+    官方与本地跑**同一个脚本**, 形态统一从此是机制保证, 不靠人工同步两份命令;
+  - **装 pywebview**: 与 Windows job 一致 → Linux 官方包恢复原生 GTK 窗口;
+  - **构建环境 = 实机环境**: job 改用 `debian:13` 容器 (= 开发机同发行版同
+    Python 3.13)。此前是 `ubuntu-latest` + setup-python 3.13, 而 **PyGObject 在
+    PyPI 上没有任何 linux wheel** (实测最新版 3.58.2 无一个 linux wheel) → 只能
+    源码编译 (脆)。容器里用 apt 的 `python3-gi` (C 扩展必须与解释器同版本) +
+    `venv --system-site-packages` 装 pywebview/pyinstaller, 版本天然匹配;
+  - **静态闸** (新增 `tests/_frozen_inspect.py`): 断言产物里**确实有**
+    `Gtk-3.0.typelib` + `libgtk-3.so.0` + `webview/js/*` (原生壳) 与
+    `_gui_linux_gtk_hook_env` (v1.29.5 的输入法修复)。此前所有测试都是源码级,
+    **产物的「装了什么」没人查** —— 形态回退或修复丢失, 现在 CI 直接红。
+    该闸已双向验证: 对真产物全过, 对「无 pywebview 的包」明确报红并指出
+    「GUI 会退回浏览器窗口」;
+  - **行为级回归入 CI**: `tests/test_v1295_ime_frozen.py` 在真 GTK3 上验证
+    「模拟冻结环境 → 补设 GTK_IM_MODULE → 解析回对应模块」(不需要显示器);
+  - **workflow_dispatch**: 可手动触发只跑构建与校验、**不发 Release** ——
+    用来在打 tag 之前先验证产物 (Linux 产物形态变更较大, 不想让「首次跑红
+    = tag 已发布」)。
+- **构建脚本增强** (`build_linux.sh`): 产物名统一为 `NetPulse-linux-x64`;
+  依赖自检缺什么给**可执行的安装命令** (不是只报缺什么); speedtest 打包用
+  **ELF 魔数**判据 (本地 speedtest/ 里可能躺着 `#!/bin/sh; exit 0` 的占位脚本,
+  打进产物会让测速拿到一个什么都不做的二进制而误报「网络问题」)。
+- **运行依赖写明**: 产物内含 GTK3 及其 typelib, 但 **WebKit2GTK 的 typelib 与
+  共享库来自宿主机** → 目标机需装 `gir1.2-webkit2-4.1` (Debian/Ubuntu 一条命令,
+  见 README)。Ubuntu 22.04 及更早只有 webkit2gtk-4.0 → 那类机器只能走浏览器形态。
+- 产物体积: 36.8 MB → 约 110 MB (含 pywebview + GTK3 + typelib)。
+
 ## [1.29.5] - 2026-12-30
 
 ### 修复: Linux 冻结包输入法被 PyInstaller GTK 钩子架空 (实机 KDE/Wayland)
