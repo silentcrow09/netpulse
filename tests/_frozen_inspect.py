@@ -6,6 +6,15 @@ Chromium --app 浏览器窗口), 而本机 build_linux.sh 打出的含 pywebview
 窗口) —— 同一个产品两种形态, 而**没有任何测试发现**: 现有测试全是源码级,
 产物的「装了什么」没人查。本脚本把「产物里必须有什么」变成可断言的闸。
 
+**typecode 表** (PyInstaller `building/api.py` 的 xformdict, 别读错):
+  's' = PYSOURCE(脚本) · 'm' = PYMODULE(已编译模块) · 'b' = EXTENSION/BINARY
+  'z' = PYZ · **'x' = DATA(数据文件, 已打进产物)** · 'd' = DEPENDENCY
+  · 'Z' = ZIPFILE
+  —— **'x' 是 DATA, 不是「被排除」**。pywebview 的 js、gi 的 typelib 这类纯数据
+  文件在 TOC 里就是 'x', 且**确实在产物里**。曾把 'x' 当成 excluded, 一路误判成
+  「官方包没打包 webview 的 js / 官方包不是原生窗口」, 白折腾三轮 (2026-12-30)。
+  判「有没有」要看条目在不在 TOC 里, 不是看 typecode。
+
 检查项:
   1. **原生 GTK 壳**: 包内含 Gtk-3.0.typelib + libgtk-3.so.0 + pywebview 的 js
      (三者齐 = 原生窗口形态; 缺任一 = 退回浏览器形态)
@@ -22,6 +31,11 @@ import sys
 import zlib
 
 MAGIC = b"MEI\014\013\012\013\016"
+
+# typecode → 人话 (只用于展示; 「有没有」的判据是条目在不在 TOC 里)
+TYPE_NAMES = {b"s": "脚本", b"s1": "脚本", b"s2": "脚本", b"m": "模块",
+              b"b": "二进制", b"x": "数据(DATA, 已打包)", b"d": "依赖",
+              b"z": "PYZ", b"Z": "ZIP", b"a": "PKG", b"n": "符号链接"}
 
 # 产物里必须有的东西 (原生 GTK 窗口形态)
 REQUIRED_FILES = (
@@ -48,25 +62,25 @@ def _entries(blob):
     out = []
     p = 0
     while p + 18 <= len(data):
-        es, ep, cs, us, cf, _ct = struct.unpack("!iIIIBc", data[p:p + 18])
+        es, ep, cs, us, cf, ct = struct.unpack("!iIIIBc", data[p:p + 18])
         if es <= 0 or p + es > len(data):
             break
         out.append((data[p + 18:p + es].rstrip(b"\0").decode("utf-8", "replace"),
-                    ep, cs, us, cf))
+                    ep, cs, us, cf, ct))
         p += es
     return overlay, out
 
 
 def _script_bytes(blob, overlay, entries):
-    """取主脚本 (type 's' 里最大的那个) 的解压后字节。"""
+    """取主脚本 (entry 名 'netpulse') 的解压后字节。"""
     best = None
-    for name, ep, cs, us, cf in entries:
+    for name, ep, cs, us, cf, _ct in entries:
         if name in ("netpulse", "NetPulse", "__main__"):
             best = (ep, cs, cf)
             break
     if best is None:
         # 退化: 取所有 script 型里最大的
-        cands = [(us, ep, cs, cf) for n, ep, cs, us, cf in entries
+        cands = [(us, ep, cs, cf) for n, ep, cs, us, cf, _ct in entries
                  if n.endswith(".py") or n in ("netpulse",)]
         if not cands:
             return None
@@ -89,19 +103,26 @@ def main():
         return 1
     blob = open(path, "rb").read()
     overlay, entries = _entries(blob)
-    names = {n for n, _ep, _cs, _us, _cf in entries}
 
     ok = True
     print("产物: %s (%.1f MB, %d 个归档条目)" % (
         path, len(blob) / 1048576.0, len(entries)))
     print("── 原生 GTK 窗口形态 ──")
     for want in REQUIRED_FILES:
-        hit = want in names
-        ok = ok and hit
-        print("  %s %s" % ("✓" if hit else "✗ 缺", want))
-    if not any(n.startswith("webview/") for n in names):
+        hit = None
+        for n, _ep, _cs, _us, _cf, ct in entries:
+            if want.lower() == n.lower():
+                hit = ct
+                break
+        if hit is None:
+            ok = False
+            print("  ✗ 缺 %s (TOC 里没有这个条目 → 确实没进产物)" % want)
+        else:
+            print("  ✓ %s (%s)" % (want, TYPE_NAMES.get(hit, hit.decode())))
+    if not any(n.startswith("webview/") for n, _e, _c, _u, _f, _t in entries):
         ok = False
-        print("  ✗ 缺 webview/* —— 包内无 pywebview, GUI 会退回浏览器窗口")
+        print("  ✗ 缺 webview/* —— 包内无 pywebview 的实际内容, "
+              "GUI 会退回浏览器窗口")
 
     print("── 输入法修复在包内 ──")
     script = _script_bytes(blob, overlay, entries)
@@ -112,7 +133,7 @@ def main():
         for want in REQUIRED_SCRIPT_STRINGS:
             hit = want.encode() in script
             ok = ok and hit
-            print("  %s %s" % ("✓" if hit else "✗ 缺", want))
+            print("  %s %s" % ("✓ 有" if hit else "✗ 缺", want))
 
     print("── 结论: %s ──" % ("全部通过" if ok else "有缺项"))
     return 0 if ok else 1
