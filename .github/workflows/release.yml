@@ -216,14 +216,20 @@ jobs:
           # NetPulse 不依赖 matplotlib 渲染, 强制 Agg 无头后端即可。
           MPLBACKEND: Agg
         run: |
+          # --specpath 会把 --add-data 相对路径的解析基准改成 spec 所在目录
+          # (build_exe.ps1 同坑, 见 AGENTS.md「--specpath build」节): 相对路径
+          # 会被解析成 build/pyi-linux/netpulse.ico → 找不到文件直接退出 1。
+          # v1.29.2/v1.29.3 的 build-linux 三连挂皆因此。与 Windows 本地脚本
+          # 同一修法: 路径一律写绝对。
+          ROOT="$(pwd)"
           python -m PyInstaller --onefile --clean -y \
             --name NetPulse-linux-x64 \
             --distpath dist \
             --workpath build/pyi-linux \
             --specpath build/pyi-linux \
-            --add-data "netpulse.ico:." \
-            --add-data "speedtest/speedtest:speedtest" \
-            netpulse.py
+            --add-data "$ROOT/netpulse.ico:." \
+            --add-data "$ROOT/speedtest/speedtest:speedtest" \
+            "$ROOT/netpulse.py"
 
       - name: 校验产物
         run: |
