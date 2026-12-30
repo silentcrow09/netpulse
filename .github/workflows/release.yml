@@ -228,7 +228,11 @@ jobs:
           # --break-system-packages)。
           # PyGObject 用 **apt 的** python3-gi —— 它是 C 扩展, 必须与解释器同版本,
           # 不能从 pip 装 (PyPI 上 PyGObject **没有** linux wheel, 只能源码编译)。
-          python3 -m pip install --break-system-packages --upgrade pip
+          #
+          # **不要 `pip install --upgrade pip`**: Debian 的 pip 是系统包, 没有
+          # RECORD 文件, pip 卸不掉它 → `error: uninstall-no-record-file` 退出 1
+          # (v1.29.6 的 build-linux 就死在这步)。Debian 13 自带的 pip 25.1.1
+          # 本就够新, 不用升级。
           python3 -m pip install --break-system-packages "pyinstaller>=6.10" "pywebview>=5.0"
           python3 -c "import gi, webview; print('gi+pywebview 就位')"
 

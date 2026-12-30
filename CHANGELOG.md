@@ -5,6 +5,22 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.29.7] - 2026-12-30
+
+### 修复: Linux 构建死在 `pip install --upgrade pip` (v1.29.6 未产出 Linux 包)
+
+v1.29.6 改了 Linux job (debian:13 容器 + 装 pywebview), 但 build-linux job 在
+「装 pip 依赖」这一步就退出了, **该版本的 Release 里没有 Linux 产物**。
+
+- **根因**: `python3 -m pip install --upgrade pip` 要把 Debian 的 pip 25.1.1 换成
+  PyPI 的新版, 但 Debian 的 pip 是**系统包** (没有 RECORD 文件) → pip 卸不掉它 →
+  `error: uninstall-no-record-file` 退出 1。
+- **修法**: 去掉 `--upgrade pip` —— Debian 13 自带的 pip 25.1.1 本就够新,
+  升级它没有任何好处, 只有风险 (与 v1.29.4 踩的「--specpath 把相对路径基准
+  改掉」同类: **别动系统包管理器装的东西**)。
+- 容器环境已逐项核对与开发机一致: Debian 13 / Python 3.13.5 / PyGObject 3.50.0 /
+  gir1.2-webkit2-4.1 2.54.5 / libgtk-3 3.24.49 —— 容器选型本身没问题。
+
 ## [1.29.6] - 2026-12-30
 
 ### 修复: 官方 Linux 包与本机形态不一致 — 统一为原生 GTK 窗口
@@ -51,6 +67,8 @@
   共享库来自宿主机** → 目标机需装 `gir1.2-webkit2-4.1` (Debian/Ubuntu 一条命令,
   见 README)。Ubuntu 22.04 及更早只有 webkit2gtk-4.0 → 那类机器只能走浏览器形态。
 - 产物体积: 36.8 MB → 约 110 MB (含 pywebview + GTK3 + typelib)。
+- ⚠️ **该版本的 Release 里没有 Linux 产物**: build-linux job 死在「装 pip 依赖」
+  (见 1.29.7)。Windows 资源正常。**Linux 产物自 1.29.7 起才是原生窗口形态**。
 
 ## [1.29.5] - 2026-12-30
 

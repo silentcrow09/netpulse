@@ -357,6 +357,14 @@
     pywebview/pyinstaller，版本天然匹配。**不建 venv**（Debian 的 venv 要额外的
     `python3-venv` 包，多一个失败点；容器一次性，污染系统 site-packages 无所谓）。
     **容器里不能用 `setup-python`**（它装在 runner 上而非容器内）。
+  - **别动系统包管理器装的东西**（v1.29.7 的教训）：容器里
+    `pip install --upgrade pip` 想把 Debian 的 pip 25.1.1 换成 PyPI 的新版，
+    而 Debian 的 pip 是**系统包**（没有 RECORD 文件）→ pip 卸不掉它 →
+    `error: uninstall-no-record-file` 退出 1 → v1.29.6 的 build-linux 就死在这步，
+    **该版本没产出 Linux 包**。Debian 13 自带的 pip 本就够新，不用升级。
+    同类坑：`--specpath` 改相对路径基准（v1.29.4）。
+  - **tag 不可改**：改了 workflow 配置就必须发新版本号（v1.29.6 → v1.29.7）——
+    `Re-run failed jobs` 重跑的是**原 SHA 的 workflow 文件**，改了也不生效。
   - **运行依赖**：产物内含 GTK3 及其 typelib，但 **WebKit2GTK 的 typelib 与共享库
     来自宿主机**（文件名是 `WebKit2-4.1.typelib`，不是 `WebKit-4.1`）→ 目标机
     需装 `gir1.2-webkit2-4.1`。**不要**把它打进包：+30MB 且 glibc 耦合，换发行版
