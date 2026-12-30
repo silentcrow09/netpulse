@@ -4104,7 +4104,7 @@ def ensure_scapy(auto_yes=False, mirror=None, force_non_tty=False,
 # ============================================================
 
 APP_NAME = "NetPulse"
-APP_VERSION = "1.29.4"
+APP_VERSION = "1.29.5"
 # JSON 结果 Schema 版本 (对应 schema/netpulse-result-v{主.次}.json 文件)。
 # 唯一来源 — build_report / --json-schema / debug-bundle 三处统一消费。
 SCHEMA_VERSION = "1.2.0"
@@ -35628,6 +35628,64 @@ def _gui_linux_ime_running():
     return running
 
 
+# 各发行版 GTK3 的 immodules.cache 所在 libdir (按优先级; 3.0.0 是 GTK3 全系的
+# 二进制版本号)。Debian/Ubuntu 是多架构元组目录, Fedora/openSUSE 是 lib64,
+# Arch 等是扁平的 lib。包内 libgtk-3 带的是**构建机**的编译期路径, 换发行版
+# 对不上 —— 所以按宿主机的真实落点显式指过去。
+_GTK_IMMODULES_CACHE_DIRS = ("/usr/lib/x86_64-linux-gnu", "/usr/lib64",
+                             "/usr/lib")
+_GTK_IMMODULES_CACHE_REL = os.path.join("gtk-3.0", "3.0.0", "immodules.cache")
+
+
+def _gui_linux_gtk_hook_fix(env, meipass, exists=None):
+    """冻结进程里抵消 PyInstaller GTK 钩子的环境修正 (纯函数, 不碰 os.environ)。
+
+    **根因 (实机 KDE/Wayland, 2026-12-30)**: PyInstaller 的运行时钩子
+    `pyi_rth_gtk` 在**冻结进程**里无条件设 `GTK_EXE_PREFIX = _MEIPASS`。GTK3 用
+    这个变量拼输入法模块表的路径 —— `<GTK_EXE_PREFIX>/lib/gtk-3.0/3.0.0/
+    immodules.cache`, 而包里只有 lib/gdk-pixbuf、没有 lib/gtk-3.0 → 该文件不存在
+    (strace 实证: `_MEIPASS/lib/gtk-3.0/3.0.0/immodules.cache` ENOENT) → **模块表
+    为空** → `GTK_IM_MODULE` 设成 fcitx5 也解析不到, `get_context_id()` 退到
+    `gtk-im-context-simple`, 一个 IM 模块都不加载 (fcitx5 / xim / ibus 全没有)。
+    v1.29.3 的补设因此只对**非冻结**的源码运行生效 (源码运行没有这个钩子,
+    「实测切到 fcitx5」在冻结包上不可能出现)。
+
+    **修法**: ① 钩子写入的值与 `_MEIPASS` 逐字相等才删 —— 这是钩子的签名,
+    用户自己设的 `GTK_EXE_PREFIX` 不是这个值, 尊重不动; ② 用户没设
+    `GTK_IM_MODULE_FILE` 时, 按候选目录找宿主机自己的模块表并显式指过去 ——
+    这是 GTK 的第一优先级查找项, 与 GTK_EXE_PREFIX / 编译期路径都无关。
+    把 GTK_EXE_PREFIX 改成 `/usr` 或 `/` 没用 (Debian 真实目录是
+    /usr/lib/x86_64-linux-gnu)。
+
+    返回 {键: 值}, 值为 None 表示应从环境删除; 空 dict = 无需修正。
+    """
+    if not meipass:
+        return {}    # 非冻结运行: 没有钩子, 不动环境
+    if exists is None:
+        exists = os.path.isfile
+    fix = {}
+    if env.get("GTK_EXE_PREFIX") == meipass:
+        fix["GTK_EXE_PREFIX"] = None
+    if "GTK_IM_MODULE_FILE" not in env:
+        for d in _GTK_IMMODULES_CACHE_DIRS:
+            path = os.path.join(d, _GTK_IMMODULES_CACHE_REL)
+            if exists(path):
+                fix["GTK_IM_MODULE_FILE"] = path
+                break
+    return fix
+
+
+def _gui_linux_gtk_hook_env():
+    """把 `_gui_linux_gtk_hook_fix` 的修正应用到本进程环境 (只动本进程)。"""
+    fix = _gui_linux_gtk_hook_fix(os.environ,
+                                  getattr(sys, "_MEIPASS", None))
+    for key, val in fix.items():
+        if val is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = val
+
+
 def _gui_linux_ime_env():
     """pywebview/WebKitGTK 主窗口的中文输入法环境 (v1.29.2 追补)。
 
@@ -35653,9 +35711,17 @@ def _gui_linux_ime_env():
     Chromium 降级路径同样消费 GTK_IM_MODULE (X11 下走 GTK IM 模块), 一并
     调用。QT_IM_MODULE 故意不补: pywebview GTK 后端只读 GTK 侧; Qt 应用
     由桌面 (KDE/GNOME) 负责设置。
+
+    **v1.29.5 追补: 上面这条修法在冻结包上被 PyInstaller 钩子架空** —— 钩子设的
+    `GTK_EXE_PREFIX` 让 GTK 找不到 immodules.cache, 模块表为空时 GTK_IM_MODULE
+    设成什么都没用 (实机 KDE/Wayland, 2026-12-30, strace 实证; 详见
+    `_gui_linux_gtk_hook_fix`)。现由 `_gui_linux_gtk_hook_env()` 先拆钩子, 且
+    必须排在下面「显式设置 → 尊重」的提前返回**之前** —— 显式设置的模块名
+    同样需要模块表才解析得到。
     """
     if sys.platform != "linux":
         return
+    _gui_linux_gtk_hook_env()
     if os.environ.get("GTK_IM_MODULE"):
         return    # 用户显式设置 → 尊重
     module = _gui_linux_ime_module(_gui_linux_ime_running())

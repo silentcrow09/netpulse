@@ -342,6 +342,18 @@
   火忘式，不碰「调度回 UI 线程 + 等信号量」那批 API）；**真退出唯一入口是
   托盘「退出」**，忙态复用 `_ask_and_maybe_close`，不许另写确认。测试
   `tests/test_v1293_tray.py`。
+- **PyInstaller GTK 钩子会架空 GTK 输入法（v1.29.5，仅 Linux 冻结包）**：
+  `pyi_rth_gtk` 在冻结进程里设 `GTK_EXE_PREFIX=_MEIPASS`，GTK3 据此去
+  `<_MEIPASS>/lib/gtk-3.0/3.0.0/immodules.cache` 找输入法模块表（包里没有）→
+  模块表为空 → `GTK_IM_MODULE` 设什么都没用，一个 IM 模块都不加载。
+  `_gui_linux_gtk_hook_env()` 在 `_gui_linux_ime_env()` 开头拆钩子（值 ==
+  `_MEIPASS` 才删），**必须排在「显式设置 → 尊重」的提前返回之前**。
+  **输入法相关验证一律在重打后的冻结包上做**——源码运行没有这个钩子，
+  「源码运行通过」对冻结包不成立（v1.29.2/1.29.3 两轮都栽在这）。这类问题的
+  取证对象是**运行中的冻结进程**：父进程自己的 `/proc/<pid>/environ` 只是启动时
+  的快照（运行时 `os.environ` 赋值不出现），要看它 fork 出来的 WebKit 子进程的
+  environ；`/proc/<pid>/maps` 看 IM 模块有没有真的加载。测试
+  `tests/test_v1295_ime_frozen.py`。
 - **无控制台构建**：`NetPulse.spec` 是 `console=False`。`_cli_entry()` 第一步
   调 `_ensure_console_stdio()`：沿父进程链 `AttachConsole` 接回祖先控制台
   （PyInstaller onefile 有两层进程，`ATTACH_PARENT_PROCESS` 拿不到），用

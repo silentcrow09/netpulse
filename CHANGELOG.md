@@ -5,6 +5,50 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.29.5] - 2026-12-30
+
+### 修复: Linux 冻结包输入法被 PyInstaller GTK 钩子架空 (实机 KDE/Wayland)
+
+用户主诉「Linux 版一直切不了输入法」, v1.29.2 / v1.29.3 两轮修复后装到机器上的
+冻结包依旧只能打英文。本轮改为对**运行中的冻结进程**取证 (前两轮验证的是源码
+运行), 定位到第三层原因:
+
+- **取证**: 运行中的 GUI 进程已带 `GTK_IM_MODULE=fcitx5` (v1.29.3 的补设确实
+  生效), 但进程里**一个 GTK 输入法模块都没加载** (im-fcitx5 / im-xim / im-ibus
+  全无), `get_context_id()` == `gtk-im-context-simple`。对应用环境 48 个变量做
+  留一法二分: 只有去掉 `GTK_EXE_PREFIX` 才恢复; 去掉 `LD_LIBRARY_PATH` 改用
+  系统库照样坏 (与包内库文件无关)。
+- **根因**: PyInstaller 的运行时钩子 `pyi_rth_gtk` 在**冻结进程**里无条件设
+  `GTK_EXE_PREFIX = _MEIPASS`。GTK3 用它拼输入法模块表的路径
+  `<prefix>/lib/gtk-3.0/3.0.0/immodules.cache`, 而包里只有 `lib/gdk-pixbuf`、
+  没有 `lib/gtk-3.0` → strace 实证该路径 ENOENT → **模块表为空** →
+  `GTK_IM_MODULE` 设成什么都没用, 退到 `gtk-im-context-simple`。把前缀改成
+  `/usr` 或 `/` 也没用 (Debian 真实目录是 `/usr/lib/x86_64-linux-gnu`)。
+- **为什么前两轮没修到**: v1.29.3 的「实测 get_context_id() 切到 fcitx5」只能在
+  **非冻结**的源码运行里出现 (源码运行没有这个钩子), 而用户装的是冻结包。
+  现有测试全是纯映射 + 源码级接线闸, 测不到冻结进程的运行时环境。
+- **修法** (`_gui_linux_gtk_hook_fix` / `_gui_linux_gtk_hook_env`, 在
+  `_gui_linux_ime_env()` 开头调用):
+  - 钩子写入的值与 `sys._MEIPASS` 逐字相等才删 —— 这是钩子签名, 用户自设的
+    `GTK_EXE_PREFIX` 不是这个值, 尊重不动;
+  - 用户没设 `GTK_IM_MODULE_FILE` 时, 按候选 libdir (Debian 多架构 / lib64 /
+    扁平 lib) 指向宿主机自己的模块表 —— 这是 GTK 的第一优先级查找项, 与前缀
+    无关; 包内 libgtk 带的是构建机的编译期路径, 换发行版时靠它兜底;
+  - 排在「显式设置 GTK_IM_MODULE → 尊重」的提前返回**之前** —— 显式设置的
+    模块名同样需要模块表才解析得到;
+  - pywebview 主窗口与 Chromium 降级两条启动路径都调用 `_gui_linux_ime_env()`,
+    环境修正对子进程同样生效 (Chromium 路径未单独实测)。
+- **影响范围**: 与桌面环境 / 显示协议 / 输入法框架无关 —— v1.29.0 起**所有**
+  Linux 冻结包 (含 CI 出的 Release) 在 pywebview 路径下都丢失全部 GTK 输入法
+  模块。另: 本地 tag `v1.29.3` 指向 `339b7b3`, 早于追补提交 `830072f`, 从该 tag
+  构建的 Release 里没有 `_gui_linux_ime_env`, 第一个含它的 tag 是 v1.29.4。
+- 回归: `tests/test_v1295_ime_frozen.py` (15 项) —— 纯函数 / 环境应用 / 顺序闸
+  之外, 含一条**行为级**用例: 子进程模拟冻结环境 (GTK_EXE_PREFIX 指向没有模块
+  表的目录) 跑真 GTK3, 先用**不修**的对照组证明模拟环境确实复现故障, 再断言
+  修复后 `GTK_IM_MODULE=xim` 解析回 `xim`。该用例在 v1.29.4 源码上为红。
+- **验证口径**: 输入法相关改动此后一律在重打后的冻结包上验收
+  (`dist/NetPulse --gui`), 源码运行通过不算数。
+
 ## [1.29.4] - 2026-12-30
 
 ### 修复: GUI 一键安装 Npcap 改走官方安装向导 (实机反馈)
