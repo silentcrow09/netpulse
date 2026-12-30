@@ -363,8 +363,17 @@
     `error: uninstall-no-record-file` 退出 1 → v1.29.6 的 build-linux 就死在这步，
     **该版本没产出 Linux 包**。Debian 13 自带的 pip 本就够新，不用升级。
     同类坑：`--specpath` 改相对路径基准（v1.29.4）。
-  - **tag 不可改**：改了 workflow 配置就必须发新版本号（v1.29.6 → v1.29.7）——
-    `Re-run failed jobs` 重跑的是**原 SHA 的 workflow 文件**，改了也不生效。
+  - **tag 不可改**：改了 workflow 配置就必须发新版本号（v1.29.6 → v1.29.7 →
+    v1.29.8）——`Re-run failed jobs` 重跑的是**原 SHA 的 workflow 文件**，改了也不生效。
+  - **PyInstaller 也走 apt，不要走 pip**（v1.29.8 的教训）：pip 装的 PyInstaller
+    （6.22.x）在容器的 `python3` 下**不可见**（`python3 -m PyInstaller` 找不到它，
+    而同一步 `import webview` 成功 → 位置问题，不是包的问题）。apt 的
+    `python3-pyinstaller`（6.13.0，与开发机同版本同位置）无此问题。pip 只装
+    **纯 Python wheel**（pywebview）—— 有 C 扩展的（PyGObject）一律走 apt，
+    否则要么版本耦合要么得源码编译。
+  - **依赖要能自证**：装完依赖立刻打印 `pip show` 的 Location 与 `sys.path`，
+    并在**装依赖阶段**就跑一次 `python3 -m PyInstaller --version` ——
+    这类问题要在最早的阶段暴露，别拖到构建阶段才发现。
   - **运行依赖**：产物内含 GTK3 及其 typelib，但 **WebKit2GTK 的 typelib 与共享库
     来自宿主机**（文件名是 `WebKit2-4.1.typelib`，不是 `WebKit-4.1`）→ 目标机
     需装 `gir1.2-webkit2-4.1`。**不要**把它打进包：+30MB 且 glibc 耦合，换发行版

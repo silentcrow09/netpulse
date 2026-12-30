@@ -213,28 +213,37 @@ jobs:
           # python3-gi / gir1.2-webkit2-4.1 是**原生 GTK 窗口**的前提:
           # pywebview 的 GTK 后端靠 PyGObject, WebKit2GTK 的 typelib 与共享库
           # 不进包 (宿主提供), 缺了窗口起不来。
+          #
+          # **pyinstaller 也走 apt** (v1.29.8 的教训): pip 装的那份 (6.22.x) 在
+          # 容器里 `python3 -m PyInstaller` 找不到 (v1.29.7 就死在这); apt 装的
+          # 6.13.0 与开发机**同版本同位置** (/usr/lib/python3/dist-packages) →
+          # 构建环境 = 实机环境, 少一个变量。
           apt-get update
           apt-get install -y --no-install-recommends \
             git ca-certificates curl tar \
             python3 python3-pip \
             python3-gi python3-gi-cairo libgtk-3-0 gir1.2-webkit2-4.1 \
-            python3-scapy
+            python3-scapy python3-pyinstaller
           python3 -V
+          python3 -m PyInstaller --version
 
-      - name: 装 pip 依赖 (系统 python3)
+      - name: 装 pip 依赖 (pywebview)
         run: |
           # **不建 venv**: Debian 的 venv 需要额外的 python3-venv 包, 多一个失败点;
           # 容器是一次性的, 直接装进系统 site-packages 即可 (PEP 668 需
           # --break-system-packages)。
-          # PyGObject 用 **apt 的** python3-gi —— 它是 C 扩展, 必须与解释器同版本,
-          # 不能从 pip 装 (PyPI 上 PyGObject **没有** linux wheel, 只能源码编译)。
-          #
           # **不要 `pip install --upgrade pip`**: Debian 的 pip 是系统包, 没有
           # RECORD 文件, pip 卸不掉它 → `error: uninstall-no-record-file` 退出 1
           # (v1.29.6 的 build-linux 就死在这步)。Debian 13 自带的 pip 25.1.1
           # 本就够新, 不用升级。
-          python3 -m pip install --break-system-packages "pyinstaller>=6.10" "pywebview>=5.0"
+          #
+          # 这里只装 pywebview (纯 Python wheel, 无 C 扩展 → 无版本耦合);
+          # PyGObject 与 PyInstaller 都用 apt 的 (与解释器同版本, 天然匹配)。
+          python3 -m pip install --break-system-packages "pywebview>=5.0"
           python3 -c "import gi, webview; print('gi+pywebview 就位')"
+          # 诊断: pip 装到哪 / python3 的 sys.path —— 万一后续又找不到, 日志里有答案
+          python3 -m pip show pywebview 2>/dev/null | grep -i -E "^(Name|Version|Location)"
+          python3 -c "import sys; print('sys.path:'); [print('  ', p) for p in sys.path]"
 
       - name: 下载 Ookla Speedtest CLI (linux64)
         run: |

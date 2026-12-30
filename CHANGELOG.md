@@ -5,6 +5,28 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.29.8] - 2026-12-30
+
+### 修复: Linux 构建的 PyInstaller 改走 apt — v1.29.7 仍未产出 Linux 包
+
+v1.29.7 修掉了 pip 那个坑, 但 build-linux 仍在**构建步骤**失败: 依赖自检报
+「缺 pyinstaller」—— 上一步 pip 明明装成功了 (pyinstaller-6.22.3)。
+
+- **根因**: pip 装的那份 PyInstaller 在容器的 `python3` 下**不可见**
+  (`python3 -m PyInstaller` 找不到它, 而同一步 `import webview` 成功)。
+  本机复现确认: 用 PYTHONPATH 挂上 6.22.3 的 wheel, `python3 -m PyInstaller
+  --version` 正常输出 —— **不是 PyInstaller 自身的问题, 是它装的位置
+  python3 看不到**。
+- **修法**: **PyInstaller 也走 apt** (`python3-pyinstaller`), 与开发机
+  **同版本同位置** (Debian 13 的 6.13.0, 落在 `/usr/lib/python3/dist-packages`) →
+  「构建环境 = 实机环境」这条原则贯彻到底, 少一个变量。本机已验证
+  「apt 的 pyinstaller + pip 的 pywebview」这个组合能打出正确的包。
+  pip 现在只装 pywebview (纯 Python wheel, 无 C 扩展 → 无版本耦合)。
+- **诊断留痕**: 装依赖后打印 `pip show` 的 Location 与 `sys.path`, 万一后续又
+  出同类问题, 日志里直接有答案, 不用再猜。
+- 另: 装系统依赖的步骤里立刻跑一次 `python3 -m PyInstaller --version` ——
+  让这类问题在**装依赖阶段**就暴露, 而不是拖到构建阶段。
+
 ## [1.29.7] - 2026-12-30
 
 ### 修复: Linux 构建死在 `pip install --upgrade pip` (v1.29.6 未产出 Linux 包)
@@ -20,6 +42,8 @@ v1.29.6 改了 Linux job (debian:13 容器 + 装 pywebview), 但 build-linux job
   改掉」同类: **别动系统包管理器装的东西**)。
 - 容器环境已逐项核对与开发机一致: Debian 13 / Python 3.13.5 / PyGObject 3.50.0 /
   gir1.2-webkit2-4.1 2.54.5 / libgtk-3 3.24.49 —— 容器选型本身没问题。
+- ⚠️ **该版本仍没有 Linux 产物**: 修掉 pip 那步后, build-linux 死在构建步骤的
+  依赖自检 (pip 装的 PyInstaller 容器内不可见), 见 1.29.8。Windows 资源正常。
 
 ## [1.29.6] - 2026-12-30
 
