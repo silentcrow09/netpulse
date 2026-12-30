@@ -1,0 +1,678 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NetPulse · 意见反馈 + 报告上传 · 界面设计稿 v1</title>
+<style>
+  /* ════════════════════════════════════════════════════════════
+     NetPulse 意见反馈 + 报告上传 · 静态设计稿 v1（2026-12-16）
+     视觉变量与 netpulse.py 的 _GUI_CSS 逐字一致；
+     全部系统字体、零外部资源；表单可交互（仅前端 mock，无网络请求）。
+     ════════════════════════════════════════════════════════════ */
+  :root{
+    --navy:#0a3b6e; --navy-2:#2a5485; --red:#b3261e; --amber:#ad6e10; --green:#1e6e44;
+    --text:#1a2230; --dim:#5b6472; --mute:#98a2ad; --rule:#d8dde5; --soft:#f6f7f9;
+  }
+  *{ box-sizing:border-box; margin:0; padding:0; }
+  body{ font-family:"Inter","Microsoft YaHei","PingFang SC",sans-serif; color:var(--text);
+        font-size:14px; line-height:1.65; background:#dfe3e9; -webkit-font-smoothing:antialiased;
+        padding:40px 32px 120px; }
+  .num{ font-variant-numeric:tabular-nums; font-feature-settings:"tnum"; }
+  button{ font-family:inherit; cursor:pointer; }
+  input,select,textarea{ font-family:inherit; }
+
+  .wrap{ max-width:1240px; margin:0 auto; }
+
+  /* ── 文档头 ── */
+  h1{ font-size:25px; font-weight:800; letter-spacing:.4px; }
+  h1 .brandtag{ display:inline-block; background:var(--navy); color:#fff; font-size:14px; font-weight:800;
+                border-radius:8px; padding:3px 10px; letter-spacing:1px; vertical-align:3px; margin-right:12px; }
+  .meta{ font-size:12.5px; color:var(--mute); margin-top:8px; letter-spacing:.3px; }
+  .meta b{ color:var(--dim); }
+  .lead{ font-size:13.5px; color:var(--dim); margin-top:14px; max-width:1000px; }
+  .lead b{ color:var(--text); }
+
+  /* ── 节 ── */
+  .sec{ margin-top:52px; }
+  .sec-head{ display:flex; align-items:baseline; gap:14px; border-bottom:2px solid var(--navy);
+             padding-bottom:10px; margin-bottom:12px; }
+  .sec-head .no{ font-size:13px; font-weight:800; color:var(--navy); letter-spacing:2.5px; white-space:nowrap; }
+  .sec-head .t{ font-size:20px; font-weight:800; letter-spacing:.5px; }
+  .sec-head .pill{ font-size:11.5px; font-weight:700; letter-spacing:1.5px; padding:2px 12px;
+                   border-radius:999px; white-space:nowrap; }
+  .pill.navy{ background:var(--navy); color:#fff; }
+  .pill.ghost{ background:#fff; color:var(--navy-2); border:1px solid var(--navy-2); }
+  .sec-head .r{ margin-left:auto; font-size:12px; color:var(--mute); white-space:nowrap; }
+  .sec-desc{ font-size:13px; color:var(--dim); max-width:1040px; margin:2px 2px 0; }
+
+  /* ── 窗口框 (真机默认窗口 1180×711 → 客户区 1164，这里等比放宽到 1120 方便看) ── */
+  .win{ width:1120px; max-width:100%; margin:18px auto 0; background:#fff; border:1px solid #c3cbd7;
+        border-radius:10px; box-shadow:0 12px 34px rgba(15,32,58,.16); overflow:hidden; }
+
+  /* ── 顶栏 (与 _GUI_CSS .g-top 一致) ── */
+  .g-top{ height:52px; display:flex; align-items:center; gap:12px; padding:0 24px;
+          border-bottom:1px solid var(--rule); background:#fff; }
+  .g-mark{ width:30px; height:30px; flex:0 0 30px; display:flex; align-items:center; justify-content:center; }
+  .g-mark svg{ display:block; width:30px; height:30px; }
+  .g-brand{ font-size:16px; font-weight:800; color:var(--navy); letter-spacing:.3px; }
+  .g-ver{ font-size:11px; font-weight:600; letter-spacing:.5px; color:var(--mute);
+          border:1px solid var(--rule); border-radius:999px; padding:2px 11px; }
+  .g-spring{ margin-left:auto; }
+  .g-host{ display:flex; align-items:center; gap:8px; background:var(--soft);
+           border:1px solid var(--rule); border-radius:999px; padding:4px 13px;
+           font-size:12.5px; font-weight:600; color:var(--dim); }
+  .g-host svg{ width:13px; height:13px; color:var(--mute); flex:none; }
+  .g-dot{ width:11px; height:11px; flex:none; border-radius:50%; background:#16a34a; }
+
+  /* ── 视图容器 ── */
+  .view{ padding:26px 36px 30px; }
+  .view-home{ padding:22px 32px 16px; min-height:560px; display:flex; flex-direction:column; }
+  .g-h1{ font-size:22px; font-weight:800; letter-spacing:.3px; }
+  .g-sub{ font-size:12.5px; color:var(--dim); margin-top:3px; }
+  .g-h2{ font-size:18px; font-weight:800; letter-spacing:.3px; }
+  .g-h2-sub{ font-size:12.5px; color:var(--dim); margin-top:3px; }
+
+  /* ── 主页卡片 ── */
+  .g-cards{ display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin-top:14px; flex:1; }
+  .g-card{ background:var(--soft); border:1px solid var(--rule); border-radius:12px;
+           padding:13px 16px 12px; min-height:118px; display:flex; flex-direction:column;
+           text-align:left; color:var(--text); }
+  .g-card:hover{ border-color:var(--navy-2); }
+  .g-card-ic{ width:32px; height:32px; border-radius:9px; background:#fff;
+              border:1px solid var(--rule); display:flex; align-items:center;
+              justify-content:center; color:var(--navy); margin-bottom:8px; }
+  .g-card-ic svg{ width:18px; height:18px; }
+  .g-card-t{ font-size:15px; font-weight:700; letter-spacing:.2px; }
+  .g-card-d{ font-size:12px; color:var(--dim); margin-top:4px; line-height:1.55; }
+  .g-card-go{ margin-top:auto; padding-top:8px; font-size:11px; font-weight:700;
+              letter-spacing:.5px; color:var(--mute); }
+  .g-card.site{ background:var(--navy); border-color:var(--navy); }
+  .g-card.site .g-card-ic{ background:rgba(255,255,255,.13); border-color:rgba(255,255,255,.28); color:#fff; }
+  .g-card.site .g-card-t{ color:#fff; }
+  .g-card.site .g-card-d{ color:#c7d7e8; }
+  .g-card.site .g-card-go{ color:#8fb3d6; }
+
+  .g-fullrow{ display:flex; align-items:center; gap:16px; margin-top:14px; padding-top:14px;
+              border-top:1px solid var(--rule); }
+  .g-dim{ font-size:12.5px; color:var(--mute); }
+  .g-link{ background:none; border:none; color:var(--mute); font-size:12.5px; font-weight:600; padding:0; }
+  .g-link:hover{ color:var(--navy); }
+  .g-link2{ background:none; border:none; color:var(--navy); font-size:13px; font-weight:600; padding:0; }
+  .g-link2:hover{ text-decoration:underline; }
+
+  /* ── 按钮族 ── */
+  .g-btn{ display:inline-flex; align-items:center; gap:8px; border-radius:7px; font-size:13px;
+          font-weight:600; padding:9px 18px; letter-spacing:.3px;
+          background:var(--navy); border:1px solid var(--navy); color:#fff; }
+  .g-btn:hover{ background:var(--navy-2); border-color:var(--navy-2); }
+  .g-btn:disabled{ background:#9fb0c4; border-color:#9fb0c4; cursor:default; }
+  .g-btn.line{ background:#fff; border-color:var(--rule); color:var(--text); }
+  .g-btn.line:hover{ background:var(--soft); border-color:var(--rule); }
+  .g-btn2{ display:inline-flex; align-items:center; gap:8px; border-radius:7px; font-size:13px;
+           font-weight:600; padding:9px 18px; letter-spacing:.3px;
+           background:#fff; border:1px solid var(--navy-2); color:var(--navy); }
+  .g-btn2:hover{ background:#eef3f9; }
+
+  /* ── 表单 ── */
+  .g-form{ border:1px solid var(--rule); border-radius:12px; padding:20px 24px 22px; margin-top:16px; }
+  .g-field{ margin-bottom:16px; }
+  .g-flabel{ font-size:12.5px; font-weight:700; color:var(--text); margin-bottom:6px; }
+  .g-flabel .req{ color:var(--red); margin-left:2px; }
+  .g-input{ width:100%; height:38px; border:1px solid var(--rule); border-radius:7px; padding:0 13px;
+            font-size:13.5px; color:var(--text); background:#fff; outline:none; }
+  .g-input:focus, .g-ta:focus, .g-sel:focus{ border-color:var(--navy-2); box-shadow:0 0 0 3px rgba(42,84,133,.10); }
+  .g-input::placeholder, .g-ta::placeholder{ color:#a8b2bd; }
+  .g-ta{ width:100%; min-height:104px; resize:vertical; border:1px solid var(--rule); border-radius:7px;
+         padding:9px 13px; font-size:13.5px; line-height:1.6; color:var(--text); background:#fff; outline:none; }
+  .g-sel{ width:100%; height:38px; border:1px solid var(--rule); border-radius:7px; padding:0 10px;
+          font-size:13.5px; color:var(--text); background:#fff; outline:none; }
+  .g-sel:disabled{ background:var(--soft); color:var(--mute); cursor:not-allowed; }
+  .g-fhint{ font-size:11.5px; color:var(--mute); margin-top:5px; line-height:1.5; }
+  .g-fhint.warn{ color:var(--amber); }
+  .g-frow{ display:flex; align-items:flex-start; gap:14px; }
+  .g-frow > .g-field{ flex:1; min-width:0; margin-bottom:16px; }
+  .g-form-foot{ display:flex; align-items:center; gap:12px; margin-top:6px; }
+  .g-form-foot .g-link{ margin-left:auto; }
+  .g-err{ color:var(--red); font-size:12.5px; margin-top:10px; min-height:1.2em; }
+  .g-foot-note{ margin-left:auto; font-size:11.5px; color:var(--mute); text-align:right; line-height:1.5; }
+  .g-counter{ font-size:11px; color:var(--mute); text-align:right; margin-top:4px; }
+
+  /* ── 文件选择 ── */
+  .drop{ border:1px dashed #b9c4d2; border-radius:9px; background:var(--soft);
+         padding:16px 18px; display:flex; align-items:center; gap:14px; }
+  .drop:hover{ border-color:var(--navy-2); background:#eef3f9; }
+  .drop-ic{ width:34px; height:34px; border-radius:8px; background:#fff; border:1px solid var(--rule);
+            display:flex; align-items:center; justify-content:center; color:var(--navy); flex:none; }
+  .drop-main{ font-size:13px; font-weight:600; }
+  .drop-sub{ font-size:11.5px; color:var(--mute); margin-top:2px; }
+  .drop .g-btn2{ margin-left:auto; padding:7px 14px; flex:none; }
+  .filelist{ margin-top:8px; display:flex; flex-direction:column; gap:6px; }
+  .filerow{ display:flex; align-items:center; gap:10px; border:1px solid var(--rule); border-radius:7px;
+            padding:7px 12px; font-size:12.5px; background:#fff; }
+  .filerow .nm{ font-weight:600; word-break:break-all; }
+  .filerow .sz{ color:var(--mute); font-size:11.5px; margin-left:auto; white-space:nowrap; }
+  .filerow .rm{ background:none; border:none; color:var(--mute); font-size:15px; line-height:1; padding:0 2px; }
+  .filerow .rm:hover{ color:var(--red); }
+
+  /* ── 成功态 ── */
+  .okbox{ border:1px solid #bfd8c9; background:#f4faf6; border-radius:12px; padding:22px 24px; margin-top:16px; }
+  .okbox .t{ font-size:16px; font-weight:800; color:var(--green); display:flex; align-items:center; gap:8px; }
+  .okbox .d{ font-size:13px; color:var(--dim); margin-top:6px; }
+  .okbox .id{ font-family:"Cascadia Mono",Consolas,monospace; font-size:12px; color:var(--dim);
+              background:#fff; border:1px solid var(--rule); border-radius:6px; padding:2px 8px; margin-left:2px; }
+  .okbox .ops{ display:flex; align-items:center; gap:14px; margin-top:14px; }
+
+  /* ── 标注 ── */
+  .callout{ display:flex; gap:8px; font-size:12px; color:var(--dim); margin-top:10px; align-items:flex-start; }
+  .callout .n{ flex:none; width:18px; height:18px; border-radius:50%; background:var(--navy); color:#fff;
+               font-size:11px; font-weight:700; display:flex; align-items:center; justify-content:center; margin-top:1px; }
+  .callout b{ color:var(--text); }
+  .notes{ font-size:12.5px; color:var(--dim); margin-top:14px; border:1px solid var(--rule); background:#fff;
+          border-radius:10px; padding:14px 20px; }
+  .notes li{ margin-left:18px; margin-top:3px; }
+  .notes b{ color:var(--text); }
+  .notes .k{ color:var(--navy); font-weight:700; }
+  .notes-grid{ display:grid; grid-template-columns:repeat(2,1fr); gap:10px 28px; margin-top:6px; }
+  .notes-grid .cell{ font-size:12.5px; color:var(--dim); }
+  .notes-grid .cell b{ display:block; color:var(--text); font-size:12.5px; margin-bottom:2px; }
+  .pill-sm{ display:inline-block; font-size:11px; font-weight:700; border-radius:999px; padding:1px 9px;
+            border:1px solid var(--rule); color:var(--dim); background:#fff; margin-right:6px; }
+  .pill-sm.navy{ background:var(--navy); border-color:var(--navy); color:#fff; }
+
+  /* ── 状态条（校验 / 成功 预览） ── */
+  .states{ display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-top:16px; }
+  .state-card{ background:#fff; border:1px solid #c3cbd7; border-radius:10px; padding:16px 20px;
+               box-shadow:0 6px 18px rgba(15,32,58,.08); }
+  .state-card .st-t{ font-size:12px; font-weight:800; color:var(--navy); letter-spacing:1.5px; margin-bottom:10px; }
+  .state-card .st-t span{ color:var(--mute); font-weight:600; letter-spacing:.3px; margin-left:6px; }
+  .mini-ok{ border:1px solid #bfd8c9; background:#f4faf6; border-radius:9px; padding:12px 14px; }
+  .mini-ok .t{ font-size:13.5px; font-weight:800; color:var(--green); }
+  .mini-ok .d{ font-size:12px; color:var(--dim); margin-top:3px; }
+  .mini-ok .id{ font-family:"Cascadia Mono",Consolas,monospace; font-size:11.5px; color:var(--dim); }
+  .mini-err{ font-size:12.5px; color:var(--red); margin-top:8px; }
+  .mini-okrow{ display:flex; align-items:center; gap:12px; margin-top:10px; }
+  .mini-okrow .g-link2{ font-size:12px; }
+  .done{ display:none; }
+  .show-done .form-wrap{ display:none; }
+  .show-done .done{ display:block; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <h1><span class="brandtag">NetPulse</span>意见反馈 + 报告上传 · 界面设计稿 v1</h1>
+  <div class="meta">2026-12-16 · 对齐现行 GUI 壳（v1.28.x）视觉变量 · <b>下拉/输入/上传可点，仅前端 mock</b> · 全部系统字体、零外部资源</div>
+  <div class="lead">原则：一线只填<b>最少字段</b>。意见反馈 = 标题 + 描述 + 两个按钮；报告上传 = 公司名称 + 经营单元 + 支局 + 文件 + 两个按钮。两个入口都在主页底部，不新增场景卡，不改诊断流程。</div>
+
+  <!-- ══════════════════ 01 入口 ══════════════════ -->
+  <section class="sec">
+    <div class="sec-head">
+      <span class="no">01</span><span class="t">入口位置 · 主页</span>
+      <span class="pill navy">已选方案</span>
+      <span class="r">主页底部操作行右侧两个文字入口；不占场景卡、不加顶栏按钮</span>
+    </div>
+    <div class="sec-desc">诊断主流程零改动。两个入口用 <b>navy 文字按钮</b>（与「高级模块组合 ›」同级），日常诊断不抢注意力，需要时一眼能找到。</div>
+
+    <div class="win">
+      <header class="g-top">
+        <span class="g-mark">
+          <svg viewBox="0 0 256 256" width="30" height="30" aria-hidden="true">
+            <rect x="8" y="8" width="240" height="240" rx="56" fill="#0b2545"/>
+            <path d="M74.3 181.7A76 76 0 1 1 181.7 181.7" fill="none" stroke="#374c66" stroke-width="16" stroke-linecap="round"/>
+            <path d="M74.3 181.7A76 76 0 1 1 181.7 181.7" fill="none" stroke="#22c55e" stroke-width="16" stroke-linecap="round" stroke-dasharray="268 358"/>
+            <path d="M100 130l20 20 38-44" fill="none" stroke="#ffffff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <span class="g-brand">NetPulse</span>
+        <span class="g-ver num">v1.28.2</span>
+        <span class="g-spring"></span>
+        <span class="g-host">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="13" rx="2"/><path d="M8 21h8M12 18v3"/></svg>
+          <i class="g-dot"></i><span style="color:var(--dim);font-size:10px">2/3 正常</span><span>DESKTOP-xxx</span>
+        </span>
+      </header>
+
+      <main class="view-home">
+        <h1 class="g-h1">今天网络哪里不舒服？</h1>
+        <div class="g-sub">点一张卡片就开始测，测完直接出报告。</div>
+
+        <div class="g-cards">
+          <button class="g-card" type="button">
+            <span class="g-card-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>
+            <span class="g-card-t">网页打开慢</span>
+            <span class="g-card-d">DNS、网关、外网、网页体检一条链</span>
+            <span class="g-card-go">11 项模块</span>
+          </button>
+          <button class="g-card" type="button">
+            <span class="g-card-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5a15 15 0 0 1 18 0M6 12a10 10 0 0 1 12 0M9 15.5a5 5 0 0 1 6 0"/><circle cx="12" cy="19" r="1"/></svg></span>
+            <span class="g-card-t">经常断网</span>
+            <span class="g-card-d">网关丢包、外网波动、DNS 解析失败</span>
+            <span class="g-card-go">8 项模块</span>
+          </button>
+          <button class="g-card" type="button">
+            <span class="g-card-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="7" width="19" height="10" rx="3"/><path d="M7 12h2M15 10.5v3M17.5 10.5v3"/></svg></span>
+            <span class="g-card-t">游戏卡顿</span>
+            <span class="g-card-d">延迟抖动、丢包、DNS 与 NAT 类型</span>
+            <span class="g-card-go">10 项模块</span>
+          </button>
+          <button class="g-card" type="button">
+            <span class="g-card-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M18.4 5.6l-2.8 2.8M8.4 15.6l-2.8 2.8"/></svg></span>
+            <span class="g-card-t">WiFi 信号差</span>
+            <span class="g-card-d">信号强度、信道干扰、协商速率</span>
+            <span class="g-card-go">6 项模块</span>
+          </button>
+          <button class="g-card site" type="button">
+            <span class="g-card-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V9l8-5 8 5v11"/><path d="M9 20v-6h6v6"/></svg></span>
+            <span class="g-card-t">现场检测</span>
+            <span class="g-card-d">上门全量诊断 → 机房核对 → A4 客户报告</span>
+            <span class="g-card-go">全量 + PDF</span>
+          </button>
+          <button class="g-card" type="button">
+            <span class="g-card-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2-6 4 12 2-6h6"/></svg></span>
+            <span class="g-card-t">持续盯障</span>
+            <span class="g-card-d">分钟级盯网关 / 外网 / DNS，抓偶发掉线</span>
+            <span class="g-card-go">时长可调</span>
+          </button>
+        </div>
+
+        <div class="g-fullrow">
+          <button class="g-btn2" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px"><rect x="3" y="4.5" width="18" height="15" rx="2.2"/><path d="M3 9h18"/><path d="M7 13h6M7 16h4"/></svg>
+            完整诊断
+          </button>
+          <button class="g-link2" type="button">高级模块组合 ›</button>
+          <span class="g-dim">全部 24 项，含压测，客户网络慎用</span>
+          <button class="g-link" type="button" style="margin-left:auto">上传报告</button>
+          <button class="g-link2" type="button">意见反馈</button>
+        </div>
+      </main>
+    </div>
+
+    <div class="callout"><span class="n">1</span><span><b>新增「上传报告」「意见反馈」</b>：紧贴底部操作行右侧（上图为终态，实际实现把「查看上次报告」也放在同一行右侧组里，间距 16px）。不改场景卡数量、不动顶栏、不动诊断入口。</span></div>
+  </section>
+
+  <!-- ══════════════════ 02 意见反馈 ══════════════════ -->
+  <section class="sec">
+    <div class="sec-head">
+      <span class="no">02</span><span class="t">意见反馈 · 表单页</span>
+      <span class="pill ghost">view-feedback</span>
+      <span class="r">标题 + 描述 + 两个按钮；标题与描述都必填</span>
+    </div>
+    <div class="sec-desc">两个字段、两个按钮（<b>提交反馈</b> / <b>取消</b>）。标题限 60 字、描述限 500 字。右下角一行灰字说明会附带什么，不吓人。</div>
+
+    <div class="win">
+      <header class="g-top">
+        <span class="g-mark">
+          <svg viewBox="0 0 256 256" width="30" height="30" aria-hidden="true">
+            <rect x="8" y="8" width="240" height="240" rx="56" fill="#0b2545"/>
+            <path d="M74.3 181.7A76 76 0 1 1 181.7 181.7" fill="none" stroke="#374c66" stroke-width="16" stroke-linecap="round"/>
+            <path d="M74.3 181.7A76 76 0 1 1 181.7 181.7" fill="none" stroke="#22c55e" stroke-width="16" stroke-linecap="round" stroke-dasharray="268 358"/>
+            <path d="M100 130l20 20 38-44" fill="none" stroke="#ffffff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <span class="g-brand">NetPulse</span>
+        <span class="g-ver num">v1.28.2</span>
+        <span class="g-spring"></span>
+        <span class="g-host">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="13" rx="2"/><path d="M8 21h8M12 18v3"/></svg>
+          <i class="g-dot"></i><span>DESKTOP-xxx</span>
+        </span>
+      </header>
+
+      <main class="view" id="fb-view">
+        <h2 class="g-h2">意见反馈</h2>
+        <div class="g-h2-sub">遇到问题或有好建议，直接告诉我们。</div>
+
+        <div class="form-wrap">
+          <div class="g-form">
+            <div class="g-field">
+              <div class="g-flabel">标题<span class="req">*</span></div>
+              <input id="fb-title" class="g-input" type="text" maxlength="60" placeholder="一句话说清楚，例如：现场检测后报告没有生成 PDF">
+            </div>
+            <div class="g-field" style="margin-bottom:6px">
+              <div class="g-flabel">描述<span class="req">*</span></div>
+              <textarea id="fb-desc" class="g-ta" maxlength="500" placeholder="在做什么、发生了什么、你希望怎样。越具体越好。"></textarea>
+              <div class="g-counter"><span id="fb-count">0</span> / 500</div>
+            </div>
+            <div id="fb-err" class="g-err"></div>
+            <div class="g-form-foot">
+              <button id="fb-submit" class="g-btn" type="button" disabled>提交反馈</button>
+              <button id="fb-cancel" class="g-btn line" type="button">取消</button>
+              <span class="g-foot-note">自动附带 NetPulse 版本号与系统版本<br>不含任何诊断数据与客户信息</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="done">
+          <div class="okbox">
+            <div class="t">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.6 2.6L16 9.5"/></svg>
+              已提交，感谢反馈
+            </div>
+            <div class="d">我们会在后续版本处理。受理编号 <span class="id" id="fb-no">fb-20261216-1042</span></div>
+            <div class="ops">
+              <button class="g-btn2" type="button" id="fb-again">再提一条</button>
+              <button class="g-link2" type="button" id="fb-home">返回主页</button>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <!-- 状态预览 -->
+    <div class="states">
+      <div class="state-card">
+        <div class="st-t">状态 A <span>校验失败（提交按钮点下时）</span></div>
+        <div style="border:1px solid var(--rule);border-radius:9px;padding:12px 14px">
+          <div class="g-flabel" style="margin-bottom:6px">标题<span class="req">*</span></div>
+          <input class="g-input" type="text" placeholder="请填写标题" style="border-color:#d98b86;box-shadow:0 0 0 3px rgba(179,38,30,.08)">
+          <div class="mini-err">请填写标题（最多 60 字）</div>
+        </div>
+      </div>
+      <div class="state-card">
+        <div class="st-t">状态 B <span>提交成功</span></div>
+        <div class="mini-ok">
+          <div class="t">已提交，感谢反馈</div>
+          <div class="d">受理编号 <span class="id">fb-20261216-1042</span></div>
+          <div class="mini-okrow">
+            <button class="g-btn2" type="button" style="padding:6px 12px;font-size:12px">再提一条</button>
+            <button class="g-link2" type="button">返回主页</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="callout"><span class="n">1</span><span><b>只有两个按钮</b>：「提交反馈」（主按钮，两个字段都非空才可点）与「取消」（返回主页）。不设类型下拉、不设联系方式框、不设附件 —— 一线要快。</span></div>
+    <div class="callout"><span class="n">2</span><span><b>提交内容</b>：标题、描述 + 自动附带 版本 / 系统版本 / 当前页；网络失败时表单内容不丢，红字提示「提交失败：网络不通，请稍后再试」。</span></div>
+  </section>
+
+  <!-- ══════════════════ 03 报告上传 ══════════════════ -->
+  <section class="sec">
+    <div class="sec-head">
+      <span class="no">03</span><span class="t">报告上传 · 表单页</span>
+      <span class="pill ghost">view-upload</span>
+      <span class="r">公司名称 + 经营单元（级联）→ 支局 + 报告文件 + 两个按钮</span>
+    </div>
+    <div class="sec-desc">经营单元与支局<b>级联</b>：未选经营单元时支局禁用并提示「先选经营单元」；两项决定这份报告分派给哪个负责人跟进。文件支持 PDF / HTML / JSON，单个 ≤ 10 MB。</div>
+
+    <div class="win">
+      <header class="g-top">
+        <span class="g-mark">
+          <svg viewBox="0 0 256 256" width="30" height="30" aria-hidden="true">
+            <rect x="8" y="8" width="240" height="240" rx="56" fill="#0b2545"/>
+            <path d="M74.3 181.7A76 76 0 1 1 181.7 181.7" fill="none" stroke="#374c66" stroke-width="16" stroke-linecap="round"/>
+            <path d="M74.3 181.7A76 76 0 1 1 181.7 181.7" fill="none" stroke="#22c55e" stroke-width="16" stroke-linecap="round" stroke-dasharray="268 358"/>
+            <path d="M100 130l20 20 38-44" fill="none" stroke="#ffffff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <span class="g-brand">NetPulse</span>
+        <span class="g-ver num">v1.28.2</span>
+        <span class="g-spring"></span>
+        <span class="g-host">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="13" rx="2"/><path d="M8 21h8M12 18v3"/></svg>
+          <i class="g-dot"></i><span>DESKTOP-xxx</span>
+        </span>
+      </header>
+
+      <main class="view" id="up-view">
+        <h2 class="g-h2">上传报告</h2>
+        <div class="g-h2-sub">上传客户报告，系统按所选经营单元 / 支局分派给对应负责人跟进。</div>
+
+        <div class="form-wrap">
+          <div class="g-form">
+            <div class="g-field">
+              <div class="g-flabel">公司名称<span class="req">*</span></div>
+              <input id="up-company" class="g-input" type="text" maxlength="80" placeholder="如：杭州××科技有限公司">
+            </div>
+            <div class="g-frow">
+              <div class="g-field">
+                <div class="g-flabel">经营单元<span class="req">*</span></div>
+                <select id="up-unit" class="g-sel">
+                  <option value="">请选择经营单元</option>
+                  <option value="yh">余杭区分公司</option>
+                  <option value="lp">临平区分公司</option>
+                  <option value="qt">钱塘区分公司</option>
+                </select>
+              </div>
+              <div class="g-field">
+                <div class="g-flabel">支局<span class="req">*</span></div>
+                <select id="up-branch" class="g-sel" disabled>
+                  <option value="">先选经营单元</option>
+                </select>
+                <div id="up-branch-hint" class="g-fhint">选择经营单元后可选支局</div>
+              </div>
+            </div>
+            <div class="g-field">
+              <div class="g-flabel">报告文件<span class="req">*</span></div>
+              <div class="drop" id="up-drop">
+                <span class="drop-ic">
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v2.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V16"/></svg>
+                </span>
+                <span>
+                  <div class="drop-main">把报告文件拖到这里，或点右侧选择</div>
+                  <div class="drop-sub">PDF / HTML / JSON · 单个不超过 10 MB</div>
+                </span>
+                <button class="g-btn2" type="button" id="up-pick">选择文件</button>
+                <input id="up-file" type="file" accept=".pdf,.html,.htm,.json" multiple hidden>
+              </div>
+              <div class="filelist" id="up-files"></div>
+            </div>
+            <div id="up-err" class="g-err"></div>
+            <div class="g-form-foot">
+              <button id="up-submit" class="g-btn" type="button" disabled>上传报告</button>
+              <button id="up-cancel" class="g-btn line" type="button">取消</button>
+              <span class="g-foot-note">上传成功后由所选支局负责人跟进处理</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="done">
+          <div class="okbox">
+            <div class="t">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.6 2.6L16 9.5"/></svg>
+              报告已上传
+            </div>
+            <div class="d">
+              <span id="up-ok-meta">五常支局 · 杭州××科技有限公司 · 2 个文件</span><br>
+              受理编号 <span class="id" id="up-no">rp-20261216-0007</span> · 已通知对应负责人
+            </div>
+            <div class="ops">
+              <button class="g-btn2" type="button" id="up-again">再传一份</button>
+              <button class="g-link2" type="button" id="up-home">返回主页</button>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <!-- 状态预览 -->
+    <div class="states">
+      <div class="state-card">
+        <div class="st-t">状态 A <span>必填未完成的提示</span></div>
+        <div style="border:1px solid var(--rule);border-radius:9px;padding:12px 14px">
+          <div class="g-flabel" style="margin-bottom:6px">经营单元<span class="req">*</span></div>
+          <select class="g-sel"><option>请选择经营单元</option></select>
+          <div class="mini-err">请先选择经营单元，再选支局</div>
+        </div>
+      </div>
+      <div class="state-card">
+        <div class="st-t">状态 B <span>文件超限 / 类型不符</span></div>
+        <div style="border:1px solid var(--rule);border-radius:9px;padding:12px 14px">
+          <div class="filerow">
+            <span class="nm">现场检测_XX公司_20261216.pdf</span>
+            <span class="sz">14.2 MB</span>
+            <button class="rm" type="button">×</button>
+          </div>
+          <div class="mini-err">单个文件不超过 10 MB，请压缩后重试</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="callout"><span class="n">1</span><span><b>级联下拉</b>：经营单元选项来自后台配置；选定后支局下拉才启用并换成该单元下的支局列表。没有对应支局时给出「暂无支局，请联系管理员」。</span></div>
+    <div class="callout"><span class="n">2</span><span><b>上传内容</b>：公司名称、经营单元、支局、文件列表（服务端记录上传时间与版本号）；不把客户报告写到别处，本地文件保持不动。</span></div>
+  </section>
+
+  <!-- ══════════════════ 04 说明 ══════════════════ -->
+  <section class="sec">
+    <div class="sec-head">
+      <span class="no">04</span><span class="t">交互与文案说明</span>
+      <span class="pill ghost">给实现落地的口径</span>
+    </div>
+    <div class="notes">
+      <div class="notes-grid">
+        <div class="cell"><b>提交按钮禁用条件</b>意见反馈：标题或描述为空；报告上传：公司名称 / 经营单元 / 支局 / 至少 1 个文件，任一缺失。</div>
+        <div class="cell"><b>失败提示（红字，表单内容保留）</b>「提交失败：网络不通，请稍后再试」/「上传失败：文件过大」/「上传失败：服务暂时不可用，请稍后再试」。</div>
+        <div class="cell"><b>成功态</b>原表单收起，换成绿色确认卡 + 受理编号 + 两个入口（再传一份 / 提一条 · 返回主页）。</div>
+        <div class="cell"><b>取消 / 返回</b>一律回主页；已填内容不保存（简单可用，不搞草稿）。</div>
+        <div class="cell"><b>文件规则</b>支持 PDF / HTML / JSON，可多选；单个 ≤ 10 MB、合计 ≤ 10 MB；重复文件自动去重；删除用行尾 ×。</div>
+        <div class="cell"><b>入口</b>主页底部操作行右侧两个文字入口；报告上传完成后如需再传，回主页点「上传报告」。</div>
+        <div class="cell"><b>移动端 / 窄窗</b>App 壳最小宽度约 1000px，不在本次范围；窗口变窄时级联两列折成一列即可。</div>
+        <div class="cell"><b>与诊断的关系</b>两个页面都独立于诊断流程，不进进度页、不占场景卡、不影响已生成的报告。</div>
+      </div>
+    </div>
+  </section>
+
+</div>
+
+<script>
+(function () {
+  // ── 意见反馈表单（纯前端 mock）──
+  var fbTitle = document.getElementById('fb-title');
+  var fbDesc  = document.getElementById('fb-desc');
+  var fbCount = document.getElementById('fb-count');
+  var fbSubmit = document.getElementById('fb-submit');
+  var fbErr   = document.getElementById('fb-err');
+  var fbView  = document.getElementById('fb-view');
+
+  function fbCheck() {
+    fbSubmit.disabled = !(fbTitle.value.trim() && fbDesc.value.trim());
+  }
+  fbTitle.addEventListener('input', function () { fbErr.textContent = ''; fbCheck(); });
+  fbDesc.addEventListener('input', function () {
+    fbErr.textContent = '';
+    fbCount.textContent = fbDesc.value.length;
+    fbCheck();
+  });
+  fbSubmit.addEventListener('click', function () {
+    if (!fbTitle.value.trim() || !fbDesc.value.trim()) {
+      fbErr.textContent = '请把标题和描述都填上';
+      return;
+    }
+    fbView.classList.add('show-done');
+  });
+  document.getElementById('fb-cancel').addEventListener('click', function () {
+    fbTitle.value = ''; fbDesc.value = ''; fbCount.textContent = '0';
+    fbErr.textContent = ''; fbCheck();
+  });
+  document.getElementById('fb-again').addEventListener('click', function () {
+    fbTitle.value = ''; fbDesc.value = ''; fbCount.textContent = '0';
+    fbErr.textContent = ''; fbCheck();
+    fbView.classList.remove('show-done');
+  });
+  document.getElementById('fb-home').addEventListener('click', function () {
+    fbTitle.value = ''; fbDesc.value = ''; fbCount.textContent = '0';
+    fbErr.textContent = ''; fbCheck();
+    fbView.classList.remove('show-done');
+  });
+
+  // ── 报告上传表单（级联 + 文件选择 mock）──
+  var BRANCHES = {
+    yh: ['余杭支局', '未来城支局', '五常支局', '瓶窑支局', '良渚支局', '新城支局'],
+    lp: ['临平支局', '南苑支局', '乔司支局'],
+    qt: ['下沙支局', '白杨支局']
+  };
+  var upCompany = document.getElementById('up-company');
+  var upUnit    = document.getElementById('up-unit');
+  var upBranch  = document.getElementById('up-branch');
+  var upHint    = document.getElementById('up-branch-hint');
+  var upSubmit  = document.getElementById('up-submit');
+  var upErr     = document.getElementById('up-err');
+  var upView    = document.getElementById('up-view');
+  var upFiles   = document.getElementById('up-files');
+  var upFile    = document.getElementById('up-file');
+  var chosen    = [];
+
+  function fmtMB(n) {
+    return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+  }
+  function renderFiles() {
+    upFiles.innerHTML = '';
+    chosen.forEach(function (f, i) {
+      var row = document.createElement('div');
+      row.className = 'filerow';
+      var nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = f.name;
+      var sz = document.createElement('span'); sz.className = 'sz'; sz.textContent = fmtMB(f.size);
+      var rm = document.createElement('button'); rm.className = 'rm'; rm.type = 'button'; rm.textContent = '×';
+      rm.title = '移除'; rm.addEventListener('click', function () {
+        chosen.splice(i, 1); renderFiles(); upCheck();
+      });
+      row.appendChild(nm); row.appendChild(sz); row.appendChild(rm);
+      upFiles.appendChild(row);
+    });
+  }
+  function upCheck() {
+    upSubmit.disabled = !(upCompany.value.trim() && upUnit.value && upBranch.value && chosen.length);
+  }
+  function resetBranches() {
+    upBranch.innerHTML = '';
+    upBranch.disabled = true;
+    var o = document.createElement('option'); o.value = ''; o.textContent = '先选经营单元';
+    upBranch.appendChild(o);
+    upHint.textContent = '选择经营单元后可选支局';
+  }
+  upUnit.addEventListener('change', function () {
+    upErr.textContent = '';
+    resetBranches();
+    var list = BRANCHES[upUnit.value];
+    if (!list) { upCheck(); return; }
+    upBranch.innerHTML = '';
+    var o0 = document.createElement('option'); o0.value = ''; o0.textContent = '请选择支局';
+    upBranch.appendChild(o0);
+    list.forEach(function (b) {
+      var o = document.createElement('option'); o.value = b; o.textContent = b;
+      upBranch.appendChild(o);
+    });
+    upBranch.disabled = false;
+    upHint.textContent = '该经营单元下 ' + list.length + ' 个支局';
+    upCheck();
+  });
+  upBranch.addEventListener('change', function () { upErr.textContent = ''; upCheck(); });
+  upCompany.addEventListener('input', function () { upErr.textContent = ''; upCheck(); });
+
+  document.getElementById('up-pick').addEventListener('click', function () { upFile.click(); });
+  upFile.addEventListener('change', function () {
+    upErr.textContent = '';
+    Array.prototype.forEach.call(upFile.files, function (f) {
+      if (chosen.some(function (c) { return c.name === f.name && c.size === f.size; })) return;
+      chosen.push({ name: f.name, size: f.size });
+    });
+    upFile.value = '';
+    renderFiles(); upCheck();
+  });
+  upSubmit.addEventListener('click', function () {
+    if (!upCompany.value.trim()) { upErr.textContent = '请填写公司名称'; return; }
+    if (!upUnit.value) { upErr.textContent = '请选择经营单元'; return; }
+    if (!upBranch.value) { upErr.textContent = '请选择支局'; return; }
+    if (!chosen.length) { upErr.textContent = '请选择至少一个报告文件'; return; }
+    document.getElementById('up-ok-meta').textContent =
+      upBranch.value + ' · ' + upCompany.value.trim() + ' · ' + chosen.length + ' 个文件';
+    upView.classList.add('show-done');
+  });
+  function resetUp() {
+    upCompany.value = ''; upUnit.value = '';
+    resetBranches(); chosen = []; renderFiles();
+    upErr.textContent = ''; upCheck();
+  }
+  document.getElementById('up-cancel').addEventListener('click', function () { resetUp(); });
+  document.getElementById('up-again').addEventListener('click', function () {
+    resetUp(); upView.classList.remove('show-done');
+  });
+  document.getElementById('up-home').addEventListener('click', function () {
+    resetUp(); upView.classList.remove('show-done');
+  });
+  resetBranches();
+})();
+</script>
+</body>
+</html>
