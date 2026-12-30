@@ -73,3 +73,13 @@ ehthumbs.db
 output/
 ~$*
 .superpowers/
+
+# ── PPT / 汇报材料 / 内部手册 (2026-12-30: 一律不入库、不推远程) ──
+# 演示类二进制 (历史上 v1.14 全景 PPT 曾入仓 7MB, 60ece25 已移除)
+*.ppt
+*.pptx
+*.key
+# 汇报材料按文件名/目录名匹配 (命名不定式)
+*汇报*
+# 现场检测使用手册 (md + pdf + 截图), 只留本地; 已跟踪文件经 git rm --cached 移除
+docs/manual/
