@@ -374,6 +374,17 @@
   - **依赖要能自证**：装完依赖立刻打印 `pip show` 的 Location 与 `sys.path`，
     并在**装依赖阶段**就跑一次 `python3 -m PyInstaller --version` ——
     这类问题要在最早的阶段暴露，别拖到构建阶段才发现。
+  - **apt 的包依赖列表未必含你想要的**（v1.29.9 的教训）：apt 的
+    `python3-pyinstaller` 依赖里**没有 setuptools**（只有 binutils /
+    python3-dev / altgraph / importlib-metadata / packaging）→ 容器里
+    setuptools 缺失 → pip 装 sdist 依赖（pywebview 的 `proxy_tools` 只有
+    sdist）时 `from setuptools import setup` 失败。**要显式装
+    `python3-setuptools`**。本机往往单独装过 → 本地跑得通、容器里挂。
+  - **三个自证命令**（装完系统依赖就跑，别等构建阶段）：
+    `python3 -m PyInstaller --version` ·
+    `python3 -c "from setuptools import setup"` ·
+    `python3 -c "import gi; gi.require_version('Gtk','3.0')"` ——
+    这三个各失败过一次。
   - **运行依赖**：产物内含 GTK3 及其 typelib，但 **WebKit2GTK 的 typelib 与共享库
     来自宿主机**（文件名是 `WebKit2-4.1.typelib`，不是 `WebKit-4.1`）→ 目标机
     需装 `gir1.2-webkit2-4.1`。**不要**把它打进包：+30MB 且 glibc 耦合，换发行版

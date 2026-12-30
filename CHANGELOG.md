@@ -5,6 +5,25 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.29.9] - 2026-12-30
+
+### 修复: Linux 构建缺 setuptools — v1.29.8 仍未产出 Linux 包
+
+v1.29.8 的 apt pyinstaller 那步过了 (「装系统依赖」成功), 但 build-linux 死在
+下一步「装 pip 依赖」。
+
+- **根因**: `from setuptools import setup` → **ImportError: cannot import name
+  'setup' from 'setuptools' (unknown location)**。因为 **apt 的
+  `python3-pyinstaller` 依赖列表里没有 setuptools** (只有 binutils /
+  python3-dev / python3-altgraph / python3-importlib-metadata /
+  python3-packaging) → 容器里 setuptools 缺失。而 pywebview 的依赖
+  `proxy_tools` **只有 sdist**, pip 生成元数据要跑 `setup.py egg_info` →
+  必须有 setuptools。本机没暴露这个坑, 因为本机单独装了 `python3-setuptools`。
+- **修法**: apt 显式装 `python3-setuptools` (Debian 官方包, 与开发机同版本)。
+- **三条自证**: 装完系统依赖立刻跑 `python3 -m PyInstaller --version` +
+  `from setuptools import setup` + `import gi; require_version('Gtk','3.0')` ——
+  这三个各自失败过一次, 现在在**最早的阶段**暴露, 不用拖到构建阶段才发现。
+
 ## [1.29.8] - 2026-12-30
 
 ### 修复: Linux 构建的 PyInstaller 改走 apt — v1.29.7 仍未产出 Linux 包
@@ -26,6 +45,8 @@ v1.29.7 修掉了 pip 那个坑, 但 build-linux 仍在**构建步骤**失败: �
   出同类问题, 日志里直接有答案, 不用再猜。
 - 另: 装系统依赖的步骤里立刻跑一次 `python3 -m PyInstaller --version` ——
   让这类问题在**装依赖阶段**就暴露, 而不是拖到构建阶段。
+- ⚠️ **该版本仍没有 Linux 产物**: 修掉 PyInstaller 后, build-linux 死在 pip
+  装 pywebview (容器缺 setuptools), 见 1.29.9。Windows 资源正常。
 
 ## [1.29.7] - 2026-12-30
 
