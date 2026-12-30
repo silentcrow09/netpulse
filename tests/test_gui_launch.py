@@ -10,7 +10,9 @@
   P6 _GUI_RESET_FOR_TEST 清理类属性
 """
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -61,7 +63,14 @@ class TestGuiLaunch(unittest.TestCase):
         s = np._GuiSession()
         evt = threading.Event()
         printed = {}
-        with mock.patch.object(np, "_start_gui_server",
+        # 锁目录必须隔离 (v1.29.5 修): _run_gui 走单实例检查, POSIX 分支用固定
+        # 锁文件 (<应用数据目录>/NetPulse/gui.lock) → 用户开着 GUI 时本用例撞上
+        # 真实实例的锁, _run_gui 走「已在运行」分支不起服务 → KeyError 'url'
+        # (2026-12-30 实机撞到; 与 test_v1280_desktop_shell 同一根因)。
+        # 隔离后顺带消除「向真实实例发 SIGUSR1 激活」的副作用。
+        tmp = tempfile.mkdtemp(prefix="np_launch_")
+        with mock.patch.object(np, "_gui_state_dir", return_value=tmp), \
+             mock.patch.object(np, "_start_gui_server",
                                return_value=(None, 54321, "tok")), \
              mock.patch.object(np, "_gui_conn_check", return_value=True), \
              mock.patch.object(np, "_gui_launch_browser",
@@ -77,6 +86,7 @@ class TestGuiLaunch(unittest.TestCase):
             self.assertIn("54321", printed["url"])
             evt.set()
             runner.join(timeout=5)
+        shutil.rmtree(tmp, ignore_errors=True)
         self.assertFalse(runner.is_alive())
 
     def test_reset_for_test(self):
